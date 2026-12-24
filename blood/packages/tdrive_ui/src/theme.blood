@@ -195,6 +195,16 @@ pub fn icon_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.
     })
 }
 
+pub fn disabled_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.panel)
+        color: .Some(p.subtle)
+        radius: 8.0
+        pad: pad(7.0, 6.0, 7.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+}
+
 pub fn danger_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(p.danger)

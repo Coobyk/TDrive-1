@@ -145,6 +145,7 @@ fn theme_label(mode: tdrive_ui.state.ThemeMode) -> str {
 fn topbar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
     let bar = tdrive_ui.theme.topbar_style(p, mut v)
     let icon = tdrive_ui.theme.icon_button_style(p, mut v)
+    let disabled = tdrive_ui.theme.disabled_button_style(p, mut v)
     let icon_active = tdrive_ui.theme.nav_active_style(p, mut v)
     let search = tdrive_ui.theme.search_style(p, mut v)
     let secondary = tdrive_ui.theme.secondary_button_style(p, mut v)
@@ -153,10 +154,12 @@ fn topbar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<t
     let subtle = tdrive_ui.theme.subtle_style(p, mut v)
     let title = tdrive_ui.theme.title_style(p, mut v)
     let busy = busy_transfers(s)
+    let back_style = if s.back_stack.len() > 0 { icon } else { disabled }
+    let forward_style = if s.forward_stack.len() > 0 { icon } else { disabled }
     v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center, style: bar }) { mut v =>
         if s.section is .MyDrive || s.section is .Shared {
-            v.button_styled("top-back", "←", icon, tdrive_ui.state.Msg.GoBack)
-            v.button_styled("top-forward", "→", icon, tdrive_ui.state.Msg.GoForward)
+            v.button_styled("top-back", "←", back_style, tdrive_ui.state.Msg.GoBack)
+            v.button_styled("top-forward", "→", forward_style, tdrive_ui.state.Msg.GoForward)
         }
         v.row("top-crumbs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
             if s.section is .Gallery || s.section is .Media {
@@ -179,10 +182,13 @@ fn topbar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<t
                 }
             }
         }
-        v.row("search-pill", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, style: search, pad: pad(10.0, 5.0, 10.0, 5.0) }) { mut v =>
-            v.label_styled("Search files...", subtle)
-        }
-        v.button_styled("top-activity", if busy > 0 { "◔ $busy" } else { "◔" }, if s.show_activity { icon_active } else { icon }, tdrive_ui.state.Msg.ToggleActivity)
+        v.field("top-search", "Search files...", s.search.clone(), ui.FieldSpec {
+            w: .Fixed { pt: 240.0 }
+            h: .Fixed { pt: 32.0 }
+            font: .None
+            style: search
+        }, { move value => tdrive_ui.state.Msg.SearchChanged(move value) })
+        v.button_styled("top-activity", if busy > 0 { "Activity ($busy)" } else { "Activity" }, if s.show_activity { icon_active } else { secondary }, tdrive_ui.state.Msg.ToggleActivity)
         v.button_styled("top-refresh", "⟳", icon, tdrive_ui.state.Msg.Refresh)
         v.button_styled("top-folder", "+ Folder", secondary, tdrive_ui.state.Msg.OpenModal(.NewFolder))
         v.button_styled("top-upload", "↑ Upload", primary, tdrive_ui.state.Msg.UploadFile)
@@ -486,6 +492,37 @@ fn browser_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tok
                 file_row(entry.clone(), s, p, mut v)
             }
         }
+        let selected = tdrive_ui.state.selected_entry(s)
+        if selected is .Some(entry) {
+            selection_bar(entry.clone(), p, mut v)
+        }
+    }
+}
+
+fn selection_bar(entry: tdrive_ui.state.Entry, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let bar = v.style(ui.Style {
+        bg: .Some(p.surface2)
+        radius: 999.0
+        border: .Some(p.border)
+        border_w: 1.0
+        pad: pad(12.0, 6.0, 12.0, 6.0)
+    })
+    let name = tdrive_ui.theme.name_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let open_label = if entry.is_folder { "Open" } else { "Preview" }
+    v.row("selection-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .Center, pad: pad(12.0, 4.0, 12.0, 8.0) }) { mut v =>
+        v.row("selection-bar", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: bar }) { mut v =>
+            v.label_styled(entry.name.clone(), name)
+            if entry.is_folder {
+                v.button_styled("selection-open", open_label, primary, tdrive_ui.state.Msg.OpenFolder(entry.id.clone()))
+            } else {
+                v.button_styled("selection-open", open_label, primary, tdrive_ui.state.Msg.Preview(entry.id.clone()))
+            }
+            v.button_styled("selection-rename", "Rename", ghost, tdrive_ui.state.Msg.OpenModal(.Rename))
+            v.button_styled("selection-delete", "Delete", ghost, tdrive_ui.state.Msg.OpenModal(.DeleteConfirm))
+            v.button_styled("selection-clear", "×", ghost, tdrive_ui.state.Msg.Select(""))
+        }
     }
 }
 
@@ -550,7 +587,14 @@ fn gallery_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tok
     let title = tdrive_ui.theme.title_style(p, mut v)
     let subtle = tdrive_ui.theme.subtle_style(p, mut v)
     let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
-    let items = tdrive_ui.state.gallery_page_items(s)
+    let raw_items = tdrive_ui.state.gallery_page_items(s)
+    let needle = std.text.lower(s.search.trim())
+    let items: Vec<tdrive.core.GalleryItem> = []
+    for item in raw_items {
+        if needle.is_empty() || std.text.lower(item.name.clone()).contains(needle) {
+            items.push(item.clone())
+        }
+    }
     v.col("gallery-view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
         v.row("gallery-head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: pad(18.0, 14.0, 18.0, 8.0) }) { mut v =>
             v.label_styled("Photos", heading)
