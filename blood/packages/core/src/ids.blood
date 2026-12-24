@@ -1,0 +1,110 @@
+//! Object identifiers and canonical path helpers.
+
+namespace tdrive.core
+
+pub const ROOT_PARENT: str = ""
+pub const FOLDER_PREFIX: str = "d:"
+pub const FILE_PREFIX: str = "f:"
+
+pub fn folder_id(raw: str) -> str {
+    "d:$raw"
+}
+
+pub fn file_id(raw: str) -> str {
+    "f:$raw"
+}
+
+pub fn is_folder_id(id: str) -> bool {
+    id.starts_with(FOLDER_PREFIX)
+}
+
+pub fn is_file_id(id: str) -> bool {
+    id.starts_with(FILE_PREFIX)
+}
+
+/// Canonical absolute remote path: a leading slash, no empty segments and no
+/// trailing slash except for the root.
+pub fn normalize_path(path: str) -> str {
+    let raw = path.trim()
+    if raw.is_empty() || raw == "/" {
+        return "/"
+    }
+    let parts = raw.split("/")
+    let kept: Vec<str> = []
+    for part in parts {
+        let segment = part.trim()
+        if !segment.is_empty() && segment != "." {
+            if segment == ".." {
+                if kept.len() > 0 {
+                    kept.truncate(kept.len() - 1)
+                }
+            } else {
+                kept.push(segment.clone())
+            }
+        }
+    }
+    if kept.is_empty() {
+        return "/"
+    }
+    let joined = std.text.join(kept, "/")
+    "/$joined"
+}
+
+pub fn parent_path(path: str) -> str {
+    let normalized = normalize_path(path)
+    if normalized == "/" {
+        return "/"
+    }
+    let parts = normalized.split("/")
+    let kept: Vec<str> = []
+    for part in parts {
+        if !part.is_empty() {
+            kept.push(part.clone())
+        }
+    }
+    if kept.len() <= 1 {
+        return "/"
+    }
+    kept.truncate(kept.len() - 1)
+    let joined = std.text.join(kept, "/")
+    "/$joined"
+}
+
+pub fn base_name(path: str) -> str {
+    let normalized = normalize_path(path)
+    if normalized == "/" {
+        return ""
+    }
+    let parts = normalized.split("/")
+    let kept: Vec<str> = []
+    for part in parts {
+        if !part.is_empty() {
+            kept.push(part.clone())
+        }
+    }
+    if kept.is_empty() {
+        return ""
+    }
+    kept[kept.len() - 1].clone()
+}
+
+test "paths normalize and split" {
+    assert normalize_path("") == "/"
+    assert normalize_path("/") == "/"
+    assert normalize_path("//Photos//2024/") == "/Photos/2024"
+    assert normalize_path("/Photos/../Docs/./x") == "/Docs/x"
+    assert normalize_path("/../../a") == "/a"
+    assert parent_path("/Photos/2024") == "/Photos"
+    assert parent_path("/Photos") == "/"
+    assert parent_path("/") == "/"
+    assert base_name("/Photos/2024") == "2024"
+    assert base_name("/") == ""
+}
+
+test "ids distinguish folders from files" {
+    assert folder_id("abc") == "d:abc"
+    assert file_id("abc") == "f:abc"
+    assert is_folder_id("d:abc")
+    assert !is_file_id("d:abc")
+    assert is_file_id("f:abc")
+}

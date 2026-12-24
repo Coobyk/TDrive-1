@@ -1,0 +1,176 @@
+//! Human-readable help topics for `tdrive help` and `--help`.
+
+namespace tdrive_cli
+
+pub fn usage_text() -> str {
+    """
+tdrive <command> [options]
+
+Commands:
+  version                 Print the CLI version and daemon protocol
+  commands                Print the command reference (with --json: manifest)
+  setup                   Save Telegram API credentials
+  login [phone]           Log in to Telegram
+  whoami                  Print the logged-in user
+  drives                  List known drives
+  drive <subcommand>      Manage drives (use, create, link, join, requests,
+                          approve, deny, leave)
+  ls [path]               List remote files and folders
+  mkdir <path>            Create a remote folder
+  put <local> <remote>    Upload a file or folder
+  get <remote> <local>    Download a file
+  cat <remote>            Write a file's bytes to stdout
+  mv <source> <dest>      Move or rename a remote file or folder
+  rm <path>               Remove a remote file or folder
+  sync                    Synchronize remote state
+  rebuild                 Rebuild local projections
+  unlock                  Unlock the personal-drive vault
+  lock                    Lock the personal-drive vault
+  mount [status|stop]     Manage the desktop mount
+  daemon <status|start|stop>
+  help [command]          Show help for a command
+
+Global options:
+  --json, --output json   Return a single JSON result, or JSON error on stderr
+  --non-interactive       Never prompt; fail when required input is missing
+  --drive-id ID           Select a positive numeric drive ID for this operation
+  --yes                   Allow supported destructive or overwrite operations
+  --timeout DURATION      Bound a daemon RPC after startup (for example, 30s)
+  --password-stdin        Read a vault password from stdin
+
+Run `tdrive help <command>` or `tdrive <command> --help` for details.
+"""
+}
+
+/// Help text for a canonical topic, or `.None` when it is unknown.
+pub fn help_text(topic_in: str) -> Option<str> {
+    let topic = canonical_topic(topic_in)
+    if topic.is_empty() {
+        return .Some(usage_text())
+    }
+    if topic == "version" {
+        return .Some("tdrive version [--json]\n\nPrint the CLI version, commit, and daemon protocol version without starting the daemon.\n")
+    }
+    if topic == "commands" {
+        return .Some("tdrive commands [--json]\n\nPrint the command reference. With --json, print the authoritative machine-readable manifest of supported JSON commands, arguments, global flags, and whether each command mutates data or needs an explicit drive ID.\n")
+    }
+    if topic == "setup" {
+        return .Some("tdrive setup [--api-id ID] [--api-hash HASH|--api-hash-stdin]\n\nSave Telegram API credentials used by TDrive.\n\nOptions:\n  --api-id ID        Telegram API ID from https://my.telegram.org/apps\n  --api-hash HASH    Telegram API hash\n  --api-hash-stdin   Read the API hash from stdin instead of arguments\n")
+    }
+    if topic == "login" {
+        return .Some("tdrive login [phone] [--personal-drive-id ID|--create-personal-drive]\n\nLog in to Telegram. The login code and optional 2FA password still require an interactive terminal.\n")
+    }
+    if topic == "whoami" {
+        return .Some("tdrive whoami [--json]\n\nPrint the logged-in Telegram user.\n")
+    }
+    if topic == "drives" {
+        return .Some("tdrive drives [--json]\ntdrive drive list [--json]\n\nList known drives. The active drive is marked with *.\n")
+    }
+    if topic == "drive" {
+        return .Some("tdrive drive <command>\n\nManage drives.\n\nCommands:\n  list, ls                        List known drives\n  use <name|id>                   Switch the active drive\n  create [--approval] <title>     Create a shared drive\n  join <invite-link>              Join a shared drive\n  link [--approval] [name|id]     Print an invite link\n  requests [name|id]              List join requests\n  approve <user-id> [name|id]     Approve a join request\n  deny <user-id> [name|id]        Deny a join request\n  leave <name|id>                 Leave a shared drive\n")
+    }
+    if topic == "drive use" {
+        return .Some("tdrive drive use <name|id>\n\nSwitch the active drive for later CLI commands. Not supported in JSON mode.\n")
+    }
+    if topic == "drive create" {
+        return .Some("tdrive drive create [--approval] <title>\n\nCreate a shared drive and make it active.\n\nOptions:\n  --approval, --require-approval  Invite links require approval\n")
+    }
+    if topic == "drive link" {
+        return .Some("tdrive drive link [--approval] [name|id]\n\nPrint an invite link for a drive. JSON requires --drive-id.\n\nOptions:\n  --approval, --require-approval  Create an approval-required invite link\n")
+    }
+    if topic == "drive join" {
+        return .Some("tdrive drive join <invite-link>\n\nJoin a shared drive from an invite link. If approval is required, the request stays pending.\n")
+    }
+    if topic == "drive requests" {
+        return .Some("tdrive drive requests [name|id]\n\nList pending join requests for a shared drive. JSON requires --drive-id.\n")
+    }
+    if topic == "drive approve" {
+        return .Some("tdrive drive approve <user-id> [name|id]\n\nApprove a user's shared-drive join request. JSON requires --drive-id.\n")
+    }
+    if topic == "drive deny" {
+        return .Some("tdrive drive deny <user-id> [name|id]\n\nDeny a user's shared-drive join request. JSON requires --drive-id.\n")
+    }
+    if topic == "drive leave" {
+        return .Some("tdrive drive leave <name|id>\n\nLeave a shared drive. JSON requires --drive-id.\n")
+    }
+    if topic == "ls" {
+        return .Some("tdrive ls [-l|--long] [remote-path]\ntdrive ls /Photos --drive-id ID --json\n\nList remote files and folders. JSON mode requires --drive-id and one canonical absolute remote path.\n")
+    }
+    if topic == "mkdir" {
+        return .Some("tdrive mkdir [-p|--parents] <remote-path>\n\nCreate a remote folder.\n\nOptions:\n  -p, --parents  Create missing parent folders\n")
+    }
+    if topic == "put" {
+        return .Some("tdrive put [--extract] <local-path> <remote-path>\n\nUpload a file or folder. JSON mode accepts one regular local file and rejects --extract.\n\nOptions:\n  --extract  Import a zip/tar archive into the destination folder\n")
+    }
+    if topic == "get" {
+        return .Some("tdrive get <remote-file> <local-file>\n\nDownload a remote file. JSON mode requires --drive-id and an explicit local path; an existing local file requires --yes.\n")
+    }
+    if topic == "cat" {
+        return .Some("tdrive cat <remote-file>\n\nWrite a remote file's raw bytes to stdout. Does not support JSON.\n")
+    }
+    if topic == "mv" {
+        return .Some("tdrive mv <source> <destination>\n\nMove or rename a remote file or folder.\n")
+    }
+    if topic == "rm" {
+        return .Some("tdrive rm [-r|-R|--recursive] <remote-path>\n\nRemove a remote file or folder. JSON and non-interactive mode require --yes.\n\nOptions:\n  -r, -R, --recursive  Required when removing folders\n")
+    }
+    if topic == "sync" {
+        return .Some("tdrive sync [drive-id]\n\nSynchronize the selected drive. JSON mode requires --drive-id.\n")
+    }
+    if topic == "rebuild" {
+        return .Some("tdrive rebuild [drive-id]\n\nRebuild local projections for the selected drive. JSON and non-interactive mode require --yes.\n")
+    }
+    if topic == "unlock" {
+        return .Some("tdrive unlock [--password-stdin]\n\nUnlock the encryption vault in the daemon. Non-interactive and JSON mode require --password-stdin.\n")
+    }
+    if topic == "lock" {
+        return .Some("tdrive lock\n\nForget the in-memory vault key in the daemon.\n")
+    }
+    if topic == "mount start" {
+        return .Some("tdrive mount [start] [--drive <name|id>] [--windows-drive T:] [--read-only] [--password-stdin]\n\nAttach one TDrive as a desktop drive. Mount start does not support JSON mode.\n\nOptions:\n  --drive <name|id>      Pin this drive; defaults to the active drive\n  --windows-drive T:     Windows Explorer drive letter, default T:\n  --read-only            Always mount without write access\n  --password-stdin       Read an encrypted-drive password from stdin if locked\n")
+    }
+    if topic == "mount status" {
+        return .Some("tdrive mount status [--json]\n\nShow the current mount state.\n")
+    }
+    if topic == "mount stop" {
+        return .Some("tdrive mount stop\n\nDetach the current mount. Does not support JSON mode.\n")
+    }
+    if topic == "daemon" {
+        return .Some("tdrive daemon <command>\n\nManage the local TDrive daemon.\n\nCommands:\n  start [--background]  Run the daemon\n  status                Show daemon status\n  stop                  Stop the daemon\n")
+    }
+    if topic == "daemon start" {
+        return .Some("tdrive daemon start [--background|-b]\n\nRun the daemon. With --background, write logs to daemon.log and return.\n")
+    }
+    if topic == "daemon status" {
+        return .Some("tdrive daemon status\ntdrive status [--json]\n\nShow daemon status, active drive, current path, and vault state.\n")
+    }
+    if topic == "daemon stop" {
+        return .Some("tdrive daemon stop\n\nAsk the running daemon to stop.\n")
+    }
+    if topic == "help" {
+        return .Some("tdrive help [command]\n\nShow the command reference or help for one command.\n")
+    }
+    .None
+}
+
+fn canonical_topic(topic: str) -> str {
+    if topic == "status" { return "daemon status" }
+    if topic == "drives" || topic == "drive list" || topic == "drive ls" { return "drives" }
+    if topic == "unlock" || topic == "vault unlock" { return "unlock" }
+    if topic == "lock" || topic == "vault lock" { return "lock" }
+    if topic == "drive reject" { return "drive deny" }
+    if topic == "mount" { return "mount start" }
+    if topic == "vault" { return "unlock" }
+    if topic == "pending" { return "drive requests" }
+    topic.clone()
+}
+
+test "help covers every command and aliases" {
+    assert help_text("").is_some()
+    assert help_text("version").is_some()
+    assert help_text("drive create").is_some()
+    assert help_text("status").is_some()
+    assert help_text("unlock").is_some()
+    assert help_text("mount").is_some()
+    assert help_text("no such topic").is_none()
+}

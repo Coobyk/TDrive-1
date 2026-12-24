@@ -1,0 +1,490 @@
+//! Deterministic in-memory backend used by protocol tests and local dry runs.
+
+namespace tdrive.mount_dav
+
+pub struct MemNode {
+    pub path: str = "/"
+    pub is_dir: bool = true
+    pub data: Vec<u8> = []
+    pub modified: i64 = 0
+    pub revision: i64 = 1
+}
+
+pub struct MemoryBackend {
+    pub nodes: Vec<MemNode> = []
+    pub lock_list: Vec<LockInfo> = []
+    pub lock_counter: u64 = 0
+    pub clock: i64 = 1_700_000_000
+}
+
+pub fn MemoryBackend.new() -> MemoryBackend {
+    MemoryBackend {
+        nodes: [MemNode { path: "/", is_dir: true, data: [], modified: 1_700_000_000, revision: 1 }],
+        lock_list: [],
+        lock_counter: 0,
+        clock: 1_700_000_000,
+    }
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(data.len())
+    for byte in data {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn path_is_within(path: str, root: str) -> bool {
+    if path == root {
+        return true
+    }
+    if root == "/" {
+        return path.starts_with("/")
+    }
+    path.starts_with("$root/")
+}
+
+priv fn node_etag(node: MemNode) -> str {
+    "\"${node.revision}-${node.data.len()}\""
+}
+
+priv fn node_entry(node: MemNode) -> Entry {
+    let name = if node.path == "/" { "" } else { tdrive.core.base_name(node.path) }
+    Entry {
+        name: name,
+        path: node.path.clone(),
+        is_dir: node.is_dir,
+        size: if node.is_dir { 0 } else { node.data.len() },
+        modified: node.modified,
+        revision: node.revision,
+        etag: node_etag(node),
+    }
+}
+
+priv fn find_node(backend: MemoryBackend, path: str) -> Option<u64> {
+    let index: u64 = 0
+    while index < backend.nodes.len() {
+        if backend.nodes[index].path == path {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn lock_covers_path(lock: LockInfo, path: str) -> bool {
+    if lock.path == path {
+        return true
+    }
+    if lock.depth_infinity {
+        if lock.path == "/" {
+            return true
+        }
+        if path.starts_with("${lock.path}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn require_parent_dir(mut backend: MemoryBackend, path: str) fails { tdrive.core.Error } {
+    if path == "/" {
+        return
+    }
+    let parent = tdrive.core.parent_path(path)
+    let .Some(index) = find_node(backend, parent) else {
+        fail tdrive.core.Error.Conflict("parent folder does not exist")
+    }
+    if !backend.nodes[index].is_dir {
+        fail tdrive.core.Error.Conflict("parent is not a folder")
+    }
+}
+
+priv fn remove_subtree(mut backend: MemoryBackend, path: str) -> () {
+    let kept: Vec<MemNode> = []
+    while backend.nodes.len() > 0 {
+        let node = backend.nodes.pop() catch {
+            _ => break
+        }
+        if !path_is_within(node.path, path) {
+            kept.push(node)
+        }
+    }
+    while kept.len() > 0 {
+        let node = kept.pop() catch {
+            _ => break
+        }
+        backend.nodes.push(node)
+    }
+}
+
+impl Backend for MemoryBackend {
+    fn stat(backend: MemoryBackend, path: str) -> Entry fails { tdrive.core.Error } {
+        let .Some(index) = find_node(backend, path) else {
+            fail tdrive.core.Error.NotFound
+        }
+        node_entry(backend.nodes[index])
+    }
+
+    fn list(backend: MemoryBackend, path: str) -> Vec<Entry> fails { tdrive.core.Error } {
+        let .Some(index) = find_node(backend, path) else {
+            fail tdrive.core.Error.NotFound
+        }
+        if !backend.nodes[index].is_dir {
+            fail tdrive.core.Error.Conflict("not a folder")
+        }
+        let children: Vec<Entry> = []
+        for node in backend.nodes {
+            if node.path == path {
+                continue
+            }
+            if tdrive.core.parent_path(node.path) == path {
+                children.push(node_entry(node))
+            }
+        }
+        children
+    }
+
+    fn read_range(backend: MemoryBackend, path: str, range: tdrive.core.ByteRange) -> Vec<u8> fails { tdrive.core.Error } {
+        let .Some(index) = find_node(backend, path) else {
+            fail tdrive.core.Error.NotFound
+        }
+        if backend.nodes[index].is_dir {
+            fail tdrive.core.Error.Conflict("cannot read a folder")
+        }
+        if range.end > backend.nodes[index].data.len() || range.start > range.end {
+            fail tdrive.core.Error.InvalidInput("range outside resource")
+        }
+        let out: Vec<u8> = []
+        let cursor = range.start
+        while cursor < range.end {
+            out.push(backend.nodes[index].data[cursor])
+            cursor += 1
+        }
+        out
+    }
+
+    fn write(mut backend: MemoryBackend, path: str, data: [u8], append: bool, create_only: bool) -> Entry fails { tdrive.core.Error } {
+        if path == "/" {
+            fail tdrive.core.Error.Forbidden("cannot write the mount root")
+        }
+        require_parent_dir(mut backend, path)?
+        backend.clock += 1
+        let existing = find_node(backend, path)
+        if existing is .Some(index) {
+            if backend.nodes[index].is_dir {
+                fail tdrive.core.Error.Conflict("path is a folder")
+            }
+            if create_only {
+                fail tdrive.core.Error.Conflict("resource already exists")
+            }
+            if append {
+                for byte in data {
+                    backend.nodes[index].data.push(byte)
+                }
+            } else {
+                backend.nodes[index].data = copy_bytes(data)
+            }
+            backend.nodes[index].revision += 1
+            backend.nodes[index].modified = backend.clock
+            return node_entry(backend.nodes[index])
+        }
+        if append {
+            fail tdrive.core.Error.NotFound
+        }
+        backend.nodes.push(MemNode {
+            path: path.clone(),
+            is_dir: false,
+            data: copy_bytes(data),
+            modified: backend.clock,
+            revision: 1,
+        })
+        let .Some(index) = find_node(backend, path) else {
+            fail tdrive.core.Error.Io("node was not created")
+        }
+        node_entry(backend.nodes[index])
+    }
+
+    fn mkdir(mut backend: MemoryBackend, path: str) -> Entry fails { tdrive.core.Error } {
+        if path == "/" {
+            fail tdrive.core.Error.Forbidden("mount root already exists")
+        }
+        if find_node(backend, path) is .Some(_) {
+            fail tdrive.core.Error.Conflict("resource already exists")
+        }
+        require_parent_dir(mut backend, path)?
+        backend.clock += 1
+        backend.nodes.push(MemNode {
+            path: path.clone(),
+            is_dir: true,
+            data: [],
+            modified: backend.clock,
+            revision: 1,
+        })
+        let .Some(index) = find_node(backend, path) else {
+            fail tdrive.core.Error.Io("folder was not created")
+        }
+        node_entry(backend.nodes[index])
+    }
+
+    fn delete(mut backend: MemoryBackend, path: str, recursive: bool) -> () fails { tdrive.core.Error } {
+        if path == "/" {
+            fail tdrive.core.Error.Forbidden("cannot delete the mount root")
+        }
+        let .Some(index) = find_node(backend, path) else {
+            fail tdrive.core.Error.NotFound
+        }
+        if backend.nodes[index].is_dir && !recursive {
+            for node in backend.nodes {
+                if node.path != path && path_is_within(node.path, path) {
+                    fail tdrive.core.Error.Conflict("folder is not empty")
+                }
+            }
+        }
+        remove_subtree(mut backend, path)
+        ()
+    }
+
+    fn move_path(mut backend: MemoryBackend, src: str, dst: str, overwrite: bool) -> () fails { tdrive.core.Error } {
+        if src == "/" || dst == "/" {
+            fail tdrive.core.Error.Forbidden("cannot move the mount root")
+        }
+        if src == dst || path_is_within(dst, src) || path_is_within(src, dst) {
+            fail tdrive.core.Error.Forbidden("destination overlaps the source")
+        }
+        let .Some(src_index) = find_node(backend, src) else {
+            fail tdrive.core.Error.NotFound
+        }
+        let _ = src_index
+        require_parent_dir(mut backend, dst)?
+        if find_node(backend, dst) is .Some(_) {
+            if !overwrite {
+                fail tdrive.core.Error.Conflict("destination already exists")
+            }
+            remove_subtree(mut backend, dst)
+        }
+        backend.clock += 1
+        let prefix_len = src.len()
+        let i: u64 = 0
+        while i < backend.nodes.len() {
+            if path_is_within(backend.nodes[i].path, src) {
+                let suffix = backend.nodes[i].path[prefix_len..].clone()
+                backend.nodes[i].path = "$dst$suffix"
+                backend.nodes[i].modified = backend.clock
+                backend.nodes[i].revision += 1
+            }
+            i += 1
+        }
+        ()
+    }
+
+    fn copy_path(mut backend: MemoryBackend, src: str, dst: str, recursive: bool, overwrite: bool) -> () fails { tdrive.core.Error } {
+        if src == "/" || dst == "/" {
+            fail tdrive.core.Error.Forbidden("cannot copy the mount root")
+        }
+        if src == dst || path_is_within(dst, src) || path_is_within(src, dst) {
+            fail tdrive.core.Error.Forbidden("destination overlaps the source")
+        }
+        let .Some(src_index) = find_node(backend, src) else {
+            fail tdrive.core.Error.NotFound
+        }
+        let source_is_dir = backend.nodes[src_index].is_dir
+        require_parent_dir(mut backend, dst)?
+        if find_node(backend, dst) is .Some(_) {
+            if !overwrite {
+                fail tdrive.core.Error.Conflict("destination already exists")
+            }
+            remove_subtree(mut backend, dst)
+        }
+        backend.clock += 1
+        if source_is_dir && !recursive {
+            backend.nodes.push(MemNode {
+                path: dst.clone(),
+                is_dir: true,
+                data: [],
+                modified: backend.clock,
+                revision: 1,
+            })
+            return
+        }
+        let copies: Vec<MemNode> = []
+        for node in backend.nodes {
+            if path_is_within(node.path, src) {
+                let suffix = node.path[src.len()..].clone()
+                copies.push(MemNode {
+                    path: "$dst$suffix",
+                    is_dir: node.is_dir,
+                    data: copy_bytes(node.data.view_of()),
+                    modified: backend.clock,
+                    revision: 1,
+                })
+            }
+        }
+        while copies.len() > 0 {
+            let node = copies.pop() catch {
+                _ => break
+            }
+            backend.nodes.push(node)
+        }
+        ()
+    }
+
+    fn create_lock(mut backend: MemoryBackend, path: str, depth_infinity: bool, owner_xml: str, timeout_secs: u64) -> LockInfo fails { tdrive.core.Error } {
+        if find_node(backend, path) is .None {
+            fail tdrive.core.Error.NotFound
+        }
+        for existing in backend.lock_list {
+            if lock_covers_path(existing, path) {
+                fail tdrive.core.Error.Conflict("resource is already locked")
+            }
+            if depth_infinity && (path == "/" || existing.path.starts_with("$path/")) {
+                fail tdrive.core.Error.Conflict("a descendant is locked")
+            }
+        }
+        backend.lock_counter += 1
+        backend.clock += 1
+        let lock = LockInfo {
+            token: "opaquelocktoken:lock-${backend.lock_counter}",
+            path: path.clone(),
+            depth_infinity: depth_infinity,
+            timeout_secs: timeout_secs,
+            owner_xml: owner_xml.clone(),
+            expires_at: backend.clock + timeout_secs.to_i64(),
+        }
+        backend.lock_list.push(LockInfo {
+            token: lock.token.clone(),
+            path: lock.path.clone(),
+            depth_infinity: lock.depth_infinity,
+            timeout_secs: lock.timeout_secs,
+            owner_xml: lock.owner_xml.clone(),
+            expires_at: lock.expires_at,
+        })
+        lock
+    }
+
+    fn refresh_lock(mut backend: MemoryBackend, token: str, timeout_secs: u64) -> LockInfo fails { tdrive.core.Error } {
+        let index: u64 = 0
+        while index < backend.lock_list.len() {
+            if backend.lock_list[index].token == token {
+                backend.clock += 1
+                backend.lock_list[index].timeout_secs = timeout_secs
+                backend.lock_list[index].expires_at = backend.clock + timeout_secs.to_i64()
+                return backend.lock_list[index].clone()
+            }
+            index += 1
+        }
+        fail tdrive.core.Error.NotFound
+    }
+
+    fn unlock(mut backend: MemoryBackend, path: str, token: str) -> () fails { tdrive.core.Error } {
+        let index: u64 = 0
+        while index < backend.lock_list.len() {
+            if backend.lock_list[index].token == token {
+                if backend.lock_list[index].path != path {
+                    fail tdrive.core.Error.Forbidden("lock token belongs to another resource")
+                }
+                let _ = try { backend.lock_list.remove(index)?; () } catch {
+                    std.NotFound { .. } => ()
+                }
+                return
+            }
+            index += 1
+        }
+        fail tdrive.core.Error.NotFound
+    }
+
+    fn lookup_lock(backend: MemoryBackend, token: str) -> Option<LockInfo> {
+        for lock in backend.lock_list {
+            if lock.token == token {
+                return .Some(lock.clone())
+            }
+        }
+        .None
+    }
+
+    fn locks(backend: MemoryBackend) -> Vec<LockInfo> {
+        let out: Vec<LockInfo> = []
+        for lock in backend.lock_list {
+            out.push(lock.clone())
+        }
+        out
+    }
+}
+
+test "memory backend file lifecycle" {
+    let backend = MemoryBackend.new()
+    let folder = backend.mkdir("/docs")?
+    assert folder.is_dir
+    let written = backend.write("/docs/a.txt", std.bytes.of_str("hello").view_of(), false, false)?
+    assert written.size == 5
+    let entry = backend.stat("/docs/a.txt")?
+    assert entry.size == 5
+    let read = backend.read_range("/docs/a.txt", tdrive.core.ByteRange { start: 1, end: 4 })?
+    assert std.text.from_utf8(read)? == "ell"
+    let listed = backend.list("/docs")?
+    assert listed.len() == 1
+    let appended = backend.write("/docs/a.txt", std.bytes.of_str("!").view_of(), true, false)?
+    assert appended.size == 6
+    backend.delete("/docs/a.txt", false)?
+    let missing: bool = try {
+        let _ = backend.stat("/docs/a.txt")?
+        false
+    } catch {
+        _ => true
+    }
+    assert missing
+}
+
+test "memory backend move and copy keep naming consistent" {
+    let backend = MemoryBackend.new()
+    let _ = backend.mkdir("/a")?
+    let _ = backend.write("/a/f.txt", std.bytes.of_str("data").view_of(), false, false)?
+    let _ = backend.copy_path("/a", "/b", true, false)?
+    assert backend.stat("/b/f.txt")?.size == 4
+    let _ = backend.move_path("/b", "/c", false)?
+    let moved = backend.stat("/c/f.txt")?
+    assert moved.path == "/c/f.txt"
+    let _ = backend.copy_path("/a", "/d", false, false)?
+    let d = backend.stat("/d")?
+    assert d.is_dir
+    let none: bool = try {
+        let _ = backend.stat("/d/f.txt")?
+        false
+    } catch {
+        _ => true
+    }
+    assert none
+}
+
+test "memory backend locks" {
+    let backend = MemoryBackend.new()
+    let _ = backend.mkdir("/locked")?
+    let lock = backend.create_lock("/locked", true, "", 600)?
+    assert lock.token.starts_with("opaquelocktoken:")
+    assert backend.lookup_lock(lock.token) is .Some(_)
+    let conflict: bool = try {
+        let _ = backend.create_lock("/locked", false, "", 600)?
+        false
+    } catch {
+        _ => true
+    }
+    assert conflict
+    let refused: bool = try {
+        let _ = backend.unlock("/", lock.token)?
+        false
+    } catch {
+        _ => true
+    }
+    assert refused
+    let refreshed = backend.refresh_lock(lock.token, 300)?
+    assert refreshed.timeout_secs == 300
+    backend.unlock("/locked", lock.token)?
+    assert backend.locks().len() == 0
+    let gone: bool = try {
+        let _ = backend.refresh_lock(lock.token, 300)?
+        false
+    } catch {
+        _ => true
+    }
+    assert gone
+}

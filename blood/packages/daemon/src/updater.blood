@@ -1,0 +1,539 @@
+//! Desktop update lifecycle for the daemon host.
+//!
+//! The updater compares a verified manifest against the running version,
+//! verifies the payload SHA-256, stages the bytes beside the target, swaps the
+//! target atomically with a `.previous` rollback copy, and only deletes that
+//! previous copy after the daemon's mount initialization succeeded.
+
+namespace tdrive.daemon
+
+pub const PREVIOUS_SUFFIX: str = ".previous"
+pub const STAGING_SUFFIX: str = ".staged"
+
+@derive(std.Json)
+pub struct UpdateManifest {
+    pub version: str = ""
+    pub asset_name: str = ""
+    pub sha256: str = ""
+    pub url: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum UpdatePhase {
+    Idle
+    Checking
+    UpToDate
+    Available
+    Ready
+    Installing
+    Installed
+    RolledBack
+    Failed
+}
+
+pub enum UpdateError {
+    ManifestInvalid(str)
+    ChecksumMismatch
+    NotReady
+    InstallFailed(str)
+    RollbackFailed(str)
+}
+
+pub fn UpdateError.code(e: UpdateError) -> str {
+    match e {
+        .ManifestInvalid(_) => "manifest_invalid"
+        .ChecksumMismatch => "checksum_mismatch"
+        .NotReady => "update_not_ready"
+        .InstallFailed(_) => "install_failed"
+        .RollbackFailed(_) => "rollback_failed"
+    }
+}
+
+pub fn UpdateError.message(e: UpdateError) -> str {
+    match e {
+        .ManifestInvalid(m) => m.clone()
+        .ChecksumMismatch => "payload SHA-256 does not match the manifest"
+        .NotReady => "no verified update is staged"
+        .InstallFailed(m) => m.clone()
+        .RollbackFailed(m) => m.clone()
+    }
+}
+
+pub struct Updater {
+    pub phase: UpdatePhase = .Idle
+    pub current_version: str = ""
+    pub latest_version: str = ""
+    pub asset_name: str = ""
+    pub expected_sha256: str = ""
+    pub staged_path: str = ""
+    pub previous_present: bool = false
+    pub cleanup_done: bool = false
+    pub error_code: str = ""
+    pub error: str = ""
+}
+
+pub fn Updater.new(current_version: str) -> Updater {
+    Updater {
+        phase: .Idle,
+        current_version: current_version.clone(),
+    }
+}
+
+pub fn Updater.check(mut u: Updater, manifest: UpdateManifest) -> bool fails { UpdateError } {
+    if manifest.version.is_empty() || manifest.asset_name.is_empty() || manifest.sha256.is_empty() {
+        u.phase = .Failed
+        u.error_code = "manifest_invalid"
+        u.error = "manifest is missing a required field"
+        fail UpdateError.ManifestInvalid(u.error.clone())
+    }
+    if manifest.sha256.len() != 64 || !is_hex_digest(manifest.sha256) {
+        u.phase = .Failed
+        u.error_code = "manifest_invalid"
+        u.error = "manifest sha256 must be 64 hex digits"
+        fail UpdateError.ManifestInvalid(u.error.clone())
+    }
+    let current = parse_version(u.current_version)?
+    let latest = parse_version(manifest.version)?
+    u.phase = .Checking
+    u.latest_version = manifest.version.clone()
+    u.asset_name = manifest.asset_name.clone()
+    u.expected_sha256 = ascii_lower(manifest.sha256)
+    u.error.clear()
+    u.error_code.clear()
+    if compare_versions(latest, current) <= 0 {
+        u.phase = .UpToDate
+        return false
+    }
+    u.phase = .Available
+    true
+}
+
+pub fn parse_version(value: str) -> Vec<u64> fails { UpdateError } {
+    let trimmed = value.trim()
+    let without_v = if trimmed.starts_with("v") { trimmed[1..].clone() } else { trimmed.clone() }
+    if without_v.is_empty() {
+        fail UpdateError.ManifestInvalid("version is empty")
+    }
+    let parts = without_v.split(".")
+    let numbers: Vec<u64> = []
+    for part in parts {
+        let number = std.num.parse_u64(part) catch {
+            _ => fail UpdateError.ManifestInvalid("version is not numeric")
+        }
+        numbers.push(number)
+    }
+    numbers
+}
+
+pub fn compare_versions(left: Vec<u64>, right: Vec<u64>) -> i32 {
+    let length = if left.len() > right.len() { left.len() } else { right.len() }
+    let i: u64 = 0
+    while i < length {
+        let a = if i < left.len() { left[i] } else { 0 }
+        let b = if i < right.len() { right[i] } else { 0 }
+        if a > b {
+            return 1
+        }
+        if a < b {
+            return -1
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn verify_sha256(data: [u8], expected_hex: str) -> bool {
+    let actual = tdrive.core.hex_encode(std.crypto.sha256(data))
+    actual == ascii_lower(expected_hex)
+}
+
+priv fn is_hex_digest(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let digit = c >= '0' && c <= '9'
+        let lower = c >= 'a' && c <= 'f'
+        let upper = c >= 'A' && c <= 'F'
+        if !(digit || lower || upper) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub trait InstallFs {
+    fn read(mut x: r#Self, path: str) -> Vec<u8> fails { tdrive.core.Error }
+    fn write(mut x: r#Self, path: str, data: [u8]) -> () fails { tdrive.core.Error }
+    fn rename(mut x: r#Self, from: str, to: str) -> () fails { tdrive.core.Error }
+    fn remove(mut x: r#Self, path: str) -> () fails { tdrive.core.Error }
+    fn exists(x: r#Self, path: str) -> bool
+}
+
+pub fn Updater.stage<F: InstallFs>(
+    mut u: Updater,
+    mut fs: F,
+    payload: [u8],
+    target_path: str,
+) fails { UpdateError } {
+    if !(u.phase is .Available) {
+        fail UpdateError.NotReady
+    }
+    if !verify_sha256(payload, u.expected_sha256) {
+        u.phase = .Failed
+        u.error_code = "checksum_mismatch"
+        u.error = "payload SHA-256 does not match the manifest"
+        fail UpdateError.ChecksumMismatch
+    }
+    let staging = "${target_path}${STAGING_SUFFIX}"
+    InstallFs.write(mut fs, staging.clone(), payload) catch {
+        _ => {
+            u.phase = .Failed
+            u.error_code = "install_failed"
+            u.error = "failed to write the staged update"
+            fail UpdateError.InstallFailed(u.error.clone())
+        }
+    }
+    u.staged_path = staging
+    u.phase = .Ready
+    u.error.clear()
+    u.error_code.clear()
+}
+
+pub fn Updater.install<F: InstallFs>(
+    mut u: Updater,
+    mut fs: F,
+    target_path: str,
+) fails { UpdateError } {
+    if !(u.phase is .Ready) || u.staged_path.is_empty() {
+        fail UpdateError.NotReady
+    }
+    u.phase = .Installing
+    let previous = "${target_path}${PREVIOUS_SUFFIX}"
+    let had_target = InstallFs.exists(fs, target_path)
+    if had_target {
+        InstallFs.rename(mut fs, target_path, previous.clone()) catch {
+            _ => {
+                u.phase = .Failed
+                u.error_code = "install_failed"
+                u.error = "failed to move the working install aside"
+                fail UpdateError.InstallFailed(u.error.clone())
+            }
+        }
+        u.previous_present = true
+    }
+    InstallFs.rename(mut fs, u.staged_path.clone(), target_path) catch {
+        _ => {
+            if had_target {
+                let restored: bool = try {
+                    InstallFs.rename(mut fs, previous.clone(), target_path)?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !restored {
+                    u.phase = .Failed
+                    u.error_code = "rollback_failed"
+                    u.error = "install failed and the previous version could not be restored"
+                    fail UpdateError.RollbackFailed(u.error.clone())
+                }
+                u.phase = .RolledBack
+            } else {
+                u.phase = .Failed
+            }
+            u.error_code = "install_failed"
+            u.error = "failed to activate the staged update"
+            fail UpdateError.InstallFailed(u.error.clone())
+        }
+    }
+    u.staged_path.clear()
+    u.phase = .Installed
+    u.error.clear()
+    u.error_code.clear()
+}
+
+pub fn Updater.rollback<F: InstallFs>(
+    mut u: Updater,
+    mut fs: F,
+    target_path: str,
+) -> bool fails { UpdateError } {
+    if !u.previous_present {
+        return false
+    }
+    let previous = "${target_path}${PREVIOUS_SUFFIX}"
+    if !InstallFs.exists(fs, previous) {
+        return false
+    }
+    if InstallFs.exists(fs, target_path) {
+        let failed = "${target_path}.failed"
+        InstallFs.rename(mut fs, target_path, failed) catch {
+            _ => fail UpdateError.RollbackFailed("failed to move the active install aside")
+        }
+    }
+    InstallFs.rename(mut fs, previous, target_path) catch {
+        _ => fail UpdateError.RollbackFailed("failed to restore the previous install")
+    }
+    u.phase = .RolledBack
+    return true
+}
+
+pub fn Updater.cleanup_after_mount<F: InstallFs>(
+    mut u: Updater,
+    mut fs: F,
+    target_path: str,
+    mount_init_ok: bool,
+) -> bool {
+    if !mount_init_ok || !u.previous_present {
+        return false
+    }
+    let previous = "${target_path}${PREVIOUS_SUFFIX}"
+    if InstallFs.exists(fs, previous) {
+        let removed: bool = try {
+            InstallFs.remove(mut fs, previous)?
+            true
+        } catch {
+            _ => false
+        }
+        if !removed {
+            return false
+        }
+    }
+    u.previous_present = false
+    u.cleanup_done = true
+    true
+}
+
+pub struct FsFile {
+    pub path: str = ""
+    pub data: Vec<u8> = []
+}
+
+pub struct MemoryInstallFs {
+    pub files: Vec<FsFile> = []
+    pub fail_rename_from: str = ""
+    pub fail_rename_to: str = ""
+    pub fail_rename_once: bool = false
+    pub rename_count: u64 = 0
+}
+
+pub fn MemoryInstallFs.new() -> MemoryInstallFs {
+    MemoryInstallFs {}
+}
+
+pub fn MemoryInstallFs.seed(mut fs: MemoryInstallFs, path: str, data: [u8]) {
+    MemoryInstallFs.put(mut fs, path, data)
+}
+
+priv fn MemoryInstallFs.put(mut fs: MemoryInstallFs, path: str, data: [u8]) {
+    let index: u64 = 0
+    while index < fs.files.len() {
+        if fs.files[index].path == path {
+            fs.files[index].data.clear()
+            for byte in data {
+                fs.files[index].data.push(byte)
+            }
+            return
+        }
+        index += 1
+    }
+    let copy: Vec<u8> = []
+    for byte in data {
+        copy.push(byte)
+    }
+    fs.files.push(FsFile { path: path.clone(), data: copy })
+}
+
+priv fn copy_fs_file(file: FsFile) -> FsFile {
+    let data: Vec<u8> = []
+    for byte in file.data {
+        data.push(byte)
+    }
+    FsFile { path: file.path.clone(), data: data }
+}
+
+priv fn MemoryInstallFs.find(x: MemoryInstallFs, path: str) -> Option<u64> {
+    let index: u64 = 0
+    while index < x.files.len() {
+        if x.files[index].path == path {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+impl InstallFs for MemoryInstallFs {
+    fn read(mut fs: MemoryInstallFs, path: str) -> Vec<u8> fails { tdrive.core.Error } {
+        let .Some(index) = MemoryInstallFs.find(fs, path) else {
+            fail tdrive.core.Error.NotFound
+        }
+        let copy: Vec<u8> = []
+        for byte in fs.files[index].data {
+            copy.push(byte)
+        }
+        copy
+    }
+
+    fn write(mut fs: MemoryInstallFs, path: str, data: [u8]) -> () fails { tdrive.core.Error } {
+        MemoryInstallFs.put(mut fs, path, data)
+    }
+
+    fn rename(mut fs: MemoryInstallFs, from: str, to: str) -> () fails { tdrive.core.Error } {
+        let injected = (!fs.fail_rename_from.is_empty() && fs.fail_rename_from == from)
+            || (!fs.fail_rename_to.is_empty() && fs.fail_rename_to == to)
+        if injected {
+            if fs.fail_rename_once {
+                fs.fail_rename_from = ""
+                fs.fail_rename_to = ""
+            }
+            fail tdrive.core.Error.Io("injected rename failure")
+        }
+        let .Some(index) = MemoryInstallFs.find(fs, from) else {
+            fail tdrive.core.Error.NotFound
+        }
+        let data: Vec<u8> = []
+        for byte in fs.files[index].data {
+            data.push(byte)
+        }
+        let kept: Vec<FsFile> = []
+        let i: u64 = 0
+        while i < fs.files.len() {
+            if i != index && fs.files[i].path != to {
+                kept.push(copy_fs_file(fs.files[i]))
+            }
+            i += 1
+        }
+        kept.push(FsFile { path: to.clone(), data: data })
+        fs.files = kept
+        fs.rename_count += 1
+    }
+
+    fn remove(mut fs: MemoryInstallFs, path: str) -> () fails { tdrive.core.Error } {
+        let kept: Vec<FsFile> = []
+        let found = false
+        let i: u64 = 0
+        while i < fs.files.len() {
+            if fs.files[i].path == path {
+                found = true
+            } else {
+                kept.push(copy_fs_file(fs.files[i]))
+            }
+            i += 1
+        }
+        if !found {
+            fail tdrive.core.Error.NotFound
+        }
+        fs.files = kept
+    }
+
+    fn exists(fs: MemoryInstallFs, path: str) -> bool {
+        MemoryInstallFs.find(fs, path).is_some()
+    }
+}
+
+test "manifest comparison selects only newer releases" {
+    let updater = Updater.new("1.2.0")
+    let newer = UpdateManifest {
+        version: "1.3.0",
+        asset_name: "tdrive.tar.gz",
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        url: "https://example.invalid/tdrive.tar.gz",
+    }
+    assert Updater.check(mut updater, newer)?
+    assert updater.phase is .Available
+    assert updater.latest_version == "1.3.0"
+
+    let same = UpdateManifest {
+        version: "1.2.0",
+        asset_name: "tdrive.tar.gz",
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        url: "https://example.invalid/tdrive.tar.gz",
+    }
+    assert !Updater.check(mut updater, same)?
+    assert updater.phase is .UpToDate
+
+    let bad = UpdateManifest { version: "2.0.0", asset_name: "x", sha256: "short", url: "" }
+    let invalid: bool = try {
+        let _ = Updater.check(mut updater, bad)?
+        false
+    } catch {
+        UpdateError.ManifestInvalid(_) => true
+        _ => false
+    }
+    assert invalid
+}
+
+test "staged install verifies checksum and rolls back a failed swap" {
+    let payload = std.bytes.of_str("new build payload")
+    let digest = tdrive.core.hex_encode(std.crypto.sha256(payload.view_of()))
+    let updater = Updater.new("1.0.0")
+    let manifest = UpdateManifest {
+        version: "1.1.0",
+        asset_name: "tdrive.bin",
+        sha256: digest,
+        url: "https://example.invalid/tdrive.bin",
+    }
+    assert Updater.check(mut updater, manifest)?
+
+    let fs = MemoryInstallFs.new()
+    MemoryInstallFs.seed(mut fs, "/opt/tdrive", std.bytes.of_str("old build"))
+    let wrong: Vec<u8> = [1u8, 2, 3]
+    let mismatch: bool = try {
+        Updater.stage(mut updater, mut fs, wrong.view_of(), "/opt/tdrive")?
+        false
+    } catch {
+        UpdateError.ChecksumMismatch => true
+        _ => false
+    }
+    assert mismatch
+    assert !fs.exists("/opt/tdrive.staged")
+
+    assert Updater.check(mut updater, manifest)?
+    Updater.stage(mut updater, mut fs, payload.view_of(), "/opt/tdrive")?
+    assert updater.phase is .Ready
+    assert fs.exists("/opt/tdrive.staged")
+
+    fs.fail_rename_to = "/opt/tdrive"
+    fs.fail_rename_once = true
+    let failed: bool = try {
+        Updater.install(mut updater, mut fs, "/opt/tdrive")?
+        false
+    } catch {
+        UpdateError.InstallFailed(_) => true
+        _ => false
+    }
+    assert failed
+    assert updater.phase is .RolledBack
+    assert fs.exists("/opt/tdrive")
+    assert fs.read("/opt/tdrive")? == std.bytes.of_str("old build")
+
+    fs.fail_rename_to = ""
+    assert Updater.check(mut updater, manifest)?
+    Updater.stage(mut updater, mut fs, payload.view_of(), "/opt/tdrive")?
+    Updater.install(mut updater, mut fs, "/opt/tdrive")?
+    assert updater.phase is .Installed
+    assert fs.exists("/opt/tdrive.previous")
+    assert fs.read("/opt/tdrive")? == payload
+}
+
+test "previous copy is cleaned only after a successful mount init" {
+    let payload = std.bytes.of_str("v2")
+    let digest = tdrive.core.hex_encode(std.crypto.sha256(payload.view_of()))
+    let updater = Updater.new("1.0.0")
+    let manifest = UpdateManifest {
+        version: "2.0.0",
+        asset_name: "tdrive.bin",
+        sha256: digest,
+        url: "https://example.invalid/tdrive.bin",
+    }
+    assert Updater.check(mut updater, manifest)?
+    let fs = MemoryInstallFs.new()
+    MemoryInstallFs.seed(mut fs, "/opt/tdrive", std.bytes.of_str("v1"))
+    Updater.stage(mut updater, mut fs, payload.view_of(), "/opt/tdrive")?
+    Updater.install(mut updater, mut fs, "/opt/tdrive")?
+    assert !Updater.cleanup_after_mount(mut updater, mut fs, "/opt/tdrive", false)
+    assert fs.exists("/opt/tdrive.previous")
+    assert Updater.cleanup_after_mount(mut updater, mut fs, "/opt/tdrive", true)
+    assert !fs.exists("/opt/tdrive.previous")
+    assert updater.cleanup_done
+}

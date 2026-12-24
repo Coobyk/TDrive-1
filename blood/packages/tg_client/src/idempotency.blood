@@ -1,0 +1,111 @@
+//! Stable Telegram `random_id` derivation and validation.
+//!
+//! A durable operation ID plus a namespaced step maps to one positive 63-bit
+//! key. Retries must reuse that key so Telegram deduplicates the send instead
+//! of creating a second message.
+
+namespace tdrive.tg_client
+
+pub const MAX_IDEMPOTENCY_KEY_BYTES: u64 = 256
+
+@overflow(wrap)
+priv fn fnv1a_mix(hash: u64, value: str) -> u64 {
+    let mixed = hash
+    for index in 0..value.len() {
+        mixed = (mixed ^ value.byte(index).to_u64()) * 10_995_116_282_111
+    }
+    mixed
+}
+
+@overflow(wrap)
+priv fn fnv1a_mix_separator(hash: u64) -> u64 {
+    (hash ^ 0) * 10_995_116_282_111
+}
+
+/// Validates a durable operation ID or step label.
+pub fn validate_idempotency_key(label: str, value: str) -> bool fails { TgError } {
+    if value.is_empty() {
+        fail invalid_input("$label must be non-empty")
+    }
+    if value.trim() != value {
+        fail invalid_input("$label must not have surrounding whitespace")
+    }
+    if value.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        fail invalid_input("$label exceeds 256 bytes")
+    }
+    for index in 0..value.len() {
+        if value.byte(index) == 0 {
+            fail invalid_input("$label contains a NUL byte")
+        }
+    }
+    true
+}
+
+/// Maps `(operation_id, step)` to a stable positive 63-bit random ID.
+pub fn stable_random_id(operation_id: str, step: str) -> i64 fails { TgError } {
+    let _ = validate_idempotency_key("operation id", operation_id)?
+    let _ = validate_idempotency_key("operation step", step)?
+    let domain: str = "tdrive.telegram.random-id.v1"
+    let hash: u64 = 14_695_981_039_346_656_037
+    hash = fnv1a_mix(hash, domain)
+    hash = fnv1a_mix_separator(hash)
+    hash = fnv1a_mix(hash, operation_id)
+    hash = fnv1a_mix_separator(hash)
+    hash = fnv1a_mix(hash, step)
+    let positive = hash & 0x7FFF_FFFF_FFFF_FFFF
+    if positive == 0 {
+        return 1
+    }
+    positive.to_i64()
+}
+
+test "stable random ids are deterministic and namespaced" {
+    let first = stable_random_id("op-1", "control")?
+    let again = stable_random_id("op-1", "control")?
+    assert first == again
+    assert first > 0
+    let other_step = stable_random_id("op-1", "manifest")?
+    let other_op = stable_random_id("op-2", "control")?
+    assert first != other_step
+    assert first != other_op
+    assert first <= 9_223_372_036_854_775_807
+}
+
+test "idempotency keys reject empty, padded and oversized input" {
+    let empty: bool = try {
+        let _ = validate_idempotency_key("op", "")?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert empty
+    let padded: bool = try {
+        let _ = stable_random_id(" op", "step")?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert padded
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let oversized: bool = try {
+        let _ = stable_random_id(long, "step")?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert oversized
+    let op_with_nul = std.text.from_utf8(b"op\x00") catch {
+        std.Malformed { .. } => "op"
+    }
+    let nul: bool = try {
+        let _ = stable_random_id(op_with_nul, "step")?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert nul
+}

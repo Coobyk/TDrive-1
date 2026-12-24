@@ -1,0 +1,575 @@
+//! Local media server capability sessions, route parsing and request
+//! validation. Capability tokens are bearer secrets: callers supply random
+//! bytes, and the session store never returns or persists token material in a
+//! session record.
+
+namespace tdrive.media
+
+pub const MIN_TOKEN_BYTES: u64 = 16
+pub const TOKEN_BYTES: u64 = 32
+pub const DEFAULT_SESSION_IDLE_TTL_SECS: u64 = 7200
+
+@derive(Copy, Eq)
+pub enum RouteKind {
+    MediaFile
+    ThumbSource
+    Thumbnail
+    HlsMaster
+    HlsRendition
+    HlsInit
+    HlsSegment
+    Gallery
+}
+
+pub struct Route {
+    pub kind: RouteKind = .MediaFile
+    pub token: str = ""
+    pub detail: str = ""
+    pub msg_id: i64 = 0
+    pub rendition: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Method {
+    Get
+    Head
+    Options
+    Other
+}
+
+pub fn parse_method(name: str) -> Method {
+    if name == "GET" {
+        .Get
+    } else if name == "HEAD" {
+        .Head
+    } else if name == "OPTIONS" {
+        .Options
+    } else {
+        .Other
+    }
+}
+
+/// Encodes caller-supplied random bytes as a capability token. At least 16
+/// bytes are required; extra bytes beyond 32 are ignored.
+pub fn token_from_bytes(random: [u8]) -> str fails { tdrive.core.Error } {
+    if random.len() < MIN_TOKEN_BYTES {
+        fail tdrive.core.Error.InvalidInput("capability token needs at least 16 random bytes")
+    }
+    let n = if random.len() > TOKEN_BYTES { TOKEN_BYTES } else { random.len() }
+    tdrive.core.hex_encode(random[0..n])
+}
+
+/// Constant-time comparison for capability tokens.
+pub fn tokens_equal(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff |= a.byte(i) ^ b.byte(i)
+        i += 1
+    }
+    diff == 0
+}
+
+priv fn route_part_forbidden(part: str) -> bool {
+    part.is_empty() || part.contains("/") || part.contains("\\") || part.contains("..")
+}
+
+priv fn strip_query(path: str) -> str {
+    let parts = path.split("?")
+    if parts.len() > 0 { parts[0].clone() } else { path.clone() }
+}
+
+priv fn parse_positive_i64(text: str) -> Option<i64> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit = (c - '0').to_i64()
+        if value > (9_000_000_000_000_000_000 - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+        i += 1
+    }
+    if value <= 0 { .None } else { .Some(value) }
+}
+
+priv fn valid_rendition(name: str) -> bool {
+    if name.is_empty() || name.len() > 8 {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        let is_lower = c >= 'a' && c <= 'z'
+        let is_digit = c >= '0' && c <= '9'
+        if i == 0 && !is_lower {
+            return false
+        }
+        if !is_lower && !is_digit {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_segment_name(name: str) -> bool {
+    if !name.ends_with(".m4s") || name.len() <= 4 {
+        return false
+    }
+    let stem = name[0..name.len() - 4]
+    parse_positive_i64(stem) is .Some(_)
+}
+
+/// Parses a loopback route. Query strings are ignored; malformed paths,
+/// traversal segments and unknown resources return `None`.
+pub fn parse_route(raw_path: str) -> Option<Route> {
+    let path = strip_query(raw_path)
+    if path.starts_with("/media/file/") {
+        let token = path[12..path.len()]
+        if route_part_forbidden(token) {
+            return .None
+        }
+        return .Some(Route { kind: .MediaFile, token: token.clone() })
+    }
+    if path.starts_with("/media/thumb-source/") {
+        let token = path[20..path.len()]
+        if route_part_forbidden(token) {
+            return .None
+        }
+        return .Some(Route { kind: .ThumbSource, token: token.clone() })
+    }
+    if path.starts_with("/media/thumb/") {
+        let token = path[13..path.len()]
+        if route_part_forbidden(token) {
+            return .None
+        }
+        return .Some(Route { kind: .Thumbnail, token: token.clone() })
+    }
+    if path.starts_with("/media/hls/") {
+        let rest = path[11..path.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() < 2 {
+            return .None
+        }
+        let token = parts[0].clone()
+        if route_part_forbidden(token) {
+            return .None
+        }
+        if parts.len() == 2 && parts[1] == "index.m3u8" {
+            return .Some(Route { kind: .HlsMaster, token: token })
+        }
+        if parts.len() == 3 {
+            let rendition = parts[1].clone()
+            if !valid_rendition(rendition) {
+                return .None
+            }
+            if parts[2] == "init.mp4" {
+                return .Some(Route { kind: .HlsInit, token: token, rendition: rendition })
+            }
+            if valid_segment_name(parts[2]) {
+                return .Some(Route {
+                    kind: .HlsSegment
+                    token: token
+                    detail: parts[2].clone()
+                    rendition: rendition
+                })
+            }
+        }
+        return .None
+    }
+    if path.starts_with("/gallery/") {
+        let rest = path[9..path.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() != 3 {
+            return .None
+        }
+        let token = parts[0].clone()
+        if route_part_forbidden(token) {
+            return .None
+        }
+        let .Some(msg_id) = parse_positive_i64(parts[1]) else {
+            return .None
+        }
+        let kind = parts[2]
+        if kind != "thumbnail" && kind != "preview" && kind != "original" {
+            return .None
+        }
+        return .Some(Route {
+            kind: .Gallery
+            token: token
+            detail: kind.clone()
+            msg_id: msg_id
+            rendition: kind.clone()
+        })
+    }
+    .None
+}
+
+pub struct MediaSession {
+    pub file_id: str = ""
+    pub name: str = ""
+    pub mime: str = ""
+    pub size: u64 = 0
+    pub encrypted: bool = false
+    pub external: bool = false
+    pub issued_at: u64 = 0
+    pub last_touched: u64 = 0
+    pub idle_ttl: u64 = DEFAULT_SESSION_IDLE_TTL_SECS
+    pub expires_at: u64 = 0
+}
+
+pub fn MediaSession.is_expired(session: MediaSession, now: u64) -> bool {
+    if session.expires_at != 0 && now >= session.expires_at {
+        return true
+    }
+    if session.idle_ttl > 0 {
+        let limit = if session.last_touched > std.u64.MAX - session.idle_ttl {
+            std.u64.MAX
+        } else {
+            session.last_touched + session.idle_ttl
+        }
+        if now >= limit {
+            return true
+        }
+    }
+    false
+}
+
+priv struct SessionEntry {
+    token: str = ""
+    session: MediaSession = MediaSession {}
+}
+
+pub struct MediaSessionStore {
+    priv entries: Vec<SessionEntry> = []
+    pub max_sessions: u64 = 0
+}
+
+pub fn MediaSessionStore.new(max_sessions: u64) -> MediaSessionStore {
+    MediaSessionStore { max_sessions: max_sessions }
+}
+
+priv fn session_find_index(store: MediaSessionStore, token: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.entries.len() {
+        if tokens_equal(store.entries[i].token, token) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn session_expire_internal(mut store: MediaSessionStore, now: u64) -> u64 {
+    let before = store.entries.len()
+    store.entries.retain { entry => !entry.session.is_expired(now) }
+    before - store.entries.len()
+}
+
+pub fn MediaSessionStore.register(mut store: MediaSessionStore, token: str, session: MediaSession, now: u64) -> bool fails { tdrive.core.Error } {
+    if route_part_forbidden(token) {
+        fail tdrive.core.Error.InvalidInput("invalid capability token")
+    }
+    if session.file_id.is_empty() && session.name.is_empty() {
+        fail tdrive.core.Error.InvalidInput("session needs a file identity")
+    }
+    let _ = session_expire_internal(mut store, now)
+    if session_find_index(store, token) is .Some(_) {
+        fail tdrive.core.Error.Conflict("session token already registered")
+    }
+    if store.max_sessions > 0 && store.entries.len() >= store.max_sessions {
+        fail tdrive.core.Error.Unavailable("media session budget reached")
+    }
+    let issued = if session.issued_at == 0 { now } else { session.issued_at }
+    let touched = if session.last_touched == 0 { now } else { session.last_touched }
+    let stored = MediaSession { issued_at: issued, last_touched: touched, ..session.clone() }
+    store.entries.push(SessionEntry { token: token.clone(), session: stored })
+    true
+}
+
+/// Resolves a live session and refreshes its idle timer. Expired or unknown
+/// tokens return `None`.
+pub fn MediaSessionStore.lookup(mut store: MediaSessionStore, token: str, now: u64) -> Option<MediaSession> {
+    let _ = session_expire_internal(mut store, now)
+    let .Some(index) = session_find_index(store, token) else {
+        return .None
+    }
+    store.entries[index].session.last_touched = now
+    .Some(store.entries[index].session.clone())
+}
+
+/// Revokes one capability, such as when its viewer closes.
+pub fn MediaSessionStore.revoke_token(mut store: MediaSessionStore, token: str) -> bool {
+    let before = store.entries.len()
+    store.entries.retain { entry => !tokens_equal(entry.token, token) }
+    store.entries.len() != before
+}
+
+/// Vault lock closes encrypted sessions while preserving unrelated clear-media
+/// sessions.
+pub fn MediaSessionStore.revoke_encrypted(mut store: MediaSessionStore) -> u64 {
+    let before = store.entries.len()
+    store.entries.retain { entry => !entry.session.encrypted }
+    before - store.entries.len()
+}
+
+/// Logout and drive switches drop every capability.
+pub fn MediaSessionStore.revoke_all(mut store: MediaSessionStore) -> u64 {
+    let count = store.entries.len()
+    store.entries.clear()
+    count
+}
+
+pub fn MediaSessionStore.sweep(mut store: MediaSessionStore, now: u64) -> u64 {
+    session_expire_internal(mut store, now)
+}
+
+pub fn session_count(store: MediaSessionStore) -> u64 {
+    store.entries.len()
+}
+
+pub struct ValidatedRequest {
+    pub session: MediaSession = MediaSession {}
+    pub route: Route = Route {}
+    pub method: Method = .Get
+    pub range: RangePlan = RangePlan {}
+    pub head: bool = false
+    pub preflight: bool = false
+    pub accepts_ranges: bool = false
+}
+
+/// Validates path, method, token and range for a loopback request. Authorization
+/// failures are reported as `Unauthorized`; range problems are carried in the
+/// returned plan so the HTTP layer can answer `416` with `Content-Range`.
+pub fn MediaSessionStore.validate_request(mut store: MediaSessionStore, method: str, path: str, range_header: str, now: u64) -> ValidatedRequest fails { tdrive.core.Error } {
+    let .Some(route) = parse_route(path) else {
+        fail tdrive.core.Error.NotFound
+    }
+    let parsed_method = parse_method(method)
+    if parsed_method is .Other {
+        fail tdrive.core.Error.NotSupported
+    }
+    let .Some(session) = store.lookup(route.token, now) else {
+        fail tdrive.core.Error.Unauthorized
+    }
+    if parsed_method is .Options {
+        return ValidatedRequest {
+            session: session
+            route: route
+            method: parsed_method
+            range: full_plan(session.size)
+            preflight: true
+        }
+    }
+    if route.kind is .Gallery && parsed_method is .Head {
+        fail tdrive.core.Error.NotSupported
+    }
+    let accepts_ranges = route.kind is .MediaFile | .ThumbSource
+    let range = if accepts_ranges {
+        parse_ranges(range_header, session.size)
+    } else {
+        full_plan(session.size)
+    }
+    ValidatedRequest {
+        session: session
+        route: route
+        method: parsed_method
+        range: range
+        head: parsed_method is .Head
+        accepts_ranges: accepts_ranges
+    }
+}
+
+pub fn http_status_for_error(e: tdrive.core.Error) -> u16 {
+    match e {
+        .Unauthorized => 401
+        .Forbidden(_) => 403
+        .NotFound => 404
+        .Conflict(_) => 409
+        .InvalidInput(_) => 400
+        .NotSupported => 405
+        .TooLarge => 413
+        .Unavailable(_) => 503
+        .Timeout => 504
+        .Cancelled => 499
+        _ => 500
+    }
+}
+
+priv fn base_without_slash(base: str) -> str {
+    let trimmed = base.trim()
+    let n = trimmed.len()
+    if n > 0 && trimmed.byte(n - 1) == '/' {
+        "${trimmed[0..n - 1]}"
+    } else {
+        trimmed.clone()
+    }
+}
+
+pub fn media_url(base_url: str, token: str) -> str {
+    "${base_without_slash(base_url)}/media/file/$token"
+}
+
+pub fn thumb_url(base_url: str, token: str) -> str {
+    "${base_without_slash(base_url)}/media/thumb/$token"
+}
+
+pub fn thumb_source_url(base_url: str, token: str) -> str {
+    "${base_without_slash(base_url)}/media/thumb-source/$token"
+}
+
+pub fn hls_url(base_url: str, token: str) -> str {
+    "${base_without_slash(base_url)}/media/hls/$token/index.m3u8"
+}
+
+pub fn gallery_url(base_url: str, token: str, msg_id: i64, rendition: str) -> str {
+    "${base_without_slash(base_url)}/gallery/$token/$msg_id/$rendition"
+}
+
+test "capability tokens need sufficient caller entropy" {
+    let sixteen: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let token = token_from_bytes(sixteen)?
+    assert token.len() == 32
+    assert token == "000102030405060708090a0b0c0d0e0f"
+    let short: Vec<u8> = [1u8, 2, 3]
+    let rejected = token_from_bytes(short) catch {
+        _ => "rejected".clone()
+    }
+    assert rejected == "rejected"
+    assert tokens_equal(token, "000102030405060708090a0b0c0d0e0f")
+    assert !tokens_equal(token, "000102030405060708090a0b0c0d0e0e")
+}
+
+test "routes parse media, hls and gallery paths" {
+    let media = parse_route("/media/file/abc123") ?? Route {}
+    assert media.kind is .MediaFile
+    assert media.token == "abc123"
+    let hls = parse_route("/media/hls/tok/index.m3u8") ?? Route {}
+    assert hls.kind is .HlsMaster
+    let segment = parse_route("/media/hls/tok/a0/12.m4s") ?? Route {}
+    assert segment.kind is .HlsSegment
+    assert segment.rendition == "a0"
+    assert segment.detail == "12.m4s"
+    let init = parse_route("/media/hls/tok/v/init.mp4") ?? Route {}
+    assert init.kind is .HlsInit
+    let gallery = parse_route("/gallery/tok/42/preview?revision=3") ?? Route {}
+    assert gallery.kind is .Gallery
+    assert gallery.msg_id == 42
+    assert gallery.rendition == "preview"
+    assert parse_route("/media/file/../secret") is .None
+    assert parse_route("/media/hls/tok/../v/init.mp4") is .None
+    assert parse_route("/gallery/tok/0/preview") is .None
+    assert parse_route("/unknown") is .None
+}
+
+priv fn session_fixture(name: str, size: u64, encrypted: bool) -> MediaSession {
+    MediaSession { file_id: "f:1", name: name.clone(), mime: "video/mp4", size: size, encrypted: encrypted }
+}
+
+test "sessions expire and revoke by lifecycle boundary" {
+    let store = MediaSessionStore.new(4)
+    let token_a = token_from_bytes([0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?
+    let token_b = token_from_bytes([1u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?
+    let _ = store.register(token_a, session_fixture("a.mp4", 10, false), 100)?
+    let _ = store.register(token_b, session_fixture("b.mp4", 10, true), 100)?
+    assert session_count(store) == 2
+    let live = store.lookup(token_a, 150) ?? MediaSession {}
+    assert live.size == 10
+    // Keep the encrypted session fresh while the clear session idles out.
+    let _ = store.lookup(token_b, 200)
+    // Idle TTL is two hours from the last touch.
+    assert store.lookup(token_a, 150 + DEFAULT_SESSION_IDLE_TTL_SECS) is .None
+    assert session_count(store) == 1
+    // Vault lock removes encrypted sessions only.
+    let cleared = store.revoke_encrypted()
+    assert cleared == 1
+    assert session_count(store) == 0
+    let _ = store.register(token_b, session_fixture("c.mp4", 10, false), 100)?
+    assert store.revoke_token(token_b)
+    assert session_count(store) == 0
+    let _ = store.register(token_a, session_fixture("d.mp4", 10, true), 100)?
+    assert store.revoke_all() == 1
+    assert session_count(store) == 0
+}
+
+test "session store enforces its capacity and hard expiry" {
+    let store = MediaSessionStore.new(1)
+    let token_a = token_from_bytes([2u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?
+    let token_b = token_from_bytes([3u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?
+    let _ = store.register(token_a, session_fixture("a.mp4", 10, false), 0)?
+    let full = store.register(token_b, session_fixture("b.mp4", 10, false), 0) catch {
+        tdrive.core.Error.Unavailable(_) => true
+        _ => false
+    }
+    assert full
+    assert store.revoke_token(token_a)
+    let hard = MediaSession {
+        file_id: "f:2"
+        name: "hard.mp4"
+        size: 10
+        expires_at: 500
+    }
+    let _ = store.register(token_b, hard, 0)?
+    assert store.lookup(token_b, 499) is .Some(_)
+    assert store.lookup(token_b, 500) is .None
+}
+
+test "request validation rejects bad routes, methods and tokens" {
+    let store = MediaSessionStore.new(0)
+    let token = token_from_bytes([4u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?
+    let _ = store.register(token, session_fixture("movie.mp4", 100, false), 10)?
+    let valid = store.validate_request("GET", "/media/file/$token", "bytes=0-9", 20)?
+    assert valid.head == false
+    assert valid.accepts_ranges
+    assert valid.range.outcome is .Partial
+    assert valid.range.content_range == "bytes 0-9/100"
+    let head = store.validate_request("HEAD", "/media/file/$token", "", 20)?
+    assert head.head
+    assert head.range.outcome is .Full
+    let preflight = store.validate_request("OPTIONS", "/media/file/$token", "", 20)?
+    assert preflight.preflight
+    let missing = store.validate_request("GET", "/media/file/wrong", "", 20) catch {
+        _ => ValidatedRequest { session: MediaSession { file_id: "missing" } }
+    }
+    assert missing.session.file_id == "missing"
+    let bad_method = store.validate_request("POST", "/media/file/$token", "", 20) catch {
+        _ => ValidatedRequest { session: MediaSession { file_id: "bad_method" } }
+    }
+    assert bad_method.session.file_id == "bad_method"
+    let bad_path = store.validate_request("GET", "/nope", "", 20) catch {
+        _ => ValidatedRequest { session: MediaSession { file_id: "bad_path" } }
+    }
+    assert bad_path.session.file_id == "bad_path"
+    let bad_range = store.validate_request("GET", "/media/file/$token", "bytes=500-600", 20)?
+    assert bad_range.range.outcome is .Unsatisfiable
+    assert bad_range.range.content_range == "bytes */100"
+    let gallery = store.validate_request("GET", "/gallery/$token/7/preview", "", 20)?
+    assert gallery.route.kind is .Gallery
+    assert !gallery.accepts_ranges
+    let gallery_head = store.validate_request("HEAD", "/gallery/$token/7/preview", "", 20) catch {
+        _ => ValidatedRequest { session: MediaSession { file_id: "gallery_head" } }
+    }
+    assert gallery_head.session.file_id == "gallery_head"
+}
+
+test "capability URLs and error statuses" {
+    assert media_url("http://127.0.0.1:9/", "t") == "http://127.0.0.1:9/media/file/t"
+    assert thumb_url("http://127.0.0.1:9", "t") == "http://127.0.0.1:9/media/thumb/t"
+    assert thumb_source_url("http://127.0.0.1:9", "t") == "http://127.0.0.1:9/media/thumb-source/t"
+    assert hls_url("http://127.0.0.1:9", "t") == "http://127.0.0.1:9/media/hls/t/index.m3u8"
+    assert gallery_url("http://127.0.0.1:9", "t", 5, "thumbnail") == "http://127.0.0.1:9/gallery/t/5/thumbnail"
+    assert http_status_for_error(tdrive.core.Error.Unauthorized) == 401
+    assert http_status_for_error(tdrive.core.Error.NotFound) == 404
+    assert http_status_for_error(tdrive.core.Error.NotSupported) == 405
+}

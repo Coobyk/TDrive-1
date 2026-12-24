@@ -1,0 +1,10 @@
+//! WebDAV server protocol layer for the TDrive mount.
+//!
+//! This package owns request modeling, routing, path safety, authorization and
+//! deterministic XML generation. It is intentionally independent of a concrete
+//! filesystem: callers implement `Backend` and provide a `SessionValidator`.
+//! See `src/api.md` for the public entry points.
+
+namespace tdrive.mount_dav
+
+pub fn package_ready() -> bool { true }

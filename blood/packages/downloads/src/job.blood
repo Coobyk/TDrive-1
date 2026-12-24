@@ -1,0 +1,250 @@
+//! Folder download state and partial failure reporting.
+//!
+//! A folder download publishes only after all entries settle. Individual file
+//! failures do not abort the remaining files, so the final report lists every
+//! failed path with its stable code and retryability. Cancellation stops new
+//! entries and marks the unfinished work as cancelled.
+
+namespace tdrive.downloads
+
+@derive(Copy, Eq)
+pub enum EntryStatus {
+    Pending
+    Running
+    Downloaded
+    Skipped
+    Failed
+    Cancelled
+}
+
+@derive(Eq)
+pub struct EntryFailure {
+    pub relative_path: str = ""
+    pub kind: FailureKind = .Network
+    pub message: str = ""
+    pub retryable: bool = false
+}
+
+pub struct FolderReport {
+    pub complete: bool = false
+    pub cancelled: bool = false
+    pub files_total: u64 = 0
+    pub files_done: u64 = 0
+    pub files_skipped: u64 = 0
+    pub files_failed: u64 = 0
+    pub bytes_done: u64 = 0
+    pub bytes_total: u64 = 0
+    pub failures: Vec<EntryFailure> = []
+}
+
+pub struct FolderJob {
+    pub plan: DownloadPlan = DownloadPlan {}
+    pub policy: FolderConflict = .Skip
+    pub statuses: Vec<EntryStatus> = []
+    pub bytes_done: u64 = 0
+    pub bytes_total: u64 = 0
+    pub files_done: u64 = 0
+    pub files_skipped: u64 = 0
+    pub files_failed: u64 = 0
+    pub cancelled: bool = false
+    pub complete: bool = false
+    pub failures: Vec<EntryFailure> = []
+}
+
+pub fn FolderJob.new(plan: DownloadPlan, policy: FolderConflict) -> FolderJob {
+    let statuses: Vec<EntryStatus> = []
+    for file in plan.files {
+        statuses.push(.Pending)
+    }
+    FolderJob {
+        plan: plan.clone(),
+        policy: policy,
+        statuses: statuses,
+        bytes_total: plan.total_bytes
+    }
+}
+
+priv fn all_settled(job: FolderJob) -> bool {
+    for status in job.statuses {
+        if status is .Pending || status is .Running {
+            return false
+        }
+    }
+    true
+}
+
+priv fn settle(mut job: FolderJob) {
+    job.complete = all_settled(job) && !job.cancelled
+}
+
+pub fn FolderJob.begin(mut job: FolderJob, index: u64) -> bool {
+    if job.cancelled || index >= job.statuses.len() {
+        return false
+    }
+    if !(job.statuses[index] is .Pending) {
+        return false
+    }
+    job.statuses[index] = .Running
+    true
+}
+
+pub fn FolderJob.complete(mut job: FolderJob, index: u64, bytes: u64) -> bool {
+    if index >= job.statuses.len() || !(job.statuses[index] is .Running) {
+        return false
+    }
+    job.statuses[index] = .Downloaded
+    job.files_done += 1
+    let size = job.plan.files[index].size
+    let bounded = if bytes > size { size } else { bytes }
+    job.bytes_done += bounded
+    settle(mut job)
+    true
+}
+
+pub fn FolderJob.skip(mut job: FolderJob, index: u64) -> bool {
+    if index >= job.statuses.len() {
+        return false
+    }
+    let status = job.statuses[index]
+    if !(status is .Pending) && !(status is .Running) {
+        return false
+    }
+    job.statuses[index] = .Skipped
+    job.files_skipped += 1
+    settle(mut job)
+    true
+}
+
+pub fn FolderJob.fail(mut job: FolderJob, index: u64, error: tdrive.core.Error) -> bool {
+    if index >= job.statuses.len() || !(job.statuses[index] is .Running) {
+        return false
+    }
+    job.statuses[index] = .Failed
+    job.files_failed += 1
+    job.failures.push(EntryFailure {
+        relative_path: job.plan.files[index].relative_path.clone(),
+        kind: classify_error(error),
+        message: error.message(),
+        retryable: error_retryable(error)
+    })
+    if error is .Cancelled {
+        job.cancelled = true
+    }
+    settle(mut job)
+    true
+}
+
+pub fn FolderJob.cancel(mut job: FolderJob) {
+    if job.complete {
+        return
+    }
+    job.cancelled = true
+    for i in 0..job.statuses.len() {
+        let status = job.statuses[i]
+        if status is .Pending || status is .Running {
+            job.statuses[i] = .Cancelled
+        }
+    }
+    job.complete = false
+}
+
+pub fn FolderJob.progress(job: FolderJob) -> tdrive.core.TransferProgress {
+    let status: tdrive.core.TransferStatus = .Running
+    if job.cancelled {
+        status = .Cancelled
+    } else if job.complete && job.files_failed > 0 {
+        status = .Failed
+    } else if job.complete {
+        status = .Done
+    }
+    tdrive.core.TransferProgress {
+        id: job.plan.root_name.clone(),
+        direction: .Download,
+        status: status,
+        name: job.plan.root_name.clone(),
+        bytes_done: job.bytes_done,
+        bytes_total: job.bytes_total,
+        speed_bps: 0,
+        retries: 0,
+        error: "",
+        retryable: false
+    }
+}
+
+pub fn FolderJob.summary(job: FolderJob) -> FolderReport {
+    FolderReport {
+        complete: job.complete,
+        cancelled: job.cancelled,
+        files_total: job.plan.files.len(),
+        files_done: job.files_done,
+        files_skipped: job.files_skipped,
+        files_failed: job.files_failed,
+        bytes_done: job.bytes_done,
+        bytes_total: job.bytes_total,
+        failures: job.failures.clone()
+    }
+}
+
+test "folder job reports partial failures while finishing the rest" {
+    let entries: Vec<TreeEntry> = [
+        TreeEntry { relative_path: "a.txt", size: 10 },
+        TreeEntry { relative_path: "b.txt", size: 20 },
+        TreeEntry { relative_path: "c.txt", size: 30 },
+    ]
+    let plan = plan_folder("/Docs/Project", entries, PlanLimits {})?
+    let job = FolderJob.new(plan, .Rename)
+    assert job.statuses.len() == 3
+    assert job.bytes_total == 60
+    assert FolderJob.begin(mut job, 0)
+    assert FolderJob.complete(mut job, 0, 10)
+    assert FolderJob.begin(mut job, 1)
+    assert FolderJob.fail(mut job, 1, .Io("network drop"))
+    assert FolderJob.skip(mut job, 2)
+    assert job.complete
+    assert !job.cancelled
+    let report = FolderJob.summary(job)
+    assert report.complete
+    assert report.files_done == 1
+    assert report.files_failed == 1
+    assert report.files_skipped == 1
+    assert report.bytes_done == 10
+    assert report.failures.len() == 1
+    assert report.failures[0].relative_path == "b.txt"
+    assert report.failures[0].kind is .Network
+    assert report.failures[0].retryable
+    assert FolderJob.progress(job).status is .Failed
+}
+
+test "folder job cancellation settles unfinished entries" {
+    let entries: Vec<TreeEntry> = [
+        TreeEntry { relative_path: "a.txt", size: 10 },
+        TreeEntry { relative_path: "b.txt", size: 20 },
+    ]
+    let plan = plan_folder("/Docs/Project", entries, PlanLimits {})?
+    let job = FolderJob.new(plan, .Skip)
+    assert FolderJob.begin(mut job, 0)
+    assert FolderJob.complete(mut job, 0, 10)
+    assert FolderJob.begin(mut job, 1)
+    FolderJob.cancel(mut job)
+    assert job.cancelled
+    assert !job.complete
+    assert job.statuses[0] is .Downloaded
+    assert job.statuses[1] is .Cancelled
+    assert !FolderJob.begin(mut job, 1)
+    let report = FolderJob.summary(job)
+    assert report.cancelled
+    assert report.files_done == 1
+    assert FolderJob.progress(job).status is .Cancelled
+}
+
+test "folder job cancel after completion is a no-op" {
+    let entries: Vec<TreeEntry> = [TreeEntry { relative_path: "a.txt", size: 5 }]
+    let plan = plan_folder("/Docs/Project", entries, PlanLimits {})?
+    let job = FolderJob.new(plan, .Skip)
+    assert FolderJob.begin(mut job, 0)
+    assert FolderJob.complete(mut job, 0, 5)
+    assert job.complete
+    FolderJob.cancel(mut job)
+    assert job.complete
+    assert !job.cancelled
+}

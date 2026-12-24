@@ -1,0 +1,622 @@
+//! PROPFIND parsing, deterministic DAV property rendering and HTTP dates.
+
+namespace tdrive.mount_dav
+
+@derive(Copy, Eq)
+pub enum DavProp {
+    DisplayName
+    ResourceType
+    ContentLength
+    LastModified
+    ETag
+    ContentType
+    SupportedLock
+    LockDiscovery
+}
+
+pub fn DavProp.name(prop: DavProp) -> str {
+    match prop {
+        .DisplayName => "displayname"
+        .ResourceType => "resourcetype"
+        .ContentLength => "getcontentlength"
+        .LastModified => "getlastmodified"
+        .ETag => "getetag"
+        .ContentType => "getcontenttype"
+        .SupportedLock => "supportedlock"
+        .LockDiscovery => "lockdiscovery"
+    }
+}
+
+pub fn dav_props_in_order() -> Vec<DavProp> {
+    [
+        .DisplayName,
+        .ResourceType,
+        .ContentLength,
+        .LastModified,
+        .ETag,
+        .ContentType,
+        .SupportedLock,
+        .LockDiscovery,
+    ]
+}
+
+priv fn dav_prop_from_name(name: str) -> Option<DavProp> {
+    if name == "displayname" { return .Some(.DisplayName) }
+    if name == "resourcetype" { return .Some(.ResourceType) }
+    if name == "getcontentlength" { return .Some(.ContentLength) }
+    if name == "getlastmodified" { return .Some(.LastModified) }
+    if name == "getetag" { return .Some(.ETag) }
+    if name == "getcontenttype" { return .Some(.ContentType) }
+    if name == "supportedlock" { return .Some(.SupportedLock) }
+    if name == "lockdiscovery" { return .Some(.LockDiscovery) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum PropKind {
+    AllProp
+    PropName
+    Selected
+}
+
+pub struct PropSpec {
+    pub kind: PropKind = .AllProp
+    pub names: Vec<str> = []
+}
+
+priv fn is_xml_name(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for byte in std.bytes.of_str(text) {
+        let valid = (byte >= 'A' && byte <= 'Z') ||
+            (byte >= 'a' && byte <= 'z') ||
+            (byte >= '0' && byte <= '9') ||
+            byte == '_' || byte == '-' || byte == '.' || byte == ':'
+        if !valid {
+            return false
+        }
+    }
+    true
+}
+
+pub fn local_name(tag: str) -> str {
+    let text = tag.trim()
+    let start: u64 = if text.starts_with("/") { 1 } else { 0 }
+    let end: u64 = loop (cursor: u64 = start) {
+        if cursor >= text.len() {
+            break cursor
+        }
+        let character = text.byte(cursor)
+        if character == ' ' || character == '\t' || character == '\n' || character == '\r' || character == '/' {
+            break cursor
+        }
+        continue(cursor + 1)
+    }
+    let raw = text[start..end]
+    let colon = raw.find(":") catch {
+        _ => return raw.clone()
+    }
+    raw[colon + 1..].clone()
+}
+
+pub fn next_tag(body: str, from: u64) -> Option<(u64, u64)> {
+    let index = from
+    while index < body.len() {
+        if body.byte(index) == '<' {
+            let cursor = index + 1
+            let quote: u8 = 0
+            let found: Option<u64> = loop (position: u64 = cursor, quote_char: u8 = quote) {
+                if position >= body.len() {
+                    break .None
+                }
+                let character = body.byte(position)
+                if quote_char != 0 {
+                    if character == quote_char {
+                        continue(position + 1, 0)
+                    }
+                    continue(position + 1, quote_char)
+                }
+                if character == '"' || character == '\'' {
+                    continue(position + 1, character)
+                }
+                if character == '>' {
+                    break .Some(position)
+                }
+                continue(position + 1, 0)
+            }
+            let .Some(end) = found else {
+                return .None
+            }
+            return .Some((index, end))
+        }
+        index += 1
+    }
+    .None
+}
+
+pub fn xml_well_formed(body: str) -> bool {
+    let stack: Vec<str> = []
+    let at: u64 = 0
+    while at < body.len() {
+        let .Some((lt, gt)) = next_tag(body, at) else {
+            let tail = body[at..].trim()
+            return tail.is_empty() && stack.is_empty()
+        }
+        let inner = body[lt + 1..gt].trim()
+        at = gt + 1
+        if inner.is_empty() {
+            return false
+        }
+        if inner.starts_with("!") || inner.starts_with("?") {
+            continue
+        }
+        if inner.starts_with("/") {
+            let name = local_name(inner[1..].trim())
+            let opened = stack.pop() catch {
+                _ => return false
+            }
+            if opened != name {
+                return false
+            }
+            continue
+        }
+        let self_closing = inner.ends_with("/")
+        let name_text = if self_closing { inner[0..inner.len() - 1].trim() } else { inner }
+        let name = local_name(name_text)
+        if !is_xml_name(name) {
+            return false
+        }
+        if !self_closing {
+            stack.push(name)
+        }
+    }
+    stack.is_empty()
+}
+
+priv fn collect_selected_names(body: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let at: u64 = 0
+    let in_prop = false
+    let depth: u64 = 0
+    while at < body.len() {
+        let .Some((lt, gt)) = next_tag(body, at) else {
+            break
+        }
+        let inner = body[lt + 1..gt].trim()
+        at = gt + 1
+        if inner.is_empty() || inner.starts_with("!") || inner.starts_with("?") {
+            continue
+        }
+        if inner.starts_with("/") {
+            let name = local_name(inner[1..].trim())
+            if in_prop {
+                if depth == 0 && name == "prop" {
+                    break
+                }
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            continue
+        }
+        let self_closing = inner.ends_with("/")
+        let name_text = if self_closing { inner[0..inner.len() - 1].trim() } else { inner }
+        let name = local_name(name_text)
+        if !in_prop {
+            if name == "prop" {
+                if self_closing {
+                    break
+                }
+                in_prop = true
+                depth = 0
+            }
+        } else {
+            if depth == 0 {
+                names.push(name.clone())
+            }
+            if !self_closing {
+                depth += 1
+            }
+        }
+    }
+    names
+}
+
+priv fn has_tag(body: str, wanted: str) -> bool {
+    let at: u64 = 0
+    while at < body.len() {
+        let .Some((lt, gt)) = next_tag(body, at) else {
+            break
+        }
+        let inner = body[lt + 1..gt].trim()
+        at = gt + 1
+        if inner.is_empty() || inner.starts_with("!") || inner.starts_with("?") || inner.starts_with("/") {
+            continue
+        }
+        let self_closing = inner.ends_with("/")
+        let name_text = if self_closing { inner[0..inner.len() - 1].trim() } else { inner }
+        if local_name(name_text) == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a PROPFIND body. An empty body requests all live properties.
+pub fn parse_propfind(body: str) -> PropSpec fails { tdrive.core.Error } {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return PropSpec { kind: .AllProp }
+    }
+    if !xml_well_formed(trimmed) {
+        fail tdrive.core.Error.InvalidInput("malformed PROPFIND XML")
+    }
+    if !has_tag(trimmed, "propfind") {
+        fail tdrive.core.Error.InvalidInput("missing propfind element")
+    }
+    if has_tag(trimmed, "allprop") {
+        return PropSpec { kind: .AllProp }
+    }
+    if has_tag(trimmed, "propname") {
+        return PropSpec { kind: .PropName }
+    }
+    let names = collect_selected_names(trimmed)
+    if names.len() == 0 {
+        fail tdrive.core.Error.InvalidInput("propfind requests no properties")
+    }
+    for name in names {
+        if !is_xml_name(name) {
+            fail tdrive.core.Error.InvalidInput("invalid property name")
+        }
+    }
+    PropSpec { kind: .Selected, names: names }
+}
+
+priv fn pad2(value: i64) -> str {
+    if value < 0 {
+        return "00"
+    }
+    if value < 10 {
+        return "0$value"
+    }
+    "$value"
+}
+
+priv fn pad4(value: i64) -> str {
+    if value < 0 {
+        return "0000"
+    }
+    if value < 10 {
+        return "000$value"
+    }
+    if value < 100 {
+        return "00$value"
+    }
+    if value < 1000 {
+        return "0$value"
+    }
+    "$value"
+}
+
+priv fn weekday_name(index: i64) -> str {
+    match index {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        _ => "Sat",
+    }
+}
+
+priv fn month_name(index: i64) -> str {
+    match index {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+/// Formats a Unix timestamp as an RFC 1123 HTTP date in GMT.
+pub fn http_date(timestamp: i64) -> str {
+    let seconds = if timestamp < 0 { 0 } else { timestamp }
+    let days = seconds / 86400
+    let remainder = seconds % 86400
+    let hour = remainder / 3600
+    let minute = (remainder % 3600) / 60
+    let second = remainder % 60
+    let weekday = (days + 4) % 7
+    let shifted = days + 719468
+    let era = if shifted >= 0 { shifted / 146097 } else { (shifted - 146096) / 146097 }
+    let doe = shifted - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = mp + if mp < 10 { 3 } else { -9 }
+    let year = y + if month <= 2 { 1 } else { 0 }
+    "${weekday_name(weekday)}, ${pad2(day)} ${month_name(month)} ${pad4(year)} ${pad2(hour)}:${pad2(minute)}:${pad2(second)} GMT"
+}
+
+fn extract_owner(body: str) -> Option<str> {
+    let at: u64 = 0
+    let start: Option<u64> = .None
+    let depth: u64 = 0
+    while at < body.len() {
+        let .Some((lt, gt)) = next_tag(body, at) else {
+            break
+        }
+        let inner = body[lt + 1..gt].trim()
+        at = gt + 1
+        if inner.is_empty() || inner.starts_with("!") || inner.starts_with("?") {
+            continue
+        }
+        if inner.starts_with("/") {
+            let name = local_name(inner[1..].trim())
+            if start is .Some(_) {
+                if name == "owner" {
+                    if depth <= 1 {
+                        let owner_start = start ?? 0
+                        return .Some(body[owner_start..lt].trim().clone())
+                    }
+                    depth -= 1
+                }
+            }
+            continue
+        }
+        let self_closing = inner.ends_with("/")
+        let name_text = if self_closing { inner[0..inner.len() - 1].trim() } else { inner }
+        let name = local_name(name_text)
+        if start is .None {
+            if name == "owner" && !self_closing {
+                start = .Some(gt + 1)
+                depth = 1
+            }
+        } else if name == "owner" && !self_closing {
+            depth += 1
+        }
+    }
+    .None
+}
+
+pub fn owner_xml(body: str) -> str {
+    match extract_owner(body) {
+        .Some(owner) => xml_escape(owner),
+        .None => "".clone(),
+    }
+}
+
+priv fn lock_covers(lock: LockInfo, path: str) -> bool {
+    if lock.path == path {
+        return true
+    }
+    if lock.depth_infinity {
+        if lock.path == "/" {
+            return true
+        }
+        if path.starts_with("${lock.path}/") {
+            return true
+        }
+    }
+    false
+}
+
+fn render_activelock(lock: LockInfo) -> str {
+    let out: str = ""
+    out.push("<D:activelock><D:locktype><D:write/></D:locktype>")
+    out.push("<D:lockscope><D:exclusive/></D:lockscope>")
+    out.push("<D:depth>")
+    out.push(if lock.depth_infinity { "infinity" } else { "0" })
+    out.push("</D:depth>")
+    if !lock.owner_xml.is_empty() {
+        out.push("<D:owner>")
+        out.push(lock.owner_xml.clone())
+        out.push("</D:owner>")
+    }
+    out.push("<D:timeout>Second-")
+    out.push("${lock.timeout_secs}")
+    out.push("</D:timeout>")
+    out.push("<D:locktoken><D:href>")
+    out.push(xml_escape(lock.token))
+    out.push("</D:href></D:locktoken>")
+    out.push("<D:lockroot><D:href>")
+    out.push(xml_escape(percent_encode_path(lock.path)))
+    out.push("</D:href></D:lockroot></D:activelock>")
+    out
+}
+
+pub fn lockdiscovery_document(lock: LockInfo) -> str {
+    let out: str = "<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>"
+    out.push(render_activelock(lock))
+    out.push("</D:lockdiscovery></D:prop>")
+    out
+}
+
+priv fn render_prop(prop: DavProp, entry: Entry, locks: Vec<LockInfo>) -> str {
+    let out: str = ""
+    match prop {
+        .DisplayName => {
+            out.push("<D:displayname>")
+            out.push(xml_escape(entry.name))
+            out.push("</D:displayname>")
+        }
+        .ResourceType => {
+            if entry.is_dir {
+                out.push("<D:resourcetype><D:collection/></D:resourcetype>")
+            } else {
+                out.push("<D:resourcetype/>")
+            }
+        }
+        .ContentLength => {
+            let length = if entry.is_dir { 0 } else { entry.size }
+            out.push("<D:getcontentlength>$length</D:getcontentlength>")
+        }
+        .LastModified => {
+            out.push("<D:getlastmodified>")
+            out.push(http_date(entry.modified))
+            out.push("</D:getlastmodified>")
+        }
+        .ETag => {
+            out.push("<D:getetag>")
+            out.push(xml_escape(entry_etag(entry)))
+            out.push("</D:getetag>")
+        }
+        .ContentType => {
+            out.push("<D:getcontenttype>")
+            out.push(xml_escape(entry_content_type(entry)))
+            out.push("</D:getcontenttype>")
+        }
+        .SupportedLock => {
+            out.push("<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>")
+        }
+        .LockDiscovery => {
+            out.push("<D:lockdiscovery>")
+            for lock in locks {
+                if lock_covers(lock, entry.path) {
+                    out.push(render_activelock(lock))
+                }
+            }
+            out.push("</D:lockdiscovery>")
+        }
+    }
+    out
+}
+
+/// Renders a `multistatus` PROPFIND response with a fixed property order.
+pub fn render_multistatus(
+    entries: Vec<Entry>,
+    spec: PropSpec,
+    capability_path: str,
+    locks: Vec<LockInfo>,
+) -> str {
+    let out: str = "<D:multistatus xmlns:D=\"DAV:\">"
+    for entry in entries {
+        out.push("<D:response><D:href>")
+        out.push(xml_escape(href_for(capability_path, entry.path, entry.is_dir)))
+        out.push("</D:href>")
+        out.push("<D:propstat><D:prop>")
+        if spec.kind is .PropName {
+            for prop in dav_props_in_order() {
+                out.push("<D:")
+                out.push(prop.name())
+                out.push("/>")
+            }
+        } else if spec.kind is .AllProp {
+            for prop in dav_props_in_order() {
+                out.push(render_prop(prop, entry, locks))
+            }
+        } else {
+            for prop in dav_props_in_order() {
+                if spec.names.contains(prop.name()) {
+                    out.push(render_prop(prop, entry, locks))
+                }
+            }
+        }
+        out.push("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")
+        if spec.kind is .Selected {
+            let unknown: Vec<str> = []
+            for name in spec.names {
+                if dav_prop_from_name(name) is .None {
+                    unknown.push(name.clone())
+                }
+            }
+            unknown.sort()
+            if unknown.len() > 0 {
+                out.push("<D:propstat><D:prop>")
+                for name in unknown {
+                    out.push("<D:")
+                    out.push(xml_escape(name))
+                    out.push("/>")
+                }
+                out.push("</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>")
+            }
+        }
+        out.push("</D:response>")
+    }
+    out.push("</D:multistatus>")
+    out
+}
+
+test "propfind body parsing" {
+    let empty = parse_propfind("")?
+    assert empty.kind is .AllProp
+    let all = parse_propfind("<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>")?
+    assert all.kind is .AllProp
+    let names = parse_propfind("<D:propfind xmlns:D=\"DAV:\"><D:propname/></D:propfind>")?
+    assert names.kind is .PropName
+    let selected = parse_propfind("<D:propfind xmlns:D=\"DAV:\"><D:prop><D:getetag/><D:displayname/></D:prop></D:propfind>")?
+    assert selected.kind is .Selected
+    assert selected.names.len() == 2
+    assert selected.names[0] == "getetag"
+    let broken: bool = try {
+        let _ = parse_propfind("<D:propfind><D:prop>")?
+        false
+    } catch {
+        _ => true
+    }
+    assert broken
+    let wrong: bool = try {
+        let _ = parse_propfind("<D:other/>")?
+        false
+    } catch {
+        _ => true
+    }
+    assert wrong
+}
+
+test "http date formats known timestamps" {
+    assert http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert http_date(1_700_000_000) == "Tue, 14 Nov 2023 22:13:20 GMT"
+    assert http_date(1_704_067_200) == "Mon, 01 Jan 2024 00:00:00 GMT"
+}
+
+test "propfind output escapes names and keeps deterministic order" {
+    let entries: Vec<Entry> = [
+        Entry {
+            name: "a&b<c>.txt",
+            path: "/a&b<c>.txt",
+            is_dir: false,
+            size: 4,
+            modified: 0,
+            revision: 2,
+        },
+    ]
+    let spec = PropSpec { kind: .AllProp }
+    let locks: Vec<LockInfo> = []
+    let xml = render_multistatus(entries, spec, "", locks)
+    assert xml.starts_with("<D:multistatus xmlns:D=\"DAV:\">")
+    assert xml.contains("<D:href>/a%26b%3Cc%3E.txt</D:href>")
+    assert xml.contains("<D:displayname>a&amp;b&lt;c&gt;.txt</D:displayname>")
+    let etag_pos = xml.find("<D:getetag>") ?? 0
+    let length_pos = xml.find("<D:getcontentlength>") ?? 0
+    assert length_pos < etag_pos
+    assert xml.contains("HTTP/1.1 200 OK")
+}
+
+test "owner extraction escapes XML" {
+    let body = "<D:lockinfo xmlns:D=\"DAV:\"><D:owner><D:href>mailto:a&amp;b</D:href></D:owner></D:lockinfo>"
+    let owner = owner_xml(body)
+    assert owner.contains("&lt;D:href&gt;")
+    assert !owner.contains("<D:href>")
+    let document = lockdiscovery_document(LockInfo {
+        token: "opaquelocktoken:t1",
+        path: "/x",
+        depth_infinity: true,
+        timeout_secs: 600,
+        owner_xml: owner,
+    })
+    assert document.contains("opaquelocktoken:t1")
+    assert document.contains("<D:depth>infinity</D:depth>")
+}

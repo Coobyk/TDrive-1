@@ -1,0 +1,482 @@
+namespace tdrive.tg_protocol
+
+//! MTProto transport framing and obfuscated2 header handling.
+//!
+//! Supported transports: abridged (`0xef`), intermediate (`0xeeeeeeee`) and
+//! full (a plain 4-byte little-endian length prefix).  `StreamDecoder` accepts
+//! arbitrary TCP chunk boundaries and yields complete frames as they arrive.
+
+/// Transport modes understood by the wire layer.
+@derive(Copy, Eq)
+pub enum TransportKind {
+    Abridged
+    Intermediate
+    Full
+}
+
+/// Marker byte that opens an abridged stream.
+pub const ABRIDGED_MARKER: u8 = 0xef
+
+/// Marker word that opens an intermediate stream.
+pub const INTERMEDIATE_MARKER: u32 = 0xeeeeeeee
+
+/// Marker word used by obfuscated2 for padded intermediate transport.
+pub const PADDED_INTERMEDIATE_MARKER: u32 = 0xdddddddd
+
+/// Fixed obfuscated2 header length.
+pub const OBSCURED_HEADER_BYTES: u64 = 64
+
+/// Default upper bound for a single inbound frame (16 MiB).
+pub const DEFAULT_MAX_FRAME: u64 = 16_777_216
+
+/// Encodes one payload as a standalone abridged frame including its marker.
+pub fn encode_abridged_frame(payload: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(ABRIDGED_MARKER)
+    let len = payload.len()
+    if len > 0xffffff {
+        fail tdrive.core.Error.Protocol("abridged frame exceeds the 24-bit length limit")
+    }
+    if len % 4 == 0 && len / 4 < 127 {
+        out.push_byte((len / 4).to_u8())
+    } else {
+        out.push_byte(0x7f)
+        let l = len.to_u32()
+        out.push_byte((l & 0xff).to_u8())
+        out.push_byte(((l >> 8) & 0xff).to_u8())
+        out.push_byte(((l >> 16) & 0xff).to_u8())
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes one payload as a standalone intermediate frame.
+pub fn encode_intermediate_frame(payload: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    let len = payload.len()
+    if len > 0xffffff {
+        fail tdrive.core.Error.Protocol("intermediate frame exceeds the 24-bit length limit")
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + len)
+    out.push_u32_le(INTERMEDIATE_MARKER)
+    out.push_u32_le(len.to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes one payload as a standalone full-transport frame.
+pub fn encode_full_frame(payload: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    let len = payload.len()
+    if len > 0xffffff {
+        fail tdrive.core.Error.Protocol("full frame exceeds the 24-bit length limit")
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + len)
+    out.push_u32_le(len.to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes one payload for the chosen transport.
+pub fn encode_frame(kind: TransportKind, payload: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    match kind {
+        .Abridged => encode_abridged_frame(payload)?
+        .Intermediate => encode_intermediate_frame(payload)?
+        .Full => encode_full_frame(payload)?
+    }
+}
+
+/// Incremental decoder that accepts arbitrary chunk splits.
+pub struct StreamDecoder {
+    pub kind: TransportKind
+    pub started: bool
+    pub max_frame: u64
+    pub buf: Vec<u8>
+    pub pos: u64
+}
+
+/// Creates a decoder waiting for the transport marker of `kind`.
+pub fn StreamDecoder.new(kind: TransportKind, max_frame: u64) -> StreamDecoder {
+    StreamDecoder { kind: kind, started: false, max_frame: max_frame, buf: [], pos: 0 }
+}
+
+/// Appends bytes and returns every complete frame now available.
+pub fn StreamDecoder.push(mut d: StreamDecoder, data: [u8]) -> Vec<Vec<u8>> fails { tdrive.core.Error } {
+    let i: u64 = 0
+    while i < data.len() {
+        d.buf.push(data[i])
+        i += 1
+    }
+    let frames: Vec<Vec<u8>> = []
+    if !d.started {
+        if !d.try_marker()? {
+            return frames
+        }
+    }
+    while d.next_frame()? is .Some(frame) {
+        frames.push(frame)
+    }
+    d.compact()
+    frames
+}
+
+/// Bytes currently buffered but not yet decoded.
+pub fn StreamDecoder.buffered(d: StreamDecoder) -> u64 {
+    d.buf.len() - d.pos
+}
+
+/// Consumes the transport marker if enough bytes are buffered; returns false
+/// when more bytes are needed.
+pub fn StreamDecoder.try_marker(mut d: StreamDecoder) -> bool fails { tdrive.core.Error } {
+    let avail = d.buffered()
+    match d.kind {
+        .Full => {
+            d.started = true
+            true
+        }
+        .Abridged => {
+            if avail < 1 { return false }
+            if d.buf[d.pos] != ABRIDGED_MARKER {
+                fail tdrive.core.Error.Protocol("expected abridged transport marker")
+            }
+            d.pos += 1
+            d.started = true
+            true
+        }
+        .Intermediate => {
+            if avail < 4 { return false }
+            let marker = read_le32(d.buf, d.pos)
+            if marker != INTERMEDIATE_MARKER {
+                fail tdrive.core.Error.Protocol("expected intermediate transport marker")
+            }
+            d.pos += 4
+            d.started = true
+            true
+        }
+    }
+}
+
+/// Decodes one frame from the buffer, or returns .None when it is incomplete.
+pub fn StreamDecoder.next_frame(mut d: StreamDecoder) -> Option<Vec<u8>> fails { tdrive.core.Error } {
+    let avail = d.buffered()
+    if avail == 0 {
+        return .None
+    }
+    let header_len: u64 = 0
+    let frame_len: u64 = 0
+    match d.kind {
+        .Abridged => {
+            let first = d.buf[d.pos]
+            if first == 0x7f {
+                if avail < 4 { return .None }
+                header_len = 4
+                frame_len = d.buf[d.pos + 1].to_u64()
+                    | (d.buf[d.pos + 2].to_u64() << 8)
+                    | (d.buf[d.pos + 3].to_u64() << 16)
+            } else {
+                header_len = 1
+                frame_len = first.to_u64() * 4
+            }
+        }
+        .Intermediate | .Full => {
+            if avail < 4 { return .None }
+            header_len = 4
+            frame_len = read_le32(d.buf, d.pos).to_u64()
+        }
+    }
+    if frame_len == 0 {
+        fail tdrive.core.Error.Protocol("transport frame has zero length")
+    }
+    if frame_len > d.max_frame {
+        fail tdrive.core.Error.Protocol("transport frame exceeds the configured limit")
+    }
+    if d.buffered() < header_len + frame_len {
+        return .None
+    }
+    let payload: Vec<u8> = []
+    let start = d.pos + header_len
+    let end = start + frame_len
+    let i = start
+    while i < end {
+        payload.push(d.buf[i])
+        i += 1
+    }
+    d.pos = end
+    .Some(payload)
+}
+
+/// Drops the consumed prefix of the decode buffer.
+pub fn StreamDecoder.compact(mut d: StreamDecoder) {
+    if d.pos == 0 {
+        return
+    }
+    if d.pos >= d.buf.len() {
+        d.buf = []
+        d.pos = 0
+        return
+    }
+    let rest: Vec<u8> = []
+    let i = d.pos
+    while i < d.buf.len() {
+        rest.push(d.buf[i])
+        i += 1
+    }
+    d.buf = rest
+    d.pos = 0
+}
+
+/// Decoded obfuscated2 header fields.
+pub struct Obfuscated2Header {
+    pub raw: [u8; 64]
+    pub kind: TransportKind
+    pub dc_id: i16
+}
+
+/// Derived AES-CTR keys for an obfuscated2 stream.
+pub struct Obfuscated2Keys {
+    pub encrypt_key: [u8; 32]
+    pub encrypt_iv: [u8; 16]
+    pub decrypt_key: [u8; 32]
+    pub decrypt_iv: [u8; 16]
+}
+
+/// Validates a 64-byte obfuscated2 header and extracts its protocol and DC.
+///
+/// Rejects the HTTP method prefixes and markers the specification forbids so
+/// a peer cannot mistake the random header for another protocol.
+pub fn decode_obfuscated2(data: [u8]) -> Obfuscated2Header fails { tdrive.core.Error } {
+    if data.len() != OBSCURED_HEADER_BYTES {
+        fail tdrive.core.Error.Protocol("obfuscated2 header must be 64 bytes")
+    }
+    if data[0] == ABRIDGED_MARKER {
+        fail tdrive.core.Error.Protocol("obfuscated2 header starts with the abridged marker")
+    }
+    let prefix = read_le32(data, 0)
+    if prefix == 0x44414548 || prefix == 0x54534f50 || prefix == 0x20544547
+        || prefix == 0x4954504f || prefix == INTERMEDIATE_MARKER
+        || prefix == PADDED_INTERMEDIATE_MARKER || prefix == 0x02010316 {
+        fail tdrive.core.Error.Protocol("obfuscated2 header uses a reserved prefix")
+    }
+    if read_le32(data, 4) == 0 {
+        fail tdrive.core.Error.Protocol("obfuscated2 header has an all-zero word")
+    }
+    let tag = read_le32(data, 56)
+    let kind: TransportKind = .Abridged
+    if tag == 0xefefefef {
+        kind = .Abridged
+    } else if tag == INTERMEDIATE_MARKER || tag == PADDED_INTERMEDIATE_MARKER {
+        kind = .Intermediate
+    } else {
+        fail tdrive.core.Error.Protocol("unsupported obfuscated2 protocol tag")
+    }
+    let dc_raw = read_le16(data, 60)
+    let raw: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < 64 {
+        raw[i] = data[i]
+        i += 1
+    }
+    Obfuscated2Header { raw: raw, kind: kind, dc_id: dc_raw.to_i16() }
+}
+
+/// Builds an obfuscated2 header from caller-supplied entropy.
+///
+/// Deterministic so callers and tests can supply a fixed byte source; the
+/// header still must satisfy the specification's prefix constraints.
+pub fn build_obfuscated2(entropy: [u8; 64], kind: TransportKind, dc_id: i16) -> Obfuscated2Header fails { tdrive.core.Error } {
+    let raw = entropy
+    raw[56] = 0
+    raw[57] = 0
+    raw[58] = 0
+    raw[59] = 0
+    match kind {
+        .Abridged => {
+            raw[56] = 0xef
+            raw[57] = 0xef
+            raw[58] = 0xef
+            raw[59] = 0xef
+        }
+        .Intermediate => {
+            raw[56] = 0xee
+            raw[57] = 0xee
+            raw[58] = 0xee
+            raw[59] = 0xee
+        }
+        .Full => {
+            fail tdrive.core.Error.Protocol("obfuscated2 cannot carry the full transport")
+        }
+    }
+    let dc = dc_id.to_u16()
+    raw[60] = (dc & 0xff).to_u8()
+    raw[61] = ((dc >> 8) & 0xff).to_u8()
+    raw[62] = 0xff
+    raw[63] = 0xff
+    decode_obfuscated2(raw)?
+}
+
+/// Derives the client encrypt/decrypt key and IV material from the header.
+pub fn Obfuscated2Header.keys(h: Obfuscated2Header) -> Obfuscated2Keys {
+    let enc_src: [u8; 32] = [0; 32]
+    let dec_src: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        enc_src[i] = h.raw[8 + i]
+        dec_src[i] = h.raw[39 - i]
+        i += 1
+    }
+    let encrypt_key = std.crypto.sha256(enc_src)
+    let decrypt_key = std.crypto.sha256(dec_src)
+    let encrypt_iv: [u8; 16] = [0; 16]
+    let decrypt_iv: [u8; 16] = [0; 16]
+    i = 0
+    while i < 16 {
+        encrypt_iv[i] = h.raw[40 + i]
+        decrypt_iv[i] = h.raw[55 - i]
+        i += 1
+    }
+    Obfuscated2Keys { encrypt_key: encrypt_key, encrypt_iv: encrypt_iv, decrypt_key: decrypt_key, decrypt_iv: decrypt_iv }
+}
+
+priv fn read_le16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn read_le32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+test "abridged framing round-trips through split buffers" {
+    let b = std.bytes.Bytes.new()
+    write_u64(mut b, 0x1122334455667788)
+    let payload: Vec<u8> = []
+    for byte in b.view_of() {
+        payload.push(byte)
+    }
+    let frame = encode_abridged_frame(payload.view_of())?
+    assert frame[0] == ABRIDGED_MARKER
+    let d = StreamDecoder.new(.Abridged, DEFAULT_MAX_FRAME)
+    let out: Vec<Vec<u8>> = []
+    for byte in frame {
+        let chunk: Vec<u8> = []
+        chunk.push(byte)
+        let got = d.push(chunk.view_of())?
+        for f in move got {
+            out.push(f)
+        }
+    }
+    assert out.len() == 1
+    assert out[0].len() == 8
+    assert out[0][0] == 0x88 && out[0][7] == 0x11
+    assert d.buffered() == 0
+}
+
+test "abridged long-form length crosses 127 words" {
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < 512 {
+        payload.push((i % 251).to_u8())
+        i += 1
+    }
+    let frame = encode_abridged_frame(payload.view_of())?
+    assert frame[0] == ABRIDGED_MARKER
+    assert frame[1] == 0x7f
+    let d = StreamDecoder.new(.Abridged, DEFAULT_MAX_FRAME)
+    let got = d.push(frame.view_of())?
+    assert got.len() == 1
+    assert got[0].len() == 512
+    assert got[0][511] == payload[511]
+}
+
+test "intermediate framing round-trips through split buffers" {
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < 12 {
+        payload.push(i.to_u8())
+        i += 1
+    }
+    let frame = encode_intermediate_frame(payload.view_of())?
+    assert frame.len() == 4 + 4 + 12
+    let d = StreamDecoder.new(.Intermediate, DEFAULT_MAX_FRAME)
+    let first = d.push(frame.view_of()[0..6])?
+    assert first.len() == 0
+    let rest = d.push(frame.view_of()[6..])?
+    assert rest.len() == 1
+    assert rest[0].len() == 12
+    assert rest[0][11] == 11
+}
+
+test "full transport frames decode without a marker" {
+    let payload: Vec<u8> = []
+    payload.push('A')
+    payload.push('B')
+    let frame = encode_full_frame(payload.view_of())?
+    let d = StreamDecoder.new(.Full, DEFAULT_MAX_FRAME)
+    let got = d.push(frame.view_of())?
+    assert got.len() == 1
+    assert got[0].len() == 2
+    assert got[0][0] == 'A' && got[0][1] == 'B'
+}
+
+test "decoder rejects wrong markers and oversized frames" {
+    let wrong = std.bytes.Bytes.new()
+    wrong.push_byte(0xee)
+    let d = StreamDecoder.new(.Abridged, DEFAULT_MAX_FRAME)
+    let wrong_marker = try { let _ = d.push(wrong.view_of())?; false } catch { _ => true }
+    assert wrong_marker
+    let big = std.bytes.Bytes.new()
+    big.push_byte(0xef)
+    big.push_byte(4)
+    let small = StreamDecoder.new(.Abridged, 8)
+    let too_big = try { let _ = small.push(big.view_of())?; false } catch { _ => true }
+    assert too_big
+}
+
+test "obfuscated2 header validates and derives keys" {
+    let entropy: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < 64 {
+        entropy[i] = (i + 1).to_u8()
+        i += 1
+    }
+    let header = build_obfuscated2(entropy, .Abridged, 2)?
+    assert header.kind == .Abridged
+    assert header.dc_id == 2
+    let keys = header.keys()
+    assert keys.encrypt_key.len() == 32
+    assert keys.encrypt_key[0] == std.crypto.sha256(entropy[8..40])[0]
+    let dec_src: [u8; 32] = [0; 32]
+    let j: u64 = 0
+    while j < 32 {
+        dec_src[j] = entropy[39 - j]
+        j += 1
+    }
+    assert keys.decrypt_key[0] == std.crypto.sha256(dec_src)[0]
+    assert keys.decrypt_iv[0] == entropy[55]
+    let rebuilt = decode_obfuscated2(header.raw)?
+    assert rebuilt.dc_id == 2
+    assert rebuilt.kind == .Abridged
+}
+
+test "obfuscated2 rejects reserved prefixes and bad lengths" {
+    let entropy: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < 64 {
+        entropy[i] = (i + 1).to_u8()
+        i += 1
+    }
+    let bad_len = try { let _ = decode_obfuscated2(entropy[0..32])?; false } catch { _ => true }
+    assert bad_len
+    let http = entropy
+    http[0] = 'P'
+    http[1] = 'O'
+    http[2] = 'S'
+    http[3] = 'T'
+    let http_rejected = try { let _ = decode_obfuscated2(http)?; false } catch { _ => true }
+    assert http_rejected
+    let zero: [u8; 64] = [0; 64]
+    let zero_rejected = try { let _ = decode_obfuscated2(zero)?; false } catch { _ => true }
+    assert zero_rejected
+    let full_rejected = try { let _ = build_obfuscated2(entropy, .Full, 2)?; false } catch { _ => true }
+    assert full_rejected
+}

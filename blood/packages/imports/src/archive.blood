@@ -1,0 +1,839 @@
+//! Archive entry scanning and import planning for zip, tar and tar.gz bytes.
+//!
+//! The scanner is intentionally minimal and strict: it parses only the
+//! central directory (zip) and tar headers, never trusts a declared size past
+//! the available input, rejects zip-slip/absolute members and skips symlinks,
+//! hardlinks, devices and other special entries. Planning then applies the
+//! shared size/part limits, drops empty files and derives the folder set the
+//! import will create.
+
+namespace tdrive.imports
+
+pub const MIB: u64 = 1_048_576
+pub const DEFAULT_ARCHIVE_DECOMPRESS_LIMIT: u64 = 512 * MIB
+pub const MAX_IMPORT_ITEMS: u64 = 10_000
+pub const MAX_ARCHIVE_SCAN_ENTRIES: u64 = 40_000
+pub const IMPORT_UPLOAD_BATCH_SIZE: u64 = 128
+pub const MAX_IMPORT_ERROR_DETAILS: u64 = 20
+
+@derive(Eq)
+pub struct ArchiveEntry {
+    pub rel_path: str
+    pub size: u64
+    pub is_dir: bool
+}
+
+pub struct ScanOptions {
+    pub max_entries: u64 = MAX_ARCHIVE_SCAN_ENTRIES
+    pub max_decompressed_bytes: u64 = DEFAULT_ARCHIVE_DECOMPRESS_LIMIT
+    pub apply_ignore_policy: bool = true
+}
+
+pub struct ArchiveScan {
+    pub entries: Vec<ArchiveEntry> = []
+    pub ignored: u64 = 0
+    pub skipped_unsafe: u64 = 0
+    pub skipped_special: u64 = 0
+    pub malformed: u64 = 0
+    pub scan_limit_exceeded: bool = false
+}
+
+pub struct ArchivePlanOptions {
+    pub encrypted: bool = false
+    pub max_entries: u64 = MAX_ARCHIVE_SCAN_ENTRIES
+    pub max_decompressed_bytes: u64 = DEFAULT_ARCHIVE_DECOMPRESS_LIMIT
+    pub max_items: u64 = MAX_IMPORT_ITEMS
+    pub apply_ignore_policy: bool = true
+}
+
+pub struct ArchivePlan {
+    pub strip_root: str = ""
+    pub entries: Vec<ArchiveEntry> = []
+    pub folders: Vec<str> = []
+    pub file_count: u64 = 0
+    pub folder_count: u64 = 0
+    pub bytes: u64 = 0
+    pub oversize: u64 = 0
+    pub empty: u64 = 0
+    pub ignored: u64 = 0
+    pub skipped_unsafe: u64 = 0
+    pub skipped_special: u64 = 0
+    pub malformed: u64 = 0
+    pub limit_exceeded: bool = false
+    pub scan_limit_exceeded: bool = false
+}
+
+priv fn read_u16_le(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn is_zero_block(block: [u8]) -> bool {
+    for b in block {
+        if b != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_eocd(data: [u8]) -> Option<u64> {
+    if data.len() < 22 {
+        return .None
+    }
+    let window: u64 = 22 + 65_535
+    let min = if data.len() > window { data.len() - window } else { 0 }
+    let i = data.len()
+    while i > min {
+        i -= 1
+        if i + 22 <= data.len() && data[i] == 'P' && data[i + 1] == 'K' && data[i + 2] == 5 && data[i + 3] == 6 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn zip_entry_special(external_attr: u32) -> bool {
+    let unix_mode = external_attr >> 16
+    let kind = unix_mode & 0xF000
+    kind != 0 && kind != 0x8000 && kind != 0x4000
+}
+
+priv fn zip_entry_dir(name: str, external_attr: u32) -> bool {
+    if name.ends_with("/") {
+        return true
+    }
+    let unix_mode = external_attr >> 16
+    (unix_mode & 0xF000) == 0x4000
+}
+
+priv fn count_ignored_root(mut roots: Set<str>, rel_path: str, is_dir: bool) -> bool {
+    let .Some(root) = ignored_archive_root(rel_path, is_dir) else {
+        return false
+    }
+    if !roots.contains(root) {
+        roots.insert(root.clone())
+        return true
+    }
+    false
+}
+
+priv fn scan_zip(data: [u8], options: ScanOptions, mut scan: ArchiveScan) fails { tdrive.core.Error } {
+    let .Some(eocd) = find_eocd(data) else {
+        fail tdrive.core.Error.InvalidInput("zip end of central directory not found")
+    }
+    let total = read_u16_le(data, eocd + 10).to_u64()
+    let cd_size = read_u32_le(data, eocd + 12).to_u64()
+    let cd_offset = read_u32_le(data, eocd + 16).to_u64()
+    if total == 0xFFFF || cd_size == 0xFFFFFFFF || cd_offset == 0xFFFFFFFF {
+        fail tdrive.core.Error.NotSupported
+    }
+    if cd_offset > data.len() || cd_size > data.len() - cd_offset {
+        fail tdrive.core.Error.InvalidInput("zip central directory out of range")
+    }
+    let pos = cd_offset
+    let count: u64 = 0
+    let seen: u64 = 0
+    let roots = Set.new<str>()
+    while count < total {
+        if pos + 46 > data.len() {
+            fail tdrive.core.Error.InvalidInput("truncated zip central directory")
+        }
+        if data[pos] != 'P' || data[pos + 1] != 'K' || data[pos + 2] != 1 || data[pos + 3] != 2 {
+            fail tdrive.core.Error.InvalidInput("bad zip central directory header")
+        }
+        count += 1
+        seen += 1
+        if seen > options.max_entries {
+            scan.scan_limit_exceeded = true
+            return
+        }
+        let name_len = read_u16_le(data, pos + 28).to_u64()
+        let extra_len = read_u16_le(data, pos + 30).to_u64()
+        let comment_len = read_u16_le(data, pos + 32).to_u64()
+        let external_attr = read_u32_le(data, pos + 38)
+        let uncompressed = read_u32_le(data, pos + 24).to_u64()
+        let next = pos + 46 + name_len + extra_len + comment_len
+        if next > data.len() || next < pos {
+            fail tdrive.core.Error.InvalidInput("truncated zip entry")
+        }
+        let name_slice = data[pos + 46..pos + 46 + name_len]
+        let name = std.text.from_utf8_slice(name_slice) catch {
+            std.Malformed { .. } => ""
+        }
+        pos = next
+        if name.is_empty() {
+            scan.malformed += 1
+            continue
+        }
+        if zip_entry_special(external_attr) {
+            scan.skipped_special += 1
+            continue
+        }
+        let .Some(rel) = sanitize_archive_path(name) else {
+            scan.skipped_unsafe += 1
+            continue
+        }
+        let is_dir = zip_entry_dir(name, external_attr)
+        if options.apply_ignore_policy && count_ignored_root(mut roots, rel, is_dir) {
+            scan.ignored += 1
+            continue
+        }
+        if uncompressed == 0xFFFFFFFF {
+            scan.malformed += 1
+            continue
+        }
+        scan.entries.push(ArchiveEntry { rel_path: rel, size: if is_dir { 0 } else { uncompressed }, is_dir: is_dir })
+    }
+}
+
+priv fn parse_octal(bytes: [u8]) -> Option<u64> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    if bytes[0] & 0x80 != 0 {
+        let value: u64 = 0
+        let i: u64 = 1
+        while i < bytes.len() {
+            if value > (std.u64.MAX - bytes[i].to_u64()) / 256 {
+                return .Some(std.u64.MAX)
+            }
+            value = value * 256 + bytes[i].to_u64()
+            i += 1
+        }
+        return .Some(value)
+    }
+    let i: u64 = 0
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == 0) {
+        i += 1
+    }
+    let value: u64 = 0
+    let digits: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 0 || c == ' ' {
+            break
+        }
+        if c < '0' || c > '7' {
+            return .None
+        }
+        if value > (std.u64.MAX - (c - '0').to_u64()) / 8 {
+            return .Some(std.u64.MAX)
+        }
+        value = value * 8 + (c - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 {
+        return .Some(0)
+    }
+    .Some(value)
+}
+
+priv fn tar_field_str(block: [u8], start: u64, width: u64) -> str {
+    let end = start
+    while end < start + width && block[end] != 0 {
+        end += 1
+    }
+    let slice = block[start..end]
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn tar_checksum_ok(block: [u8]) -> bool {
+    let .Some(expected) = parse_octal(block[148..156]) else {
+        return false
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < 512 {
+        if i >= 148 && i < 156 {
+            total += 32
+        } else {
+            total += block[i].to_u64()
+        }
+        i += 1
+    }
+    total == expected
+}
+
+priv fn tar_magic_ustar(block: [u8]) -> bool {
+    block[257] == 'u' && block[258] == 's' && block[259] == 't' && block[260] == 'a' && block[261] == 'r'
+}
+
+priv fn index_of_text(text: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(0)
+    }
+    if needle.len() > text.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i + needle.len() <= text.len() {
+        if text[i..i + needle.len()].starts_with(needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pax_path(content: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(content)
+    let lines = text.lines()
+    for line in lines {
+        let .Some(at) = index_of_text(line, "path=") else {
+            continue
+        }
+        let value: str = line[at + 5..line.len()].clone()
+        if !value.is_empty() {
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+priv fn scan_tar(data: [u8], options: ScanOptions, mut scan: ArchiveScan) fails { tdrive.core.Error } {
+    let pos: u64 = 0
+    let pending_name = ""
+    let pending_path = ""
+    let seen: u64 = 0
+    let roots = Set.new<str>()
+    while pos + 512 <= data.len() {
+        let block = data[pos..pos + 512]
+        if is_zero_block(block) {
+            break
+        }
+        if !tar_checksum_ok(block) {
+            fail tdrive.core.Error.InvalidInput("bad tar header checksum")
+        }
+        seen += 1
+        if seen > options.max_entries {
+            scan.scan_limit_exceeded = true
+            return
+        }
+        let raw_name = tar_field_str(block, 0, 100)
+        let prefix = if tar_magic_ustar(block) { tar_field_str(block, 345, 155) } else { "" }
+        let .Some(size) = parse_octal(block[124..136]) else {
+            fail tdrive.core.Error.InvalidInput("bad tar entry size")
+        }
+        let typeflag = block[156]
+        let content_start = pos + 512
+        if size > data.len() - content_start {
+            fail tdrive.core.Error.InvalidInput("tar entry exceeds archive bytes")
+        }
+        let padded = ((size + 511) / 512) * 512
+        if padded > data.len() - content_start {
+            fail tdrive.core.Error.InvalidInput("truncated tar entry")
+        }
+        if typeflag == 'L' {
+            let content = data[content_start..content_start + size]
+            pending_name = std.text.from_utf8_lossy(content)
+            pos = content_start + padded
+            continue
+        }
+        if typeflag == 'x' {
+            let content = data[content_start..content_start + size]
+            match pax_path(content) {
+                .Some(path) => pending_path = path,
+                .None => {}
+            }
+            pos = content_start + padded
+            continue
+        }
+        if typeflag == 'g' {
+            pos = content_start + padded
+            continue
+        }
+        let full_name = if !prefix.is_empty() && !raw_name.is_empty() { "$prefix/$raw_name" } else { raw_name.clone() }
+        if !pending_path.is_empty() {
+            full_name = pending_path.clone()
+            pending_path = ""
+        } else if !pending_name.is_empty() {
+            full_name = pending_name.clone()
+            pending_name = ""
+        } else {
+            pending_name = ""
+        }
+        let is_dir = typeflag == '5'
+        let is_regular = typeflag == '0' || typeflag == 0 || typeflag == '7'
+        pos = content_start + padded
+        if !is_dir && !is_regular {
+            scan.skipped_special += 1
+            continue
+        }
+        let .Some(rel) = sanitize_archive_path(full_name) else {
+            scan.skipped_unsafe += 1
+            continue
+        }
+        if options.apply_ignore_policy && count_ignored_root(mut roots, rel, is_dir) {
+            scan.ignored += 1
+            continue
+        }
+        scan.entries.push(ArchiveEntry { rel_path: rel, size: if is_dir { 0 } else { size }, is_dir: is_dir })
+    }
+}
+
+/// Scan an archive from a byte slice into safe relative entries.
+/// Corrupt headers fail; individual unsafe/special entries are counted and
+/// skipped so one bad member cannot fail the whole plan.
+pub fn scan_archive(kind: ArchiveKind, data: [u8], options: ScanOptions) -> ArchiveScan fails { tdrive.core.Error } {
+    let scan = ArchiveScan {}
+    match kind {
+        .Zip => scan_zip(data, options, mut scan)?,
+        .Tar => scan_tar(data, options, mut scan)?,
+        .TarGz => {
+            let decompressed = try { std.compress.gzip.decompress(data, options.max_decompressed_bytes)? }
+            let tar_bytes = match decompressed {
+                .Ok(bytes) => bytes,
+                .Err(_) => fail tdrive.core.Error.InvalidInput("cannot decompress tar.gz"),
+            }
+            scan_tar(tar_bytes, options, mut scan)?
+        }
+    }
+    scan
+}
+
+priv fn first_slash(path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// When every uploadable entry lives under a single folder matching the
+/// archive's own name, that duplicate root is stripped (mirrors the Go plan).
+priv fn duplicate_root(entries: [ArchiveEntry], top_name: str) -> str {
+    if top_name.is_empty() {
+        return ""
+    }
+    let root = ""
+    let seen_uploadable = false
+    for entry in entries {
+        if entry.is_dir || is_ignored_archive_path(entry.rel_path, entry.is_dir) {
+            continue
+        }
+        let .Some(slash) = first_slash(entry.rel_path) else {
+            return ""
+        }
+        if slash + 1 >= entry.rel_path.len() {
+            return ""
+        }
+        let first: str = entry.rel_path[0..slash].clone()
+        if first != top_name {
+            return ""
+        }
+        if root.is_empty() {
+            root = first
+        }
+        seen_uploadable = true
+    }
+    if !seen_uploadable {
+        return ""
+    }
+    root
+}
+
+priv fn strip_archive_root(rel: str, root: str) -> str {
+    if root.is_empty() {
+        return rel.clone()
+    }
+    if rel == root {
+        return ""
+    }
+    let prefix = "$root/"
+    if rel.starts_with(prefix) {
+        let cut = prefix.len()
+        return rel[cut..rel.len()].clone()
+    }
+    rel.clone()
+}
+
+priv fn add_parent_dirs(mut folders: Vec<str>, mut dirs: Set<str>, rel_path: str) -> u64 {
+    let segments = rel_path.split("/")
+    let prefix = ""
+    let added: u64 = 0
+    let i: u64 = 0
+    while i + 1 < segments.len() {
+        let seg = segments[i]
+        if !seg.is_empty() {
+            if prefix.is_empty() {
+                prefix = seg.clone()
+            } else {
+                prefix = "$prefix/$seg"
+            }
+            if !dirs.contains(prefix) {
+                dirs.insert(prefix.clone())
+                folders.push(prefix.clone())
+                added += 1
+            }
+        }
+        i += 1
+    }
+    added
+}
+
+/// Plan an archive import: safe files that fit the size/part limits, the
+/// derived folder set, skip counters and admission-limit enforcement.
+pub fn plan_archive(kind: ArchiveKind, data: [u8], top_name: str, options: ArchivePlanOptions) -> ArchivePlan fails { tdrive.core.Error } {
+    let scan_options = ScanOptions {
+        max_entries: options.max_entries,
+        max_decompressed_bytes: options.max_decompressed_bytes,
+        apply_ignore_policy: options.apply_ignore_policy,
+    }
+    let scan = scan_archive(kind, data, scan_options)?
+    let plan = ArchivePlan {
+        ignored: scan.ignored,
+        skipped_unsafe: scan.skipped_unsafe,
+        skipped_special: scan.skipped_special,
+        malformed: scan.malformed,
+        scan_limit_exceeded: scan.scan_limit_exceeded,
+    }
+    let root = duplicate_root(scan.entries, top_name)
+    plan.strip_root = root.clone()
+    let items: u64 = 0
+    if !top_name.is_empty() {
+        plan.folders.push(top_name.clone())
+        plan.folder_count = 1
+        items = 1
+    }
+    let dirs = Set.new<str>()
+    let files: Vec<ArchiveEntry> = []
+    for entry in scan.entries {
+        if entry.is_dir {
+            continue
+        }
+        let rel = strip_archive_root(entry.rel_path, root)
+        if rel.is_empty() {
+            continue
+        }
+        let stored = if options.encrypted { tdrive.core.encrypted_stored_size(entry.size) } else { entry.size }
+        if stored == 0 {
+            plan.empty += 1
+            continue
+        }
+        if tdrive.core.exceeds_file_limit(stored) || stored > std.u64.MAX - plan.bytes {
+            plan.oversize += 1
+            continue
+        }
+        let added_dirs = add_parent_dirs(mut plan.folders, mut dirs, rel)
+        plan.folder_count += added_dirs
+        plan.bytes += entry.size
+        plan.file_count += 1
+        items += added_dirs + 1
+        files.push(ArchiveEntry { rel_path: rel, size: entry.size, is_dir: false })
+    }
+    files.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+    plan.entries = files
+    if items > options.max_items {
+        plan.limit_exceeded = true
+    }
+    plan
+}
+
+priv fn push_u16_le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xff).to_u8())
+    v.push((x >> 8).to_u8())
+}
+
+priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+    v.push(((x >> 16) & 0xff).to_u8())
+    v.push(((x >> 24) & 0xff).to_u8())
+}
+
+priv fn push_zip_entry(mut locals: Vec<u8>, mut central: Vec<u8>, name: str, content: str, declared_size: u64, external_attr: u32) {
+    let name_bytes = std.bytes.of_str(name)
+    let data_bytes = std.bytes.of_str(content)
+    let offset = locals.len().to_u32()
+    push_u32_le(mut locals, 0x04034b50)
+    push_u16_le(mut locals, 20)
+    push_u16_le(mut locals, 0)
+    push_u16_le(mut locals, 0)
+    push_u16_le(mut locals, 0)
+    push_u16_le(mut locals, 0)
+    push_u32_le(mut locals, 0)
+    push_u32_le(mut locals, data_bytes.len().to_u32())
+    push_u32_le(mut locals, declared_size.to_u32())
+    push_u16_le(mut locals, name_bytes.len().to_u16())
+    push_u16_le(mut locals, 0)
+    locals.push_bytes(name_bytes)
+    locals.push_bytes(data_bytes)
+    push_u32_le(mut central, 0x02014b50)
+    push_u16_le(mut central, 0x0300)
+    push_u16_le(mut central, 20)
+    push_u16_le(mut central, 0)
+    push_u16_le(mut central, 0)
+    push_u16_le(mut central, 0)
+    push_u16_le(mut central, 0)
+    push_u32_le(mut central, 0)
+    push_u32_le(mut central, data_bytes.len().to_u32())
+    push_u32_le(mut central, declared_size.to_u32())
+    push_u16_le(mut central, name_bytes.len().to_u16())
+    push_u16_le(mut central, 0)
+    push_u16_le(mut central, 0)
+    push_u16_le(mut central, 0)
+    push_u16_le(mut central, 0)
+    push_u32_le(mut central, external_attr)
+    push_u32_le(mut central, offset)
+    central.push_bytes(name_bytes)
+}
+
+priv fn build_zip(entries: Vec<ArchiveEntry>, contents: Vec<str>, external_attr: u32) -> Vec<u8> {
+    let locals: Vec<u8> = []
+    let central: Vec<u8> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        push_zip_entry(mut locals, mut central, entries[i].rel_path, contents[i], entries[i].size, external_attr)
+        i += 1
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(locals)
+    let cd_offset = out.len().to_u32()
+    out.push_bytes(central)
+    let cd_size = central.len().to_u32()
+    push_u32_le(mut out, 0x06054b50)
+    push_u16_le(mut out, 0)
+    push_u16_le(mut out, 0)
+    push_u16_le(mut out, entries.len().to_u16())
+    push_u16_le(mut out, entries.len().to_u16())
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0)
+    out
+}
+
+priv fn tar_header(name: str, size: u64, typeflag: u8) -> Vec<u8> {
+    let header: Vec<u8> = []
+    let i: u64 = 0
+    while i < 512 {
+        header.push(0)
+        i += 1
+    }
+    let name_bytes = std.bytes.of_str(name)
+    let n: u64 = 0
+    while n < name_bytes.len() && n < 100 {
+        header[n] = name_bytes[n]
+        n += 1
+    }
+    // mode 0o644, size octal, typeflag
+    write_octal(mut header, 100, 8, 0o644)
+    write_octal(mut header, 108, 8, 0)
+    write_octal(mut header, 116, 8, 0)
+    write_octal(mut header, 124, 12, size)
+    write_octal(mut header, 136, 12, 0)
+    let m: u64 = 0
+    while m < 8 {
+        header[148 + m] = ' '
+        m += 1
+    }
+    header[156] = typeflag
+    header[257] = 'u'
+    header[258] = 's'
+    header[259] = 't'
+    header[260] = 'a'
+    header[261] = 'r'
+    header[262] = 0
+    header[263] = '0'
+    header[264] = '0'
+    let sum: u64 = 0
+    let k: u64 = 0
+    while k < 512 {
+        sum += header[k].to_u64()
+        k += 1
+    }
+    write_octal(mut header, 148, 7, sum)
+    header[155] = 0
+    header
+}
+
+priv fn write_octal(mut buf: Vec<u8>, start: u64, width: u64, value: u64) {
+    let v = value
+    let i = width
+    while i > 0 {
+        i -= 1
+        if i + 1 == width {
+            buf[start + i] = 0
+        } else {
+            buf[start + i] = '0' + (v % 8).to_u8()
+            v /= 8
+        }
+    }
+}
+
+priv fn build_tar(entries: Vec<ArchiveEntry>, contents: Vec<str>) -> Vec<u8> {
+    let flags: Vec<u8> = []
+    for entry in entries {
+        if entry.is_dir {
+            flags.push('5')
+        } else {
+            flags.push('0')
+        }
+    }
+    build_tar_typed(entries, contents, flags)
+}
+
+priv fn build_tar_typed(entries: Vec<ArchiveEntry>, contents: Vec<str>, flags: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let header = tar_header(entries[i].rel_path, entries[i].size, flags[i])
+        out.push_bytes(header)
+        if !entries[i].is_dir {
+            let data = std.bytes.of_str(contents[i])
+            out.push_bytes(data)
+            let rem = (512 - (data.len() % 512)) % 512
+            let p: u64 = 0
+            while p < rem {
+                out.push(0)
+                p += 1
+            }
+        }
+        i += 1
+    }
+    let zero: u64 = 0
+    while zero < 1024 {
+        out.push(0)
+        zero += 1
+    }
+    out
+}
+
+test "zip planning skips unsafe and special entries" {
+    let entries: Vec<ArchiveEntry> = [
+        ArchiveEntry { rel_path: "doc.txt", size: 1, is_dir: false },
+        ArchiveEntry { rel_path: "nested/inner.txt", size: 2, is_dir: false },
+        ArchiveEntry { rel_path: "../evil.txt", size: 3, is_dir: false },
+        ArchiveEntry { rel_path: "/etc/passwd", size: 3, is_dir: false },
+    ]
+    let contents: Vec<str> = ["x", "yy", "bad", "bad"]
+    let data = build_zip(entries, contents, 0)
+    let plan = plan_archive(.Zip, data, "bundle", ArchivePlanOptions {})?
+    assert plan.file_count == 2
+    assert plan.bytes == 3
+    assert plan.folder_count == 2
+    assert plan.folders[0] == "bundle"
+    assert plan.folders.len() == 2
+    assert plan.skipped_unsafe == 2
+    assert plan.entries[0].rel_path == "doc.txt"
+    assert plan.entries[1].rel_path == "nested/inner.txt"
+}
+
+test "zip planning skips symlink entries" {
+    let entries: Vec<ArchiveEntry> = [ArchiveEntry { rel_path: "link", size: 3, is_dir: false }]
+    let contents: Vec<str> = ["/target"]
+    let data = build_zip(entries, contents, 0xA1FF0000)
+    let plan = plan_archive(.Zip, data, "bundle", ArchivePlanOptions {})?
+    assert plan.file_count == 0
+    assert plan.skipped_special == 1
+}
+
+test "planning drops empty files" {
+    let entries: Vec<ArchiveEntry> = [
+        ArchiveEntry { rel_path: "nested/empty.bin", size: 0, is_dir: false },
+        ArchiveEntry { rel_path: "nested/small.bin", size: 1, is_dir: false },
+    ]
+    let contents: Vec<str> = ["", "x"]
+    let data = build_zip(entries, contents, 0)
+    let plan = plan_archive(.Zip, data, "bundle", ArchivePlanOptions {})?
+    assert plan.file_count == 1
+    assert plan.empty == 1
+    assert plan.oversize == 0
+    assert plan.folder_count == 2
+    assert !plan.limit_exceeded
+}
+
+test "tar headers cannot claim bytes past the input" {
+    let entries: Vec<ArchiveEntry> = [
+        ArchiveEntry { rel_path: "nested/huge.bin", size: 1_000_000_000, is_dir: false },
+    ]
+    let contents: Vec<str> = [""]
+    let flags: Vec<u8> = ['0']
+    let tarball = build_tar_typed(entries, contents, flags)
+    let result = try { plan_archive(.Tar, tarball, "bundle", ArchivePlanOptions { max_items: 1 })? }
+    let rejected = match result {
+        .Err(e) => e is .InvalidInput(_)
+        .Ok(_) => false,
+    }
+    assert rejected
+}
+
+test "planning enforces the remote item limit" {
+    let entries: Vec<ArchiveEntry> = [
+        ArchiveEntry { rel_path: "a.txt", size: 1, is_dir: false },
+        ArchiveEntry { rel_path: "b.txt", size: 1, is_dir: false },
+    ]
+    let contents: Vec<str> = ["a", "b"]
+    let data = build_zip(entries, contents, 0)
+    let plan = plan_archive(.Zip, data, "bundle", ArchivePlanOptions { max_items: 2 })?
+    assert plan.file_count == 2
+    assert plan.limit_exceeded
+}
+
+test "planning strips a duplicate archive root" {
+    let entries: Vec<ArchiveEntry> = [ArchiveEntry { rel_path: "bundle/doc.txt", size: 1, is_dir: false }]
+    let contents: Vec<str> = ["x"]
+    let data = build_zip(entries, contents, 0)
+    let plan = plan_archive(.Zip, data, "bundle", ArchivePlanOptions {})?
+    assert plan.strip_root == "bundle"
+    assert plan.entries[0].rel_path == "doc.txt"
+    assert plan.folder_count == 1
+}
+
+test "tar planning skips symlinks and honors dirs" {
+    let entries: Vec<ArchiveEntry> = [
+        ArchiveEntry { rel_path: "sub", size: 0, is_dir: true },
+        ArchiveEntry { rel_path: "sub/file.txt", size: 4, is_dir: false },
+        ArchiveEntry { rel_path: "sub/link", size: 6, is_dir: false },
+    ]
+    let contents: Vec<str> = ["", "data", "target"]
+    let flags: Vec<u8> = ['5', '0', '2']
+    let tarball = build_tar_typed(entries, contents, flags)
+    let plan = plan_archive(.Tar, tarball, "bundle", ArchivePlanOptions {})?
+    assert plan.file_count == 1
+    assert plan.entries[0].rel_path == "sub/file.txt"
+    assert plan.folder_count == 2
+    assert plan.folders[1] == "sub"
+}
+
+test "tar.gz planning decompresses and scans" {
+    let entries: Vec<ArchiveEntry> = [ArchiveEntry { rel_path: "inner.txt", size: 2, is_dir: false }]
+    let contents: Vec<str> = ["hi"]
+    let tarball = build_tar(entries, contents)
+    let gz = std.compress.gzip.compress(tarball)
+    let plan = plan_archive(.TarGz, gz, "bundle", ArchivePlanOptions {})?
+    assert plan.file_count == 1
+    assert plan.bytes == 2
+}
+
+test "tar declared sizes past the input are rejected" {
+    let entries: Vec<ArchiveEntry> = [ArchiveEntry { rel_path: "a.txt", size: 4, is_dir: false }]
+    let contents: Vec<str> = ["data"]
+    let tarball = build_tar(entries, contents)
+    let truncated = tarball[0..600]
+    let result = try { plan_archive(.Tar, truncated, "bundle", ArchivePlanOptions {})? }
+    let rejected = match result {
+        .Err(e) => e is .InvalidInput(_)
+        .Ok(_) => false,
+    }
+    assert rejected
+}
+
+test "corrupt zip fails instead of planning" {
+    let data: Vec<u8> = [1, 2, 3, 4]
+    let result = try { plan_archive(.Zip, data, "bundle", ArchivePlanOptions {})? }
+    let rejected = match result {
+        .Err(e) => e is .InvalidInput(_)
+        .Ok(_) => false,
+    }
+    assert rejected
+}

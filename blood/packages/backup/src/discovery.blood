@@ -1,0 +1,359 @@
+//! Candidate discovery for photo and video backup.
+//!
+//! Entries are a caller snapshot of a bounded directory walk or a paged
+//! native query. Filtering is deterministic: selected roots restrict the
+//! scan, hidden/temporary/system paths and zero-byte or non-media files are
+//! ignored, and accepted candidates are sorted by canonical path.
+//!
+//! The scan is explicitly bounded by `max_entries` (input work) and
+//! `max_candidates` (output size); reaching either bound sets `truncated`.
+
+namespace tdrive.backup
+
+@derive(Copy, Eq)
+pub enum MediaFilter {
+    ImagesAndVideos
+    ImagesOnly
+    VideosOnly
+}
+
+pub struct ScanEntry {
+    pub path: str = ""
+    pub size: u64 = 0
+    pub modified_at: i64 = 0
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+    pub content_hash: str = ""
+}
+
+pub struct DiscoveryConfig {
+    pub selected_roots: Vec<str> = []
+    pub media: MediaFilter = .ImagesAndVideos
+    pub max_entries: u64 = 10_000
+    pub max_candidates: u64 = 10_000
+    pub max_depth: u64 = 32
+    pub include_hidden: bool = false
+    pub include_temporary: bool = false
+    pub include_system: bool = false
+}
+
+pub struct DiscoveryResult {
+    pub candidates: Vec<tdrive.core.BackupItem> = []
+    pub considered: u64 = 0
+    pub ignored_outside: u64 = 0
+    pub ignored_hidden: u64 = 0
+    pub ignored_temporary: u64 = 0
+    pub ignored_system: u64 = 0
+    pub ignored_non_media: u64 = 0
+    pub ignored_zero_byte: u64 = 0
+    pub ignored_symlink: u64 = 0
+    pub ignored_depth: u64 = 0
+    pub truncated: bool = false
+}
+
+priv fn base_name_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            return path[i..path.len()].clone()
+        }
+        i -= 1
+    }
+    path.clone()
+}
+
+priv fn extension_of(path: str) -> str {
+    let name = base_name_of(path)
+    let i = name.len()
+    while i > 0 {
+        let idx = i - 1
+        if name.byte(idx) == '.' {
+            if idx == 0 {
+                return ""
+            }
+            return std.text.lower(name[idx + 1..name.len()].clone())
+        }
+        i -= 1
+    }
+    ""
+}
+
+priv fn under_root(path: str, root: str) -> bool {
+    if root == "/" {
+        return path.starts_with("/")
+    }
+    path == root || path.starts_with("$root/")
+}
+
+priv fn relative_to_root(path: str, root: str) -> str {
+    if path == root {
+        return ""
+    }
+    if root == "/" {
+        if path.starts_with("/") {
+            return path[1..path.len()].clone()
+        }
+        return ""
+    }
+    if path.starts_with("$root/") {
+        return path[root.len() + 1..path.len()].clone()
+    }
+    ""
+}
+
+priv fn normalize_roots(roots: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for root in roots {
+        let normalized = tdrive.core.normalize_path(root)
+        if !out.contains(normalized.clone()) {
+            out.push(normalized)
+        }
+    }
+    out
+}
+
+priv fn select_root(path: str, roots: [str]) -> Option<str> {
+    let best: str = ""
+    let found = false
+    for root in roots {
+        if under_root(path, root) {
+            if !found || root.len() > best.len() {
+                best = root.clone()
+                found = true
+            }
+        }
+    }
+    if found {
+        return .Some(best)
+    }
+    .None
+}
+
+priv fn is_hidden_component(component: str) -> bool {
+    component.starts_with(".") && component != "." && component != ".."
+}
+
+priv fn has_hidden_component(relative_path: str) -> bool {
+    for part in relative_path.split("/") {
+        if is_hidden_component(part) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_system_component(component: str) -> bool {
+    component == "@eaDir" || component == "#recycle" || component == "$$RECYCLE.BIN" || component == "System Volume Information" || component == "lost+found" || component == "node_modules" || component == ".Trash"
+}
+
+priv fn has_system_component(relative_path: str) -> bool {
+    for part in relative_path.split("/") {
+        if is_system_component(part) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_temporary_name(name: str) -> bool {
+    let lower = std.text.lower(name)
+    if lower == "thumbs.db" || lower == "desktop.ini" {
+        return true
+    }
+    if lower.starts_with("~$") || lower.starts_with(".#") {
+        return true
+    }
+    if lower.ends_with(".tmp") || lower.ends_with(".temp") || lower.ends_with(".part") || lower.ends_with(".partial") || lower.ends_with(".crdownload") || lower.ends_with("~") {
+        return true
+    }
+    false
+}
+
+priv fn is_image_extension(ext: str) -> bool {
+    ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "gif" || ext == "webp" || ext == "heic" || ext == "heif" || ext == "bmp" || ext == "tiff" || ext == "tif" || ext == "avif" || ext == "dng" || ext == "raw" || ext == "cr2" || ext == "nef" || ext == "arw"
+}
+
+priv fn is_video_extension(ext: str) -> bool {
+    ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "avi" || ext == "mkv" || ext == "webm" || ext == "3gp" || ext == "mpg" || ext == "mpeg" || ext == "wmv"
+}
+
+priv fn is_media_extension(ext: str, filter: MediaFilter) -> bool {
+    if ext.is_empty() {
+        return false
+    }
+    match filter {
+        .ImagesAndVideos => is_image_extension(ext) || is_video_extension(ext)
+        .ImagesOnly => is_image_extension(ext)
+        .VideosOnly => is_video_extension(ext)
+    }
+}
+
+priv fn depth_of(relative_path: str) -> u64 {
+    let parts = relative_path.split("/")
+    if parts.len() <= 1 {
+        return 0
+    }
+    parts.len() - 1
+}
+
+pub fn content_hash_label(data: [u8]) -> str {
+    tdrive.core.hex_encode(std.crypto.sha256(data))
+}
+
+/// Filter and order a bounded snapshot of scan entries. Candidates keep the
+/// selected root and relative path, so repeated scans produce the same ids.
+pub fn discover(entries: [ScanEntry], config: DiscoveryConfig) -> DiscoveryResult {
+    let result = DiscoveryResult {}
+    let roots = normalize_roots(config.selected_roots)
+    if roots.len() == 0 {
+        for entry in entries {
+            if !entry.is_dir {
+                result.ignored_outside += 1
+            }
+        }
+        return result
+    }
+    let seen = Set.new<str>()
+    let total = entries.len()
+    let limit = if config.max_entries < total { config.max_entries } else { total }
+    let i: u64 = 0
+    while i < total {
+        if i >= limit {
+            result.truncated = true
+            break
+        }
+        let entry = entries[i]
+        i += 1
+        if entry.is_dir {
+            continue
+        }
+        result.considered += 1
+        if entry.is_symlink {
+            result.ignored_symlink += 1
+            continue
+        }
+        let path = tdrive.core.normalize_path(entry.path)
+        let .Some(root) = select_root(path, roots) else {
+            result.ignored_outside += 1
+            continue
+        }
+        let relative = relative_to_root(path, root)
+        if relative.is_empty() {
+            result.ignored_non_media += 1
+            continue
+        }
+        if !config.include_hidden && has_hidden_component(relative) {
+            result.ignored_hidden += 1
+            continue
+        }
+        if !config.include_system && has_system_component(relative) {
+            result.ignored_system += 1
+            continue
+        }
+        let name = base_name_of(path)
+        if !config.include_temporary && is_temporary_name(name.clone()) {
+            result.ignored_temporary += 1
+            continue
+        }
+        if depth_of(relative) > config.max_depth {
+            result.ignored_depth += 1
+            continue
+        }
+        let ext = extension_of(path)
+        if !is_media_extension(ext, config.media) {
+            result.ignored_non_media += 1
+            continue
+        }
+        if entry.size == 0 {
+            result.ignored_zero_byte += 1
+            continue
+        }
+        let id = "$root|$relative"
+        if seen.contains(id.clone()) {
+            continue
+        }
+        seen.insert(id.clone())
+        result.candidates.push(tdrive.core.BackupItem {
+            id: id,
+            source_path: path,
+            relative_path: relative,
+            size: entry.size,
+            modified_at: entry.modified_at,
+            content_hash: entry.content_hash.clone(),
+            state: .Discovered,
+            remote_id: "",
+            attempts: 0,
+            last_error: ""
+        })
+    }
+    result.candidates.sort_by { a, b => std.text.cmp(a.source_path, b.source_path) }
+    if result.candidates.len() > config.max_candidates {
+        result.candidates.truncate(config.max_candidates)
+        result.truncated = true
+    }
+    result
+}
+
+test "discovery filters hidden temp system non-media and zero byte" {
+    let entries: Vec<ScanEntry> = [
+        ScanEntry { path: "/photos/DCIM/a.jpg", size: 10, modified_at: 1, content_hash: "ha" },
+        ScanEntry { path: "/photos/DCIM/.hidden.jpg", size: 10, modified_at: 1 },
+        ScanEntry { path: "/photos/DCIM/Thumbs.db", size: 10, modified_at: 1 },
+        ScanEntry { path: "/photos/DCIM/clip.mp4.tmp", size: 10, modified_at: 1 },
+        ScanEntry { path: "/photos/DCIM/notes.txt", size: 10, modified_at: 1 },
+        ScanEntry { path: "/photos/DCIM/empty.jpg", size: 0, modified_at: 1 },
+        ScanEntry { path: "/photos/DCIM/link.jpg", size: 10, modified_at: 1, is_symlink: true },
+        ScanEntry { path: "/photos/DCIM/Video.MOV", size: 20, modified_at: 2 }
+    ]
+    let result = discover(entries, DiscoveryConfig { selected_roots: ["/photos"] })
+    assert result.candidates.len() == 2
+    assert result.candidates[0].source_path == "/photos/DCIM/Video.MOV"
+    assert result.candidates[1].source_path == "/photos/DCIM/a.jpg"
+    assert result.candidates[1].relative_path == "DCIM/a.jpg"
+    assert result.ignored_hidden == 1
+    assert result.ignored_temporary == 2
+    assert result.ignored_non_media == 1
+    assert result.ignored_zero_byte == 1
+    assert result.ignored_symlink == 1
+    assert !result.truncated
+}
+
+test "discovery excludes unselected roots and media filters apply" {
+    let entries: Vec<ScanEntry> = [
+        ScanEntry { path: "/photos/a.jpg", size: 5 },
+        ScanEntry { path: "/photos/b.mp4", size: 6 },
+        ScanEntry { path: "/other/c.jpg", size: 7 }
+    ]
+    let photos = discover(entries, DiscoveryConfig { selected_roots: ["/photos"], media: .ImagesOnly })
+    assert photos.candidates.len() == 1
+    assert photos.candidates[0].source_path == "/photos/a.jpg"
+    assert photos.ignored_outside == 1
+    let videos = discover(entries, DiscoveryConfig { selected_roots: ["/photos"], media: .VideosOnly })
+    assert videos.candidates.len() == 1
+    assert videos.candidates[0].source_path == "/photos/b.mp4"
+}
+
+test "discovery bounds work and output deterministically" {
+    let entries: Vec<ScanEntry> = [
+        ScanEntry { path: "/p/z.jpg", size: 1 },
+        ScanEntry { path: "/p/a.jpg", size: 1 },
+        ScanEntry { path: "/p/m.jpg", size: 1 }
+    ]
+    let bounded = discover(entries, DiscoveryConfig { selected_roots: ["/p"], max_entries: 2 })
+    assert bounded.candidates.len() == 2
+    assert bounded.candidates[0].source_path == "/p/a.jpg"
+    assert bounded.candidates[1].source_path == "/p/z.jpg"
+    assert bounded.truncated
+    let capped = discover(entries, DiscoveryConfig { selected_roots: ["/p"], max_candidates: 1 })
+    assert capped.candidates.len() == 1
+    assert capped.candidates[0].source_path == "/p/a.jpg"
+    assert capped.truncated
+}
+
+test "discovery overlapping roots keep one candidate" {
+    let entries: Vec<ScanEntry> = [ScanEntry { path: "/p/sub/a.jpg", size: 1 }]
+    let result = discover(entries, DiscoveryConfig { selected_roots: ["/p", "/p/sub"] })
+    assert result.candidates.len() == 1
+    assert result.candidates[0].source_path == "/p/sub/a.jpg"
+    assert result.candidates[0].relative_path == "a.jpg"
+}

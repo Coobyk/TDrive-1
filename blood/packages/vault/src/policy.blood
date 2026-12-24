@@ -1,0 +1,80 @@
+//! Encryption policy separation between the personal envelope drive and the
+//! drive currently being browsed.
+//!
+//! Encrypted reads must never borrow the personal vault key for an encrypted
+//! object in a shared drive. Callers check this before touching a cache or
+//! delivering a key, while unencrypted reads need no vault access at all.
+
+namespace tdrive.vault
+
+/// True only when encrypted bytes from `active_drive` may be decrypted with
+/// the personal vault key: the policy drive must be known, the active drive
+/// must be that personal drive, and the vault must be unlocked.
+pub fn can_read_encrypted(
+    policy_drive: i64,
+    active_drive: i64,
+    state: tdrive.core.VaultState,
+) -> bool {
+    policy_drive != 0 && active_drive == policy_drive && state is .Unlocked
+}
+
+/// Authorizes an encrypted read: unencrypted content always passes, while
+/// encrypted content requires the personal drive and an unlocked vault.
+pub fn authorize_encrypted_read(
+    policy_drive: i64,
+    active_drive: i64,
+    encrypted: bool,
+    state: tdrive.core.VaultState,
+) fails { tdrive.core.Error } {
+    if !encrypted {
+        return
+    }
+    if policy_drive == 0 || active_drive != policy_drive {
+        fail tdrive.core.Error.Forbidden("encryption is only available on My Drive")
+    }
+    if !(state is .Unlocked) {
+        fail tdrive.core.Error.Unauthorized
+    }
+}
+
+/// Encrypted uploads are equally restricted to the personal drive.
+pub fn authorize_encrypted_upload(
+    policy_drive: i64,
+    target_drive: i64,
+    encrypted: bool,
+    state: tdrive.core.VaultState,
+) fails { tdrive.core.Error } {
+    authorize_encrypted_read(policy_drive, target_drive, encrypted, state)?
+}
+
+test "encrypted reads require the personal drive and an unlocked vault" {
+    assert can_read_encrypted(10, 10, tdrive.core.VaultState.Unlocked)
+    assert !can_read_encrypted(10, 11, tdrive.core.VaultState.Unlocked)
+    assert !can_read_encrypted(0, 0, tdrive.core.VaultState.Unlocked)
+    assert !can_read_encrypted(10, 10, tdrive.core.VaultState.Locked)
+    assert !can_read_encrypted(10, 10, tdrive.core.VaultState.Disabled)
+}
+
+test "authorization allows plaintext and fails closed for shared encrypted drives" {
+    authorize_encrypted_read(10, 99, false, tdrive.core.VaultState.Locked)?
+    authorize_encrypted_read(10, 10, true, tdrive.core.VaultState.Unlocked)?
+    authorize_encrypted_upload(10, 10, true, tdrive.core.VaultState.Unlocked)?
+
+    let shared_code = try {
+        authorize_encrypted_read(10, 11, true, tdrive.core.VaultState.Unlocked)?
+        "ok"
+    } catch {
+        tdrive.core.Error.Forbidden(_) => "forbidden",
+        _ => "other",
+    }
+    assert shared_code == "forbidden"
+
+    let locked_code = try {
+        authorize_encrypted_read(10, 10, true, tdrive.core.VaultState.Locked)?
+        "ok"
+    } catch {
+        tdrive.core.Error.Unauthorized => "unauthorized",
+        _ => "other",
+    }
+    assert locked_code == "unauthorized"
+}

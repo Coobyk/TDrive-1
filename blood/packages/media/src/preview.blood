@@ -1,0 +1,387 @@
+//! Preview classification, content-type detection and rendition preference.
+//! Extension recognition decides the broad viewer family; MIME hints fill the
+//! gap for unnamed attachments.
+
+namespace tdrive.media
+
+pub const IMAGE_DIRECT_MAX_BYTES: u64 = 256 * 1024 * 1024
+pub const IMAGE_DIRECT_MAX_PIXELS: u64 = 32_000_000
+pub const IMAGE_PREVIEW_MAX_EDGE: u64 = 1600
+pub const IMAGE_PREVIEW_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq)
+pub enum PreviewKind {
+    Image
+    Pdf
+    Text
+    Code
+    Audio
+    Video
+    Unsupported
+}
+
+@derive(Copy, Eq)
+pub enum RenditionClass {
+    Thumbnail
+    Preview
+    Original
+}
+
+@derive(Copy, Eq)
+pub enum ThumbnailSource {
+    Inline
+    Document
+    Generated
+    Unavailable
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Lowercase extension without the leading dot, or an empty string.
+pub fn file_extension(name: str) -> str {
+    let trimmed = name.trim()
+    let last_sep: u64 = 0
+    let sep_found = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == '/' || c == '\\' {
+            last_sep = i + 1
+            sep_found = true
+        }
+        i += 1
+    }
+    let base = if sep_found { trimmed[last_sep..trimmed.len()].clone() } else { trimmed.clone() }
+    let dot: u64 = 0
+    let dot_found = false
+    let j: u64 = 0
+    while j < base.len() {
+        if base.byte(j) == '.' {
+            dot = j
+            dot_found = true
+        }
+        j += 1
+    }
+    if !dot_found || dot == 0 || dot + 1 >= base.len() {
+        return ""
+    }
+    ascii_lower(base[dot + 1..base.len()])
+}
+
+priv fn is_video_ext(ext: str) -> bool {
+    ext == "mp4" || ext == "m4v" || ext == "mov" || ext == "qt" || ext == "webm" || ext == "mkv" || ext == "mk3d" || ext == "avi" || ext == "ts" || ext == "m2ts" || ext == "mts" || ext == "flv" || ext == "wmv" || ext == "ogv" || ext == "mpeg" || ext == "mpg"
+}
+
+priv fn is_audio_ext(ext: str) -> bool {
+    ext == "mp3" || ext == "m4a" || ext == "aac" || ext == "wav" || ext == "flac" || ext == "oga" || ext == "ogg" || ext == "opus"
+}
+
+priv fn is_image_ext(ext: str) -> bool {
+    ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "gif" || ext == "webp" || ext == "bmp" || ext == "svg"
+}
+
+priv fn is_text_ext(ext: str) -> bool {
+    ext == "txt" || ext == "log" || ext == "md" || ext == "markdown" || ext == "csv" || ext == "tsv" || ext == "json" || ext == "yaml" || ext == "yml" || ext == "toml" || ext == "xml" || ext == "srt" || ext == "vtt"
+}
+
+priv fn is_code_ext(ext: str) -> bool {
+    ext == "js" || ext == "mjs" || ext == "cjs" || ext == "ts" || ext == "tsx" || ext == "jsx" || ext == "py" || ext == "go" || ext == "rs" || ext == "java" || ext == "kt" || ext == "kts" || ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "cs" || ext == "rb" || ext == "php" || ext == "sh" || ext == "bash" || ext == "zsh" || ext == "fish" || ext == "html" || ext == "htm" || ext == "css" || ext == "scss" || ext == "sass" || ext == "less" || ext == "sql" || ext == "swift" || ext == "m" || ext == "mm" || ext == "lua" || ext == "pl" || ext == "r" || ext == "scala" || ext == "dart" || ext == "ex" || ext == "exs" || ext == "erl" || ext == "hs" || ext == "nim" || ext == "zig" || ext == "vue" || ext == "svelte" || ext == "graphql" || ext == "proto" || ext == "ini" || ext == "cfg" || ext == "conf" || ext == "env"
+}
+
+pub fn is_video_file(name: str) -> bool {
+    is_video_ext(file_extension(name))
+}
+
+pub fn is_audio_file(name: str) -> bool {
+    is_audio_ext(file_extension(name))
+}
+
+pub fn is_image_file(name: str) -> bool {
+    is_image_ext(file_extension(name))
+}
+
+pub fn is_pdf_file(name: str) -> bool {
+    file_extension(name) == "pdf"
+}
+
+pub fn is_text_file(name: str) -> bool {
+    is_text_ext(file_extension(name))
+}
+
+pub fn is_code_file(name: str) -> bool {
+    is_code_ext(file_extension(name))
+}
+
+priv fn valid_mime_hint(hint: str) -> Option<str> {
+    let trimmed = hint.trim()
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < 32 || c == 127 {
+            return .None
+        }
+        i += 1
+    }
+    if !trimmed.contains("/") {
+        return .None
+    }
+    .Some(ascii_lower(trimmed))
+}
+
+priv fn content_type_for_extension(ext: str) -> Option<str> {
+    if ext == "mp4" || ext == "m4v" {
+        return .Some("video/mp4")
+    }
+    if ext == "mov" || ext == "qt" {
+        return .Some("video/quicktime")
+    }
+    if ext == "webm" {
+        return .Some("video/webm")
+    }
+    if ext == "mkv" || ext == "mk3d" {
+        return .Some("video/x-matroska")
+    }
+    if ext == "avi" {
+        return .Some("video/x-msvideo")
+    }
+    if ext == "ts" || ext == "m2ts" || ext == "mts" {
+        return .Some("video/mp2t")
+    }
+    if ext == "flv" {
+        return .Some("video/x-flv")
+    }
+    if ext == "wmv" {
+        return .Some("video/x-ms-wmv")
+    }
+    if ext == "ogv" {
+        return .Some("video/ogg")
+    }
+    if ext == "mpeg" || ext == "mpg" {
+        return .Some("video/mpeg")
+    }
+    if ext == "mp3" {
+        return .Some("audio/mpeg")
+    }
+    if ext == "m4a" {
+        return .Some("audio/mp4")
+    }
+    if ext == "aac" {
+        return .Some("audio/aac")
+    }
+    if ext == "wav" {
+        return .Some("audio/wav")
+    }
+    if ext == "flac" {
+        return .Some("audio/flac")
+    }
+    if ext == "oga" || ext == "ogg" || ext == "opus" {
+        return .Some("audio/ogg")
+    }
+    if ext == "pdf" {
+        return .Some("application/pdf")
+    }
+    if ext == "jpg" || ext == "jpeg" {
+        return .Some("image/jpeg")
+    }
+    if ext == "png" {
+        return .Some("image/png")
+    }
+    if ext == "gif" {
+        return .Some("image/gif")
+    }
+    if ext == "webp" {
+        return .Some("image/webp")
+    }
+    if ext == "bmp" {
+        return .Some("image/bmp")
+    }
+    if ext == "svg" {
+        return .Some("image/svg+xml")
+    }
+    if ext == "html" || ext == "htm" {
+        return .Some("text/html; charset=utf-8")
+    }
+    if ext == "css" {
+        return .Some("text/css; charset=utf-8")
+    }
+    if ext == "js" || ext == "mjs" || ext == "cjs" {
+        return .Some("text/javascript; charset=utf-8")
+    }
+    if is_text_ext(ext) {
+        return .Some("text/plain; charset=utf-8")
+    }
+    if is_code_ext(ext) {
+        return .Some("text/plain; charset=utf-8")
+    }
+    .None
+}
+
+/// Content type from the extension table, then a valid MIME hint, then a safe
+/// binary default.
+pub fn content_type_for(name: str, mime_hint: str) -> str {
+    let ext = file_extension(name)
+    if !ext.is_empty() {
+        if content_type_for_extension(ext) is .Some(value) {
+            return value
+        }
+    }
+    if valid_mime_hint(mime_hint) is .Some(value) {
+        return value
+    }
+    "application/octet-stream"
+}
+
+pub fn classify(name: str, mime_hint: str) -> PreviewKind {
+    let ext = file_extension(name)
+    if is_image_ext(ext) {
+        return .Image
+    }
+    if is_video_ext(ext) {
+        return .Video
+    }
+    if is_audio_ext(ext) {
+        return .Audio
+    }
+    if ext == "pdf" {
+        return .Pdf
+    }
+    if is_code_ext(ext) {
+        return .Code
+    }
+    if is_text_ext(ext) {
+        return .Text
+    }
+    let .Some(hint) = valid_mime_hint(mime_hint) else {
+        return .Unsupported
+    }
+    if hint.starts_with("image/") {
+        return .Image
+    }
+    if hint.starts_with("video/") {
+        return .Video
+    }
+    if hint.starts_with("audio/") {
+        return .Audio
+    }
+    if hint.starts_with("application/pdf") {
+        return .Pdf
+    }
+    if hint == "text/html" || hint == "text/css" || hint == "text/javascript" || hint == "application/json" || hint == "application/javascript" || hint == "application/xml" || hint == "application/typescript" || hint == "application/x-python" || hint == "application/x-sh" {
+        return .Code
+    }
+    if hint.starts_with("text/") {
+        return .Text
+    }
+    .Unsupported
+}
+
+pub fn media_kind(kind: PreviewKind) -> tdrive.core.MediaKind {
+    match kind {
+        .Image => .Image
+        .Video => .Video
+        .Audio => .Audio
+        .Pdf | .Text | .Code => .Document
+        .Unsupported => .Other
+    }
+}
+
+/// Chooses the smallest faithful image rendition. Grids never download
+/// originals; viewers take the original while it fits the direct-view budget.
+pub fn prefer_image_rendition(original_size: u64, width: u64, height: u64, has_preview: bool, for_grid: bool) -> RenditionClass {
+    if for_grid {
+        return .Thumbnail
+    }
+    let dimensions_ok = width > 0 && height > 0 && width <= IMAGE_DIRECT_MAX_PIXELS / height
+    if original_size <= IMAGE_DIRECT_MAX_BYTES && dimensions_ok {
+        return .Original
+    }
+    if has_preview { .Preview } else { .Thumbnail }
+}
+
+/// Thumbnail preference for video documents and gallery tiles. Protected
+/// media never generates seek thumbnails; encrypted media prefers a generated
+/// sidecar rather than a Telegram-native thumbnail.
+pub fn prefer_thumbnail_source(encrypted: bool, protected: bool, has_inline: bool, has_document: bool) -> ThumbnailSource {
+    if !encrypted && has_inline {
+        return .Inline
+    }
+    if !encrypted && has_document {
+        return .Document
+    }
+    if protected {
+        return .Unavailable
+    }
+    .Generated
+}
+
+test "extensions classify preview families" {
+    assert file_extension("/Photos/IMG_2024.JPG") == "jpg"
+    assert file_extension("clip.MKV") == "mkv"
+    assert file_extension("archive.tar.gz") == "gz"
+    assert file_extension(".hidden") == ""
+    assert file_extension("noext") == ""
+    assert classify("photo.png", "") is .Image
+    assert classify("clip.webm", "") is .Video
+    assert classify("song.flac", "") is .Audio
+    assert classify("manual.pdf", "") is .Pdf
+    assert classify("notes.md", "") is .Text
+    assert classify("main.rs", "") is .Code
+    assert classify("blob", "image/webp") is .Image
+    assert classify("blob", "application/pdf") is .Pdf
+    assert classify("blob", "text/plain") is .Text
+    assert classify("blob", "application/zip") is .Unsupported
+    assert classify("blob", "not-a-mime") is .Unsupported
+}
+
+test "content types come from extensions with safe mime fallbacks" {
+    assert content_type_for("movie.mov", "") == "video/quicktime"
+    assert content_type_for("track.m4a", "") == "audio/mp4"
+    assert content_type_for("doc.pdf", "") == "application/pdf"
+    assert content_type_for("index.html", "") == "text/html; charset=utf-8"
+    assert content_type_for("unknown.bin", "application/x-custom") == "application/x-custom"
+    assert content_type_for("unknown.bin", "image/png\r\nEvil: 1") == "application/octet-stream"
+    assert content_type_for("unknown.bin", "") == "application/octet-stream"
+}
+
+test "media kinds map to shared gallery kinds" {
+    assert media_kind(.Image) is .Image
+    assert media_kind(.Video) is .Video
+    assert media_kind(.Audio) is .Audio
+    assert media_kind(.Pdf) is .Document
+    assert media_kind(.Text) is .Document
+    assert media_kind(.Code) is .Document
+    assert media_kind(.Unsupported) is .Other
+    assert is_video_file("clip.mp4")
+    assert !is_video_file("clip.mp3")
+    assert is_code_file("app.ts")
+    assert is_text_file("readme.md")
+}
+
+test "rendition and thumbnail preferences keep work bounded" {
+    assert prefer_image_rendition(1000, 100, 100, true, true) is .Thumbnail
+    assert prefer_image_rendition(1000, 100, 100, true, false) is .Original
+    assert prefer_image_rendition(IMAGE_DIRECT_MAX_BYTES + 1, 100, 100, true, false) is .Preview
+    assert prefer_image_rendition(1000, 50_000, 50_000, true, false) is .Preview
+    assert prefer_image_rendition(IMAGE_DIRECT_MAX_BYTES + 1, 100, 100, false, false) is .Thumbnail
+    assert prefer_thumbnail_source(false, false, true, true) is .Inline
+    assert prefer_thumbnail_source(false, false, false, true) is .Document
+    assert prefer_thumbnail_source(true, false, true, true) is .Generated
+    assert prefer_thumbnail_source(true, true, true, true) is .Unavailable
+    assert prefer_thumbnail_source(false, true, false, false) is .Unavailable
+}

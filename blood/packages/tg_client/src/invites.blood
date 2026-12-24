@@ -1,0 +1,204 @@
+//! Invite links, joining, and pending-request handling.
+
+namespace tdrive.tg_client
+
+pub enum JoinFlowResult {
+    Joined { peer: Peer }
+    Pending { invite_hash: str, title: str }
+    Denied
+    Expired
+}
+
+pub fn invite_peer(info: InviteInfo) -> Peer {
+    Peer { channel_id: info.channel_id, access_hash: info.access_hash, kind: PeerKind.Channel }
+}
+
+/// Classifies the next step after `messages.checkChatInvite`.
+pub fn invite_next_step(info: InviteInfo) -> JoinFlowResult {
+    if info.already_joined && info.channel_id > 0 {
+        return .Joined { peer: invite_peer(info) }
+    }
+    if info.request_needed {
+        return .Pending { invite_hash: "", title: info.title.clone() }
+    }
+    .Joined { peer: invite_peer(info) }
+}
+
+pub fn new_pending_join(
+    invite_link: str,
+    invite_hash: str,
+    title: str,
+    requested_at: i64,
+) -> tdrive.core.PendingJoin {
+    tdrive.core.PendingJoin {
+        invite_hash: invite_hash.clone(),
+        invite_link: invite_link.clone(),
+        title: title.clone(),
+        requested_at: requested_at,
+        last_checked_at: requested_at,
+        status: .Pending,
+        last_error: "",
+    }
+}
+
+pub fn record_pending_join_check(
+    join: tdrive.core.PendingJoin,
+    now_ms: i64,
+    status: tdrive.core.JoinStatus,
+    last_error: str,
+) -> tdrive.core.PendingJoin {
+    tdrive.core.PendingJoin {
+        invite_hash: join.invite_hash.clone(),
+        invite_link: join.invite_link.clone(),
+        title: join.title.clone(),
+        requested_at: join.requested_at,
+        last_checked_at: now_ms,
+        status: status,
+        last_error: last_error.clone(),
+    }
+}
+
+pub fn pending_join_is_terminal(status: tdrive.core.JoinStatus) -> bool {
+    match status {
+        .Pending => false,
+        .Approved | .Denied | .Expired => true,
+    }
+}
+
+pub fn pending_join_outcome(status: tdrive.core.JoinStatus) -> JoinFlowResult {
+    match status {
+        .Pending => .Pending { invite_hash: "", title: "" },
+        .Approved => .Joined { peer: Peer {} },
+        .Denied => .Denied,
+        .Expired => .Expired,
+    }
+}
+
+pub fn op_check_invite(link: str) -> InviteInfo needs { Transport } fails { TgError } {
+    let hash = parse_invite_hash(link)?
+    let response = Transport.call(request_check_invite(hash)?)?
+    parse_invite_info(response)?
+}
+
+pub fn op_join_by_invite(link: str) -> Peer needs { Transport } fails { TgError } {
+    let hash = parse_invite_hash(link)?
+    let response = Transport.call(request_join_by_invite(hash)?)?
+    parse_joined_peer(response)?
+}
+
+pub fn op_request_join(link: str) -> bool needs { Transport } fails { TgError } {
+    let hash = parse_invite_hash(link)?
+    let response = Transport.call(request_request_join(hash)?)?
+    parse_done(response)?
+}
+
+/// Drives the full invite join decision: direct join when open, request when
+/// approval is required, and a peer resolution when already joined.
+pub fn op_join_flow(link: str) -> JoinFlowResult needs { Transport } fails { TgError } {
+    let hash = parse_invite_hash(link)?
+    let info = op_check_invite(link)?
+    if info.already_joined {
+        return .Joined { peer: invite_peer(info) }
+    }
+    if info.request_needed {
+        let _ = op_request_join(link)?
+        return .Pending { invite_hash: hash.clone(), title: info.title.clone() }
+    }
+    let peer = op_join_by_invite(link)?
+    .Joined { peer: peer }
+}
+
+pub fn op_list_join_requests(peer: Peer) -> Vec<tdrive.core.JoinRequest> needs { Transport } fails { TgError } {
+    let response = Transport.call(request_list_join_requests(peer)?)?
+    parse_join_requests(response)?
+}
+
+pub fn op_resolve_join_request(
+    peer: Peer,
+    request: tdrive.core.JoinRequest,
+    approved: bool,
+) -> bool needs { Transport } fails { TgError } {
+    let response = Transport.call(request_resolve_join_request(
+        peer, request.user_id, 0, approved,
+    )?)?
+    parse_done(response)?
+}
+
+pub fn op_lookup_channel_title(peer: Peer) -> str needs { Transport } fails { TgError } {
+    let response = Transport.call(request_lookup_channel_title(peer)?)?
+    parse_title(response)?
+}
+
+pub fn op_export_invite_link(peer: Peer, request_needed: bool) -> str needs { Transport } fails { TgError } {
+    let response = Transport.call(request_export_invite_link(peer, request_needed)?)?
+    parse_invite_link(response)?
+}
+
+pub fn op_leave_channel(peer: Peer) -> bool needs { Transport } fails { TgError } {
+    let response = Transport.call(request_leave_channel(peer)?)?
+    parse_done(response)?
+}
+
+pub fn op_poll_updates(scope: OperationScope, cursor: i64) -> UpdateBatch needs { Transport } fails { TgError } {
+    let response = Transport.call(request_poll_updates(scope, cursor)?)?
+    parse_update_batch(response)?
+}
+
+test "invite approval transitions and terminal states" {
+    let join = new_pending_join("https://t.me/+abc", "abc", "Shared", 100)
+    assert !pending_join_is_terminal(join.status)
+    assert join.status is .Pending
+    let checked = record_pending_join_check(join, 200, .Approved, "")
+    assert checked.last_checked_at == 200
+    assert pending_join_is_terminal(checked.status)
+    assert pending_join_outcome(.Denied) is .Denied
+    assert pending_join_outcome(.Expired) is .Expired
+}
+
+test "invite decision picks join or request" {
+    let open = InviteInfo { already_joined: false, request_needed: false, title: "Open", channel_id: 1, access_hash: 2 }
+    let needs_request = InviteInfo { request_needed: true, title: "Private", channel_id: 3, access_hash: 4 }
+    let already = InviteInfo { already_joined: true, title: "Joined", channel_id: 5, access_hash: 6 }
+    match invite_next_step(open) {
+        .Joined { peer } => assert peer.channel_id == 1,
+        _ => assert false,
+    }
+    match invite_next_step(needs_request) {
+        .Pending { title, .. } => assert title == "Private",
+        _ => assert false,
+    }
+    match invite_next_step(already) {
+        .Joined { peer } => assert peer.channel_id == 5,
+        _ => assert false,
+    }
+}
+
+test "join flow requests approval and resolves requests" {
+    provide {
+        Transport.Fixed(Response.Invite { info: InviteInfo {
+            request_needed: true, title: "Club", channel_id: 10, access_hash: 20,
+        } })
+    } {
+        let info = op_check_invite("https://t.me/+club")?
+        assert info.request_needed
+        assert info.title == "Club"
+        let step = invite_next_step(info)
+        match step {
+            .Pending { title, .. } => assert title == "Club",
+            _ => assert false,
+        }
+    }
+    provide { Transport.Fixed(Response.Done) } {
+        assert op_request_join("https://t.me/+club")?
+    }
+    let peer = Peer.channel(10, 20)
+    provide {
+        Transport.Fixed(Response.JoinRequests { requests: [
+            tdrive.core.JoinRequest { user_id: 5, display_name: "Eve" },
+        ] })
+    } {
+        let requests = op_list_join_requests(peer)?
+        assert requests.len() == 1
+        assert requests[0].user_id == 5
+    }
+}

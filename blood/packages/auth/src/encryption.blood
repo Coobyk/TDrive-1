@@ -1,0 +1,584 @@
+//! Personal-drive encryption policy, readiness gates and biometric enrollment.
+//!
+//! Encryption is configured per personal drive and is deliberately separate
+//! from the drive currently being browsed. Every mutating operation waits for
+//! backend readiness; while startup is pending the action is recorded and the
+//! caller receives a retryable backend-unavailable error. Remembering a
+//! password means holding the master key in process memory only, never on disk.
+
+namespace tdrive.auth
+
+pub const BIOMETRIC_ITEM_DOMAIN: str = "tdrive/biometric/item/v1"
+pub const BIOMETRIC_ENROLLMENT_DOMAIN: str = "tdrive/biometric/enrollment/v1"
+
+pub struct VaultPolicy {
+    pub account_id: i64 = 0
+    pub personal_drive_id: i64 = 0
+    pub browsed_drive_id: i64 = 0
+    pub password_set: bool = false
+    pub password_remembered: bool = false
+    pub state: tdrive.core.VaultState = .Disabled
+    pub hint: str = ""
+    pub password_digest: str = ""
+    pub config_digest: str = ""
+    pub config_version: u64 = 0
+    pub cancel_epoch: u64 = 0
+    pub pending_actions: Vec<str> = []
+}
+
+pub fn new_vault_policy(account_id: i64, personal_drive_id: i64, browsed_drive_id: i64) -> VaultPolicy {
+    VaultPolicy {
+        account_id,
+        personal_drive_id,
+        browsed_drive_id,
+    }
+}
+
+priv fn require_backend_ready(mut policy: VaultPolicy, startup: BackendStartup, action: str) -> Result<(), AuthError> {
+    if startup.phase == .Starting {
+        policy.pending_actions.push(action.clone())
+        return .Err(AuthError.BackendNotReady)
+    }
+    if startup.phase != .Ready {
+        return .Err(AuthError.BackendNotReady)
+    }
+    .Ok(())
+}
+
+priv fn require_personal_drive(policy: VaultPolicy, drive_id: i64, account_id: i64) -> Result<(), AuthError> {
+    if policy.personal_drive_id <= 0 || drive_id != policy.personal_drive_id {
+        return .Err(AuthError.NotPersonalDrive)
+    }
+    if account_id <= 0 {
+        return .Err(AuthError.AccountMismatch)
+    }
+    if policy.account_id > 0 && policy.account_id != account_id {
+        return .Err(AuthError.AccountMismatch)
+    }
+    .Ok(())
+}
+
+pub fn validate_new_password(password: str) -> Result<(), AuthError> {
+    if password.trim().is_empty() {
+        return .Err(AuthError.WeakPassword("password required"))
+    }
+    if password.len() < 8 {
+        return .Err(AuthError.WeakPassword("use at least 8 characters"))
+    }
+    .Ok(())
+}
+
+pub fn encryption_config_digest(policy: VaultPolicy, password_digest: str, hint: str) -> str {
+    sha256_hex("v1|${policy.personal_drive_id}|$password_digest|$hint")
+}
+
+pub fn vault_status(policy: VaultPolicy, startup: BackendStartup) -> tdrive.core.VaultStatus {
+    if startup.phase != .Ready || policy.personal_drive_id <= 0 {
+        return tdrive.core.VaultStatus {}
+    }
+    let state = if !policy.password_set {
+        tdrive.core.VaultState.Disabled
+    } else if policy.password_remembered {
+        tdrive.core.VaultState.Unlocked
+    } else {
+        tdrive.core.VaultState.Locked
+    }
+    tdrive.core.VaultStatus {
+        available: true,
+        password_set: policy.password_set,
+        password_remembered: policy.password_set && policy.password_remembered,
+        state,
+        hint: policy.hint.clone(),
+    }
+}
+
+pub fn status_for_drive(policy: VaultPolicy, drive_id: i64, startup: BackendStartup) -> tdrive.core.VaultStatus {
+    if drive_id <= 0 || drive_id != policy.personal_drive_id {
+        return tdrive.core.VaultStatus {}
+    }
+    vault_status(policy, startup)
+}
+
+pub fn setup_password(
+    mut policy: VaultPolicy,
+    startup: BackendStartup,
+    account_id: i64,
+    drive_id: i64,
+    password: str,
+    hint: str,
+) -> Result<(), AuthError> {
+    let _ = require_backend_ready(mut policy, startup, "vault.setup_password")?
+    let _ = require_personal_drive(policy, drive_id, account_id)?
+    let _ = validate_new_password(password)?
+    if policy.password_set {
+        return .Err(AuthError.PasswordAlreadySet)
+    }
+    policy.password_digest = sha256_hex(password)
+    policy.hint = hint.trim()
+    policy.config_version += 1
+    policy.config_digest = encryption_config_digest(policy, policy.password_digest, policy.hint)
+    policy.password_set = true
+    policy.password_remembered = true
+    policy.state = .Unlocked
+    .Ok(())
+}
+
+pub fn unlock_vault(
+    mut policy: VaultPolicy,
+    startup: BackendStartup,
+    account_id: i64,
+    drive_id: i64,
+    password: str,
+) -> Result<(), AuthError> {
+    let _ = require_backend_ready(mut policy, startup, "vault.unlock")?
+    let _ = require_personal_drive(policy, drive_id, account_id)?
+    if !policy.password_set {
+        return .Err(AuthError.PasswordNotSet)
+    }
+    if password.is_empty() || sha256_hex(password) != policy.password_digest {
+        policy.password_remembered = false
+        policy.state = .Locked
+        return .Err(AuthError.WrongPassword)
+    }
+    policy.password_remembered = true
+    policy.state = .Unlocked
+    .Ok(())
+}
+
+pub fn lock_vault(
+    mut policy: VaultPolicy,
+    startup: BackendStartup,
+    account_id: i64,
+    drive_id: i64,
+) -> Result<(), AuthError> {
+    let _ = require_backend_ready(mut policy, startup, "vault.lock")?
+    let _ = require_personal_drive(policy, drive_id, account_id)?
+    policy.password_remembered = false
+    policy.cancel_epoch += 1
+    if policy.password_set {
+        policy.state = .Locked
+    } else {
+        policy.state = .Disabled
+    }
+    .Ok(())
+}
+
+pub fn change_password(
+    mut policy: VaultPolicy,
+    startup: BackendStartup,
+    account_id: i64,
+    drive_id: i64,
+    current_password: str,
+    new_password: str,
+    hint: str,
+) -> Result<(), AuthError> {
+    let _ = require_backend_ready(mut policy, startup, "vault.change_password")?
+    let _ = require_personal_drive(policy, drive_id, account_id)?
+    if !policy.password_set {
+        return .Err(AuthError.PasswordNotSet)
+    }
+    if current_password.is_empty() || sha256_hex(current_password) != policy.password_digest {
+        return .Err(AuthError.WrongPassword)
+    }
+    let _ = validate_new_password(new_password)?
+    policy.password_digest = sha256_hex(new_password)
+    policy.hint = hint.trim()
+    policy.config_version += 1
+    policy.config_digest = encryption_config_digest(policy, policy.password_digest, policy.hint)
+    policy.password_remembered = true
+    policy.state = .Unlocked
+    policy.cancel_epoch += 1
+    .Ok(())
+}
+
+pub fn after_restart(mut policy: VaultPolicy) {
+    policy.password_remembered = false
+    policy.cancel_epoch += 1
+    if policy.password_set {
+        policy.state = .Locked
+    } else {
+        policy.state = .Disabled
+    }
+}
+
+pub fn mark_backgrounded(mut policy: VaultPolicy) {
+    policy.cancel_epoch += 1
+}
+
+pub struct BiometricScope {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub config_digest: str = ""
+}
+
+pub fn biometric_scope_valid(scope: BiometricScope) -> bool {
+    scope.account_id > 0 && scope.drive_id > 0 && is_valid_digest(scope.config_digest)
+}
+
+priv fn scope_seed_bytes(domain: str, scope: BiometricScope, include_config: bool) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(domain)
+    bytes.push_byte(0)
+    bytes.push_u64_be(scope.account_id.to_u64())
+    bytes.push_u64_be(scope.drive_id.to_u64())
+    if include_config {
+        let config = tdrive.core.hex_decode(scope.config_digest) ?? []
+        bytes.push_bytes(config)
+    }
+    bytes.into_vec()
+}
+
+pub fn biometric_item_id(scope: BiometricScope) -> str {
+    if !biometric_scope_valid(scope) {
+        return ""
+    }
+    let seed = scope_seed_bytes(BIOMETRIC_ITEM_DOMAIN, scope, false)
+    tdrive.core.hex_encode(std.crypto.sha256(seed))
+}
+
+pub fn biometric_scope_digest(scope: BiometricScope) -> str {
+    if !biometric_scope_valid(scope) {
+        return ""
+    }
+    let seed = scope_seed_bytes(BIOMETRIC_ENROLLMENT_DOMAIN, scope, true)
+    tdrive.core.hex_encode(std.crypto.sha256(seed))
+}
+
+pub struct BiometricState {
+    pub available: bool = false,
+    pub kind: str = "",
+    pub reason: str = "",
+    pub enrolled: bool = false,
+    pub enrolled_item_id: str = "",
+    pub enrolled_scope_digest: str = "",
+    pub enrolled_config_digest: str = "",
+    pub cancellation_epoch: u64 = 0,
+    pub delete_pending: bool = false,
+    pub delete_failures: u32 = 0,
+}
+
+pub struct BiometricStatus {
+    pub available: bool = false,
+    pub enrolled: bool = false,
+    pub kind: str = "",
+    pub reason: str = "",
+}
+
+pub struct BiometricEnrollmentRequest {
+    pub scope: BiometricScope = BiometricScope {}
+    pub cancellation_epoch: u64 = 0
+}
+
+pub struct BiometricRequest {
+    pub scope: BiometricScope = BiometricScope {}
+    pub cancellation_epoch: u64 = 0
+}
+
+pub fn biometric_status(state: BiometricState, policy: VaultPolicy) -> BiometricStatus {
+    let current = state.enrolled && policy.password_set && state.enrolled_config_digest == policy.config_digest
+    BiometricStatus {
+        available: state.available,
+        enrolled: current,
+        kind: state.kind.clone(),
+        reason: state.reason.clone(),
+    }
+}
+
+priv fn scope_matches_policy(scope: BiometricScope, policy: VaultPolicy) -> bool {
+    if !biometric_scope_valid(scope) {
+        return false
+    }
+    if scope.drive_id != policy.personal_drive_id || scope.drive_id <= 0 {
+        return false
+    }
+    if policy.account_id > 0 && scope.account_id != policy.account_id {
+        return false
+    }
+    policy.password_set && scope.config_digest == policy.config_digest
+}
+
+pub fn begin_biometric_enrollment(
+    state: BiometricState,
+    policy: VaultPolicy,
+    scope: BiometricScope,
+) -> Result<BiometricEnrollmentRequest, AuthError> {
+    if !state.available {
+        let reason = if state.reason.is_empty() { "biometric unlock is unavailable on this device" } else { state.reason.clone() }
+        return .Err(AuthError.BiometricUnavailable(reason))
+    }
+    if !scope_matches_policy(scope, policy) {
+        return .Err(AuthError.BiometricInvalidated)
+    }
+    .Ok(BiometricEnrollmentRequest {
+        scope: scope.clone(),
+        cancellation_epoch: policy.cancel_epoch,
+    })
+}
+
+pub fn complete_biometric_enrollment(
+    mut state: BiometricState,
+    policy: VaultPolicy,
+    request: BiometricEnrollmentRequest,
+    password: str,
+) -> Result<(), AuthError> {
+    if request.cancellation_epoch != policy.cancel_epoch {
+        return .Err(AuthError.BiometricCancelled)
+    }
+    if !state.available {
+        return .Err(AuthError.BiometricUnavailable("biometric unlock is unavailable on this device"))
+    }
+    if !scope_matches_policy(request.scope, policy) {
+        return .Err(AuthError.BiometricInvalidated)
+    }
+    if password.is_empty() || sha256_hex(password) != policy.password_digest {
+        return .Err(AuthError.WrongPassword)
+    }
+    if request.cancellation_epoch != policy.cancel_epoch {
+        return .Err(AuthError.BiometricCancelled)
+    }
+    state.enrolled = true
+    state.enrolled_item_id = biometric_item_id(request.scope)
+    state.enrolled_scope_digest = biometric_scope_digest(request.scope)
+    state.enrolled_config_digest = request.scope.config_digest.clone()
+    state.delete_pending = false
+    .Ok(())
+}
+
+pub fn enroll_biometric(
+    mut state: BiometricState,
+    policy: VaultPolicy,
+    scope: BiometricScope,
+    password: str,
+) -> Result<(), AuthError> {
+    let request = begin_biometric_enrollment(state, policy, scope)?
+    complete_biometric_enrollment(mut state, policy, request, password)
+}
+
+priv fn enrollment_current(state: BiometricState, policy: VaultPolicy, scope: BiometricScope) -> bool {
+    if !state.enrolled || !scope_matches_policy(scope, policy) {
+        return false
+    }
+    scope.config_digest == state.enrolled_config_digest &&
+        biometric_item_id(scope) == state.enrolled_item_id &&
+        biometric_scope_digest(scope) == state.enrolled_scope_digest
+}
+
+pub fn begin_biometric_unlock(
+    state: BiometricState,
+    policy: VaultPolicy,
+    scope: BiometricScope,
+) -> Result<BiometricRequest, AuthError> {
+    if !state.available {
+        return .Err(AuthError.BiometricUnavailable("biometric unlock is unavailable on this device"))
+    }
+    if !state.enrolled {
+        return .Err(AuthError.BiometricNotEnrolled)
+    }
+    if !enrollment_current(state, policy, scope) {
+        return .Err(AuthError.BiometricInvalidated)
+    }
+    .Ok(BiometricRequest {
+        scope: scope.clone(),
+        cancellation_epoch: policy.cancel_epoch,
+    })
+}
+
+pub fn complete_biometric_unlock(
+    state: BiometricState,
+    mut policy: VaultPolicy,
+    request: BiometricRequest,
+) -> Result<(), AuthError> {
+    if request.cancellation_epoch != policy.cancel_epoch {
+        return .Err(AuthError.BiometricCancelled)
+    }
+    if !state.available {
+        return .Err(AuthError.BiometricUnavailable("biometric unlock is unavailable on this device"))
+    }
+    if !state.enrolled {
+        return .Err(AuthError.BiometricNotEnrolled)
+    }
+    if !enrollment_current(state, policy, request.scope) {
+        return .Err(AuthError.BiometricInvalidated)
+    }
+    policy.password_remembered = true
+    policy.state = .Unlocked
+    .Ok(())
+}
+
+pub fn biometric_delete(mut state: BiometricState, simulate_failure: bool) -> Result<(), AuthError> {
+    if !state.enrolled && !state.delete_pending {
+        return .Ok(())
+    }
+    if simulate_failure {
+        state.delete_pending = true
+        state.delete_failures += 1
+        return .Err(AuthError.BiometricUnavailable("enrollment deletion failed"))
+    }
+    state.enrolled = false
+    state.delete_pending = false
+    state.enrolled_item_id = ""
+    state.enrolled_scope_digest = ""
+    state.enrolled_config_digest = ""
+    .Ok(())
+}
+
+test "encryption setup waits for backend readiness" {
+    let startup = new_startup()
+    let policy = new_vault_policy(7, 100, 200)
+    let result = setup_password(mut policy, startup, 7, 100, "password-1", "pet name")
+    assert result is .Err(.BackendNotReady)
+    assert policy.pending_actions.len() == 1
+    let status = vault_status(policy, startup)
+    assert !status.available
+    assert status.state is .Disabled
+    let _ = publish_startup(mut startup)?
+    assert setup_password(mut policy, startup, 7, 100, "password-1", "pet name") is .Ok(())
+    let status = vault_status(policy, startup)
+    assert status.available
+    assert status.password_set
+    assert status.password_remembered
+    assert status.state is .Unlocked
+    assert status.hint == "pet name"
+    assert policy.pending_actions.len() == 1
+}
+
+test "password lifecycle remembers only in process memory" {
+    let startup = new_startup()
+    let _ = publish_startup(mut startup)?
+    let policy = new_vault_policy(7, 100, 200)
+    let _ = setup_password(mut policy, startup, 7, 100, "password-1", "hint")?
+    after_restart(mut policy)
+    let status = vault_status(policy, startup)
+    assert status.password_set
+    assert !status.password_remembered
+    assert status.state is .Locked
+    assert unlock_vault(mut policy, startup, 7, 100, "wrong-password") is .Err(.WrongPassword)
+    assert vault_status(policy, startup).state is .Locked
+    assert unlock_vault(mut policy, startup, 7, 100, "password-1") is .Ok(())
+    assert vault_status(policy, startup).state is .Unlocked
+    assert lock_vault(mut policy, startup, 7, 100) is .Ok(())
+    let locked = vault_status(policy, startup)
+    assert locked.password_set
+    assert !locked.password_remembered
+    assert locked.state is .Locked
+    assert policy.cancel_epoch == 2
+}
+
+test "change password preserves state on failure and rekeys on success" {
+    let startup = new_startup()
+    let _ = publish_startup(mut startup)?
+    let policy = new_vault_policy(7, 100, 200)
+    let _ = setup_password(mut policy, startup, 7, 100, "password-1", "old hint")?
+    let old_config = policy.config_digest.clone()
+    assert change_password(mut policy, startup, 7, 100, "wrong", "password-2", "new hint") is .Err(.WrongPassword)
+    assert policy.config_digest == old_config
+    assert unlock_vault(mut policy, startup, 7, 100, "password-1") is .Ok(())
+    assert change_password(mut policy, startup, 7, 100, "password-1", "short", "new hint") is .Err(.WeakPassword(_))
+    assert policy.config_digest == old_config
+    assert change_password(mut policy, startup, 7, 100, "password-1", "password-2", "new hint") is .Ok(())
+    assert policy.config_digest != old_config
+    assert policy.hint == "new hint"
+    assert unlock_vault(mut policy, startup, 7, 100, "password-1") is .Err(.WrongPassword)
+    assert unlock_vault(mut policy, startup, 7, 100, "password-2") is .Ok(())
+}
+
+test "encryption policy is scoped to the personal drive and account" {
+    let startup = new_startup()
+    let _ = publish_startup(mut startup)?
+    let policy = new_vault_policy(7, 100, 200)
+    let _ = setup_password(mut policy, startup, 7, 100, "password-1", "hint")?
+    assert vault_status(policy, startup).available
+    let shared = status_for_drive(policy, 200, startup)
+    assert !shared.available
+    assert shared.state is .Disabled
+    assert !shared.password_set
+    assert status_for_drive(policy, 100, startup).available
+    assert unlock_vault(mut policy, startup, 7, 200, "password-1") is .Err(.NotPersonalDrive)
+    assert unlock_vault(mut policy, startup, 8, 100, "password-1") is .Err(.AccountMismatch)
+    assert lock_vault(mut policy, startup, 7, 200) is .Err(.NotPersonalDrive)
+}
+
+test "biometric item identity excludes config and matches the v1 fixture" {
+    let fixture = BiometricScope {
+        account_id: 12,
+        drive_id: 34,
+        config_digest: "abababababababababababababababababababababababababababababababab",
+    }
+    assert biometric_scope_valid(fixture)
+    assert biometric_item_id(fixture) == "5ed6ac9da397a5a2ff0494bc9fdde4cf375dc8bd789805ce2b143df2e852b482"
+    let changed = BiometricScope {
+        account_id: 12,
+        drive_id: 34,
+        config_digest: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    }
+    assert biometric_item_id(changed) == biometric_item_id(fixture)
+    assert biometric_scope_digest(changed) != biometric_scope_digest(fixture)
+    assert biometric_item_id(BiometricScope { account_id: 13, drive_id: 34, config_digest: fixture.config_digest.clone() }) != biometric_item_id(fixture)
+    assert !biometric_scope_valid(BiometricScope { account_id: 0, drive_id: 34, config_digest: fixture.config_digest.clone() })
+    assert !biometric_scope_valid(BiometricScope { account_id: 12, drive_id: 34, config_digest: "short" })
+}
+
+test "biometric enrollment requires availability and fresh password verification" {
+    let startup = new_startup()
+    let _ = publish_startup(mut startup)?
+    let policy = new_vault_policy(7, 100, 200)
+    let _ = setup_password(mut policy, startup, 7, 100, "password-1", "hint")?
+    let scope = BiometricScope { account_id: 7, drive_id: 100, config_digest: policy.config_digest.clone() }
+    let state = BiometricState { available: false, reason: "no sensor" }
+    assert enroll_biometric(mut state, policy, scope, "password-1") is .Err(.BiometricUnavailable(_))
+    let state = BiometricState { available: true, kind: "face_id" }
+    assert enroll_biometric(mut state, policy, scope, "wrong-password") is .Err(.WrongPassword)
+    assert !state.enrolled
+    lock_vault(mut policy, startup, 7, 100)?
+    assert enroll_biometric(mut state, policy, scope, "password-1") is .Ok(())
+    assert state.enrolled
+    assert state.enrolled_item_id == biometric_item_id(scope)
+    let status = biometric_status(state, policy)
+    assert status.available && status.enrolled
+    assert status.kind == "face_id"
+}
+
+test "biometric unlock obeys cancellation epochs for background, lock and logout" {
+    let startup = new_startup()
+    let _ = publish_startup(mut startup)?
+    let policy = new_vault_policy(7, 100, 200)
+    let _ = setup_password(mut policy, startup, 7, 100, "password-1", "hint")?
+    let scope = BiometricScope { account_id: 7, drive_id: 100, config_digest: policy.config_digest.clone() }
+    let state = BiometricState { available: true, kind: "fingerprint" }
+    enroll_biometric(mut state, policy, scope, "password-1")?
+    lock_vault(mut policy, startup, 7, 100)?
+
+    let request = begin_biometric_unlock(state, policy, scope)?
+    mark_backgrounded(mut policy)
+    assert complete_biometric_unlock(state, mut policy, request) is .Err(.BiometricCancelled)
+    assert policy.state is .Locked
+
+    let request = begin_biometric_unlock(state, policy, scope)?
+    lock_vault(mut policy, startup, 7, 100)?
+    assert complete_biometric_unlock(state, mut policy, request) is .Err(.BiometricCancelled)
+
+    let request = begin_biometric_unlock(state, policy, scope)?
+    complete_biometric_unlock(state, mut policy, request)?
+    assert policy.state is .Unlocked
+    assert policy.password_remembered
+}
+
+test "password change invalidates biometric scope and failed deletion is retryable" {
+    let startup = new_startup()
+    let _ = publish_startup(mut startup)?
+    let policy = new_vault_policy(7, 100, 200)
+    let _ = setup_password(mut policy, startup, 7, 100, "password-1", "hint")?
+    let old_scope = BiometricScope { account_id: 7, drive_id: 100, config_digest: policy.config_digest.clone() }
+    let state = BiometricState { available: true, kind: "windows_hello" }
+    enroll_biometric(mut state, policy, old_scope, "password-1")?
+    change_password(mut policy, startup, 7, 100, "password-1", "password-2", "hint")?
+    assert begin_biometric_unlock(state, policy, old_scope) is .Err(.BiometricInvalidated)
+    let new_scope = BiometricScope { account_id: 7, drive_id: 100, config_digest: policy.config_digest.clone() }
+    assert biometric_item_id(new_scope) == biometric_item_id(old_scope)
+    assert biometric_delete(mut state, true) is .Err(.BiometricUnavailable(_))
+    assert state.delete_pending
+    assert state.enrolled
+    assert biometric_delete(mut state, false) is .Ok(())
+    assert !state.delete_pending
+    assert !state.enrolled
+}

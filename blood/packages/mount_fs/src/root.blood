@@ -1,0 +1,3 @@
+namespace tdrive.mount_fs
+
+pub fn package_ready() -> bool { true }

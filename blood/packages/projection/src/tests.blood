@@ -1,0 +1,616 @@
+//! Behavior tests for projection ingestion, namespace reads and rebuilds.
+
+namespace tdrive.projection
+
+priv fn folder_commit_op(channel_id: i64, msg_id: i64, op_id: str, obj: str, parent: str, name: str) -> tdrive.core.Operation {
+    tdrive.core.Operation {
+        op_type: .FolderCommit,
+        op_id: op_id.clone(),
+        channel_id: channel_id,
+        msg_id: msg_id,
+        obj: obj.clone(),
+        parent: parent.clone(),
+        name: name.clone(),
+        timestamp: msg_id * 100,
+        raw_hash: "h-${msg_id}",
+    }
+}
+
+priv fn file_commit_op(channel_id: i64, msg_id: i64, op_id: str, parent: str, name: str, content_msg: i64) -> tdrive.core.Operation {
+    tdrive.core.Operation {
+        op_type: .FileCommit,
+        op_id: op_id.clone(),
+        channel_id: channel_id,
+        msg_id: msg_id,
+        obj: "f:${msg_id}",
+        parent: parent.clone(),
+        name: name.clone(),
+        content_msg_id: content_msg,
+        file_size: 12,
+        file_upload_time: msg_id * 100,
+        content_hash: "hash-${content_msg}",
+        timestamp: msg_id * 100,
+        raw_hash: "h-${msg_id}",
+    }
+}
+
+test "commit lifecycle exposes files and is idempotent" {
+    let p = Projector.new()
+    let folder = p.apply(folder_commit_op(1, 1, "dir-1", "d:photos", "", "Photos"))
+    assert folder.accepted
+    let file = p.apply(file_commit_op(1, 2, "file-1", "d:photos", "a.txt", 700))
+    assert file.accepted
+    assert file.object_id == "f:2"
+    assert p.get_file(1, "f:2") is .Some(_)
+    assert p.get_folder(1, "d:photos") is .Some(_)
+    let listing = p.list_dir(1, "d:photos")
+    assert listing.files.len() == 1
+    assert listing.files[0].name == "a.txt"
+    // Same message identity resolves to the stored outcome.
+    let repeat = p.apply(file_commit_op(1, 2, "file-1", "d:photos", "a.txt", 700))
+    assert repeat.accepted
+    assert repeat.object_id == "f:2"
+    assert p.list_dir(1, "d:photos").files.len() == 1
+    // A repeated publication under a new message id resolves to one outcome.
+    let republish = file_commit_op(1, 3, "file-1", "d:photos", "a.txt", 700)
+    let resolved = p.apply(republish)
+    assert resolved.accepted
+    assert resolved.object_id == "f:2"
+    assert p.get_file(1, "f:3") is .None
+    // The same hidden content cannot back a second logical file.
+    let duplicate_content = file_commit_op(1, 4, "file-2", "d:photos", "b.txt", 700)
+    let refused = p.apply(duplicate_content)
+    assert !refused.accepted
+    assert refused.rejection.starts_with("content_already_committed")
+}
+
+test "validation rejects bad namespace operations without mutating" {
+    let p = Projector.new()
+    assert p.apply(folder_commit_op(1, 1, "dir-a", "d:a", "", "A")).accepted
+    // Case-folded sibling name conflict.
+    let conflict = p.apply(folder_commit_op(1, 2, "dir-b", "d:b", "", "a"))
+    assert !conflict.accepted
+    assert conflict.rejection.starts_with("conflict")
+    assert p.get_folder(1, "d:b") is .None
+    // Reused folder identity.
+    let reused = p.apply(folder_commit_op(1, 3, "dir-c", "d:a", "", "Other"))
+    assert !reused.accepted
+    assert reused.rejection.starts_with("object_exists")
+    // Missing parent.
+    let missing_parent = p.apply(folder_commit_op(1, 4, "dir-d", "d:d", "d:missing", "D"))
+    assert !missing_parent.accepted
+    assert missing_parent.rejection.starts_with("not_found")
+    // Missing content reference.
+    let no_content = p.apply(tdrive.core.Operation {
+        op_type: .FileCommit,
+        op_id: "file-x",
+        channel_id: 1,
+        msg_id: 5,
+        obj: "f:5",
+        name: "x",
+    })
+    assert !no_content.accepted
+    assert no_content.rejection.starts_with("invalid_input")
+    // A cycle is rejected before changing the tree.
+    assert p.apply(folder_commit_op(1, 6, "dir-child", "d:child", "d:a", "Child")).accepted
+    let cycle = p.apply(tdrive.core.Operation {
+        op_type: .Move,
+        channel_id: 1,
+        msg_id: 7,
+        obj: "d:a",
+        parent: "d:child",
+    })
+    assert !cycle.accepted
+    assert cycle.rejection.starts_with("cycle")
+    assert p.get_folder(1, "d:a") is .Some(_)
+    // Rejections are recorded and later history still applies.
+    let rejected_records = p.replay_records(1)
+    assert rejected_records.len() >= 6
+    assert p.apply(folder_commit_op(1, 8, "dir-ok", "d:ok", "", "OK")).accepted
+}
+
+test "multipart parts stay hidden until content is committed" {
+    let p = Projector.new()
+    let part0 = p.apply(tdrive.core.Operation {
+        op_type: .FilePart,
+        channel_id: 1,
+        msg_id: 10,
+        upload_uuid: "upload-1",
+        part_index: 0,
+        part_count: 2,
+        file_size: 5,
+        raw_hash: "h-10",
+    })
+    assert part0.accepted
+    let part1 = p.apply(tdrive.core.Operation {
+        op_type: .FilePart,
+        channel_id: 1,
+        msg_id: 11,
+        upload_uuid: "upload-1",
+        part_index: 1,
+        part_count: 2,
+        file_size: 5,
+        raw_hash: "h-11",
+    })
+    assert part1.accepted
+    assert p.list_dir(1, "").files.len() == 0
+    assert p.multipart_parts(1, "upload-1").len() == 2
+    // Incomplete upload cannot be committed.
+    let incomplete = p.apply(tdrive.core.Operation {
+        op_type: .FilePart,
+        channel_id: 1,
+        msg_id: 12,
+        upload_uuid: "upload-2",
+        part_index: 0,
+        part_count: 2,
+        file_size: 5,
+        raw_hash: "h-12",
+    })
+    assert incomplete.accepted
+    let partial_commit = p.apply(tdrive.core.Operation {
+        op_type: .FileCommit,
+        op_id: "partial-commit",
+        channel_id: 1,
+        msg_id: 13,
+        obj: "f:13",
+        name: "partial.bin",
+        upload_uuid: "upload-2",
+        part_count: 2,
+        file_size: 10,
+        raw_hash: "h-13",
+    })
+    assert !partial_commit.accepted
+    assert partial_commit.rejection.starts_with("incomplete_content")
+    // Complete coverage publishes exactly one logical file.
+    let complete = p.apply(tdrive.core.Operation {
+        op_type: .FileCommit,
+        op_id: "multipart-commit",
+        channel_id: 1,
+        msg_id: 14,
+        obj: "f:14",
+        name: "big.bin",
+        upload_uuid: "upload-1",
+        part_count: 2,
+        file_size: 10,
+        raw_hash: "h-14",
+    })
+    assert complete.accepted
+    let .Some(file) = p.get_file(1, "f:14") else { assert false; tdrive.core.FileEntry {} }
+    assert file.size == 10
+    match file.content {
+        .Multipart { upload_uuid, part_count, .. } => {
+            assert upload_uuid == "upload-1"
+            assert part_count == 2
+        }
+        _ => assert false,
+    }
+    assert p.list_dir(1, "").files.len() == 1
+}
+
+test "manifest publishes a complete multipart upload" {
+    let p = Projector.new()
+    assert p.apply(tdrive.core.Operation {
+        op_type: .FilePart, channel_id: 1, msg_id: 20,
+        upload_uuid: "manifest-uuid", part_index: 0, part_count: 2, file_size: 4, raw_hash: "h-20",
+    }).accepted
+    assert p.apply(tdrive.core.Operation {
+        op_type: .FilePart, channel_id: 1, msg_id: 21,
+        upload_uuid: "manifest-uuid", part_index: 1, part_count: 2, file_size: 6, raw_hash: "h-21",
+    }).accepted
+    let manifest = p.apply(tdrive.core.Operation {
+        op_type: .FileManifest, channel_id: 1, msg_id: 22,
+        parent: "", name: "shown.bin", upload_uuid: "manifest-uuid",
+        part_count: 2, file_size: 10, file_upload_time: 2200, raw_hash: "h-22",
+    })
+    assert manifest.accepted
+    assert manifest.object_id == "f:22"
+    assert p.get_file(1, "f:22") is .Some(_)
+    assert p.list_dir(1, "").files.len() == 1
+    // A manifest whose parts do not cover 0..count is rejected.
+    assert p.apply(tdrive.core.Operation {
+        op_type: .FileManifest, channel_id: 1, msg_id: 23,
+        name: "missing.bin", upload_uuid: "no-such-upload",
+        part_count: 1, file_size: 1, raw_hash: "h-23",
+    }).accepted == false
+}
+
+test "tamper evidence preserves the first observation" {
+    let p = Projector.new()
+    let op = folder_commit_op(1, 1, "dir-tamper", "d:t", "", "Original")
+    let first = p.apply(op)
+    assert first.accepted
+    let tampered = tdrive.core.Operation {
+        op_type: .FolderCommit,
+        op_id: "dir-tamper",
+        channel_id: 1,
+        msg_id: 1,
+        obj: "d:t",
+        name: "Changed",
+        raw_hash: "different-hash",
+    }
+    let second = p.apply(tampered)
+    assert second.accepted
+    assert p.get_folder(1, "d:t") is .Some(_)
+    let records = p.tamper_records(1)
+    assert records.len() == 1
+    assert records[0].first_hash == "h-1"
+    assert records[0].latest_hash == "different-hash"
+    assert records[0].detections == 1
+    let replay = p.replay_records(1)
+    assert replay.len() == 1
+    assert replay[0].raw_hash == "h-1"
+}
+
+test "trash and restore move a whole subtree" {
+    let p = Projector.new()
+    assert p.apply(folder_commit_op(1, 1, "dir-root", "d:root", "", "Project")).accepted
+    assert p.apply(folder_commit_op(1, 2, "dir-sub", "d:sub", "d:root", "Sub")).accepted
+    assert p.apply(file_commit_op(1, 3, "file-a", "d:sub", "a.txt", 800)).accepted
+    let trash = p.apply(tdrive.core.Operation {
+        op_type: .TrashTree,
+        op_id: "trash-root",
+        channel_id: 1,
+        msg_id: 10,
+        obj: "d:root",
+        expected_revision: 1,
+        deleted_at: 1_000,
+        purge_after: 2_000,
+        timestamp: 1_000,
+        raw_hash: "h-10",
+    })
+    assert trash.accepted
+    assert p.resolve_path(1, "/Project") is .None
+    assert p.get_file(1, "f:3") is .None
+    assert p.list_dir(1, "").folders.len() == 0
+    assert p.trash_entries(1).len() == 1
+    assert p.purgeable_trash(1, 1_500).len() == 0
+    assert p.purgeable_trash(1, 2_000).len() == 1
+    let restore = p.apply(tdrive.core.Operation {
+        op_type: .RestoreTree,
+        op_id: "restore-root",
+        channel_id: 1,
+        msg_id: 11,
+        obj: "d:root",
+        parent: "",
+        name: "Project Restored",
+        expected_revision: 2,
+        timestamp: 1_100,
+        raw_hash: "h-11",
+    })
+    assert restore.accepted
+    assert p.resolve_path(1, "/Project Restored") is .Some(_)
+    assert p.resolve_path(1, "/Project Restored/Sub/a.txt") is .Some(_)
+    assert p.get_file(1, "f:3") is .Some(_)
+    assert p.trash_entries(1).len() == 0
+}
+
+test "relocate overwrite trashes the exact destination" {
+    let p = Projector.new()
+    assert p.apply(file_commit_op(1, 10, "file-src", "", "src.txt", 900)).accepted
+    assert p.apply(file_commit_op(1, 11, "file-dst", "", "dst.txt", 901)).accepted
+    let relocate = p.apply(tdrive.core.Operation {
+        op_type: .Relocate,
+        op_id: "relocate-overwrite",
+        channel_id: 1,
+        msg_id: 12,
+        obj: "f:10",
+        parent: "",
+        name: "dst.txt",
+        expected_revision: 1,
+        overwrite: true,
+        destination_obj: "f:11",
+        expected_destination_revision: 1,
+        deleted_at: 500,
+        purge_after: 600,
+        timestamp: 500,
+        raw_hash: "h-12",
+    })
+    assert relocate.accepted
+    assert p.get_file(1, "f:11") is .None
+    let .Some(file) = p.get_file(1, "f:10") else { assert false; tdrive.core.FileEntry {} }
+    let entries = p.trash_entries(1)
+    assert entries.len() == 1
+    assert entries[0].object_id == "f:11"
+    // A stale destination revision must be refused.
+    assert p.apply(file_commit_op(1, 13, "file-other", "", "other.txt", 902)).accepted
+    let stale = p.apply(tdrive.core.Operation {
+        op_type: .Relocate,
+        op_id: "relocate-stale",
+        channel_id: 1,
+        msg_id: 14,
+        obj: "f:10",
+        parent: "",
+        name: "other.txt",
+        expected_revision: 2,
+        overwrite: true,
+        destination_obj: "f:13",
+        expected_destination_revision: 9,
+        deleted_at: 700,
+        purge_after: 800,
+        timestamp: 700,
+        raw_hash: "h-14",
+    })
+    assert !stale.accepted
+    assert stale.rejection.starts_with("revision_conflict")
+    assert p.get_file(1, "f:13") is .Some(_)
+}
+
+test "hard delete removes derived rows and records tombstones" {
+    let p = Projector.new()
+    assert p.apply(folder_commit_op(1, 1, "dir-del", "d:del", "", "DeleteMe")).accepted
+    assert p.apply(file_commit_op(1, 2, "file-del", "d:del", "gone.txt", 950)).accepted
+    let removed = p.apply(tdrive.core.Operation {
+        op_type: .HardDeleteTree,
+        op_id: "hard-delete-1",
+        channel_id: 1,
+        msg_id: 3,
+        obj: "d:del",
+        expected_revision: 1,
+        deleted_at: 1_200,
+        purge_after: 1_300,
+        timestamp: 1_200,
+        raw_hash: "h-3",
+    })
+    assert removed.accepted
+    assert p.get_folder(1, "d:del") is .None
+    assert p.get_file(1, "f:2") is .None
+    assert p.resolve_path(1, "/DeleteMe") is .None
+    let tombstones = p.tombstones(1)
+    assert tombstones.len() == 2
+    let has_folder = tombstones[0].object_id == "d:del" || tombstones[1].object_id == "d:del"
+    assert has_folder
+    for tomb in tombstones {
+        assert tomb.purge_after == 1_300
+        assert tomb.deleted_at == 1_200
+    }
+}
+
+test "rebuild replays deterministically and preserves tamper evidence" {
+    let p = Projector.new()
+    assert p.apply(folder_commit_op(1, 1, "dir-1", "d:a", "", "A")).accepted
+    assert p.apply(folder_commit_op(1, 2, "dir-2", "d:b", "d:a", "B")).accepted
+    assert p.apply(file_commit_op(1, 3, "file-1", "d:b", "inside.txt", 1000)).accepted
+    assert p.apply(tdrive.core.Operation {
+        op_type: .Rename, channel_id: 1, msg_id: 4, obj: "d:b", name: "Bee", raw_hash: "h-4",
+    }).accepted
+    // Tamper evidence recorded before the rebuild.
+    assert p.apply(tdrive.core.Operation {
+        op_type: .Rename, channel_id: 1, msg_id: 4, obj: "d:b", name: "Other", raw_hash: "tampered-4",
+    }).accepted
+    let before = p.list_dir(1, "d:a")
+    let entries: Vec<tdrive.core.ReplayEntry> = []
+    for record in p.replay_records(1) {
+        entries.push(tdrive.core.ReplayEntry {
+            channel_id: record.channel_id,
+            msg_id: record.msg_id,
+            raw_hash: record.raw_hash.clone(),
+            op_id: record.op_id.clone(),
+            op_type: record.op_type.clone(),
+            actor_id: record.actor_id,
+            timestamp: record.timestamp,
+            accepted: record.outcome.accepted,
+            rejection: record.outcome.rejection.clone(),
+        })
+    }
+    let summary = p.rebuild(entries)
+    assert summary.applied == 4
+    assert p.list_dir(1, "d:a").folders.len() == before.folders.len()
+    assert p.resolve_path(1, "/A/Bee/inside.txt") is .Some(_)
+    assert p.tamper_records(1).len() == 1
+    assert p.tamper_records(1)[0].first_hash == "h-4"
+    let snapshot = p.list_dir(1, "d:a")
+    let again = p.rebuild(entries)
+    assert again.applied == 4
+    assert p.list_dir(1, "d:a").folders.len() == snapshot.folders.len()
+    assert p.resolve_path(1, "/A/Bee/inside.txt") is .Some(_)
+}
+
+test "read helpers resolve search and list deterministically" {
+    let p = Projector.new()
+    assert p.apply(folder_commit_op(1, 1, "dir-1", "d:photos", "", "Photos")).accepted
+    assert p.apply(folder_commit_op(1, 2, "dir-2", "d:docs", "", "Docs")).accepted
+    assert p.apply(file_commit_op(1, 3, "file-1", "d:photos", "Holiday.JPG", 1100)).accepted
+    assert p.apply(file_commit_op(1, 4, "file-2", "d:docs", "report.pdf", 1101)).accepted
+    let root = p.list_dir(1, "")
+    assert root.folders.len() == 2
+    assert root.folders[0].name == "Docs"
+    assert root.folders[1].name == "Photos"
+    assert p.resolve_path(1, "/photos/holiday.jpg") is .Some(_)
+    assert p.resolve_path(1, "/Photos/../Docs/report.pdf") is .Some(_)
+    assert p.resolve_path(1, "/missing") is .None
+    let hits = p.search(1, "holiday", 10)
+    assert hits.len() == 1
+    assert hits[0].object_id == "f:3"
+    assert p.search(1, "", 1).len() == 1
+    let all = p.search(1, "", 10)
+    assert all.len() == 4
+}
+
+test "legacy operations and encryption config" {
+    let p = Projector.new()
+    assert p.apply(tdrive.core.Operation {
+        op_type: .Mkdir, channel_id: 1, msg_id: 1, obj: "d:legacy", name: "Legacy", raw_hash: "h-1",
+    }).accepted
+    assert p.apply(tdrive.core.Operation {
+        op_type: .FileUpload, channel_id: 1, msg_id: 2, parent: "d:legacy", name: "up.txt",
+        file_size: 7, file_upload_time: 200, raw_hash: "h-2",
+    }).accepted
+    let .Some(file) = p.get_file(1, "f:2") else { assert false; tdrive.core.FileEntry {} }
+    assert p.apply(tdrive.core.Operation {
+        op_type: .Rename, channel_id: 1, msg_id: 3, obj: "f:2", name: "renamed.txt", raw_hash: "h-3",
+    }).accepted
+    let .Some(file) = p.get_file(1, "f:2") else { assert false; tdrive.core.FileEntry {} }
+    assert p.apply(tdrive.core.Operation {
+        op_type: .Move, channel_id: 1, msg_id: 4, obj: "f:2", parent: "", raw_hash: "h-4",
+    }).accepted
+    assert p.apply(tdrive.core.Operation {
+        op_type: .Tomb, channel_id: 1, msg_id: 5, obj: "f:2",
+        deleted_at: 500, purge_after: 600, raw_hash: "h-5",
+    }).accepted
+    assert p.get_file(1, "f:2") is .None
+    assert p.apply(tdrive.core.Operation {
+        op_type: .EncConfig, channel_id: 1, msg_id: 6,
+        hint: "test", config_version: 2, kdf_params_json: "{}", raw_hash: "h-6",
+    }).accepted
+    let .Some(config) = p.encryption_config(1) else { assert false; EncConfigRecord {} }
+    assert config.version == 2
+    assert config.hint == "test"
+}
+
+test "file replacement advances revision and retains old content" {
+    let p = Projector.new()
+    assert p.apply(file_commit_op(1, 1, "replace-create", "", "doc.bin", 1200)).accepted
+    let replace = tdrive.core.Operation {
+        op_type: .FileReplace,
+        op_id: "replace-1",
+        channel_id: 1,
+        msg_id: 2,
+        obj: "f:1",
+        expected_revision: 1,
+        content_msg_id: 1201,
+        content_hash: "hash-1201",
+        file_size: 20,
+        file_upload_time: 200,
+        retained_until: 500,
+        timestamp: 200,
+        raw_hash: "h-2",
+    }
+    let accepted = p.apply(replace)
+    assert accepted.accepted
+    assert accepted.revision == 2
+    let .Some(file) = p.get_file(1, "f:1") else { assert false; tdrive.core.FileEntry {} }
+    assert file.revision == 2
+    assert file.size == 20
+    match file.content {
+        .Message(id) => assert id == 1201,
+        _ => assert false,
+    }
+    let history = p.file_revisions(1, "f:1")
+    assert history.len() == 2
+    assert history[0].retained_until == 500
+    assert history[1].revision == 2
+    assert history[1].retained_until == 0
+    // The same content cannot be committed again through another operation.
+    let reuse = p.apply(tdrive.core.Operation {
+        op_type: .FileReplace,
+        op_id: "replace-reuse",
+        channel_id: 1,
+        msg_id: 3,
+        obj: "f:1",
+        expected_revision: 2,
+        content_msg_id: 1201,
+        retained_until: 500,
+        raw_hash: "h-3",
+    })
+    assert !reuse.accepted
+    assert reuse.rejection.starts_with("content_already_committed")
+    // Stale compare-and-swap revision is rejected.
+    let stale = p.apply(tdrive.core.Operation {
+        op_type: .FileReplace,
+        op_id: "replace-stale",
+        channel_id: 1,
+        msg_id: 4,
+        obj: "f:1",
+        expected_revision: 1,
+        content_msg_id: 1202,
+        retained_until: 500,
+        raw_hash: "h-4",
+    })
+    assert !stale.accepted
+    assert stale.rejection.starts_with("revision_conflict")
+}
+
+test "meta updates metadata and missing files can be recreated" {
+    let p = Projector.new()
+    assert p.apply(tdrive.core.Operation {
+        op_type: .FileUpload, channel_id: 1, msg_id: 5, parent: "", name: "old.txt",
+        file_size: 3, file_upload_time: 50, raw_hash: "h-5",
+    }).accepted
+    assert p.apply(tdrive.core.Operation {
+        op_type: .Meta, channel_id: 1, msg_id: 6, obj: "f:5", parent: "", name: "new.txt",
+        raw_hash: "h-6",
+    }).accepted
+    let .Some(file) = p.get_file(1, "f:5") else { assert false; tdrive.core.FileEntry {} }
+    assert file.name == "new.txt"
+    assert file.size == 3
+    assert p.apply(tdrive.core.Operation {
+        op_type: .Meta, channel_id: 1, msg_id: 7, obj: "f:7", parent: "", name: "meta.txt",
+        file_size: 9, raw_hash: "h-7",
+    }).accepted
+    assert p.get_file(1, "f:7") is .Some(_)
+}
+
+test "restore rejects a name that was taken while trashed" {
+    let p = Projector.new()
+    assert p.apply(file_commit_op(1, 1, "file-original", "", "same.txt", 1300)).accepted
+    assert p.apply(tdrive.core.Operation {
+        op_type: .TrashTree, op_id: "trash-original", channel_id: 1, msg_id: 2,
+        obj: "f:1", expected_revision: 1, deleted_at: 100, purge_after: 200, timestamp: 100,
+        raw_hash: "h-2",
+    }).accepted
+    assert p.apply(file_commit_op(1, 3, "file-new", "", "same.txt", 1301)).accepted
+    let conflict = p.apply(tdrive.core.Operation {
+        op_type: .RestoreTree, op_id: "restore-original", channel_id: 1, msg_id: 4,
+        obj: "f:1", parent: "", name: "same.txt", expected_revision: 2, timestamp: 150,
+        raw_hash: "h-4",
+    })
+    assert !conflict.accepted
+    assert conflict.rejection.starts_with("conflict")
+    assert p.get_file(1, "f:3") is .Some(_)
+    assert p.trash_entries(1).len() == 1
+}
+
+test "hard delete removes multipart part pointers" {
+    let p = Projector.new()
+    assert p.apply(tdrive.core.Operation {
+        op_type: .FilePart, channel_id: 1, msg_id: 1,
+        upload_uuid: "del-uuid", part_index: 0, part_count: 2, file_size: 4, raw_hash: "h-1",
+    }).accepted
+    assert p.apply(tdrive.core.Operation {
+        op_type: .FilePart, channel_id: 1, msg_id: 2,
+        upload_uuid: "del-uuid", part_index: 1, part_count: 2, file_size: 6, raw_hash: "h-2",
+    }).accepted
+    assert p.apply(tdrive.core.Operation {
+        op_type: .FileCommit, op_id: "del-file", channel_id: 1, msg_id: 3, obj: "f:3",
+        name: "del.bin", upload_uuid: "del-uuid", part_count: 2, file_size: 10,
+        raw_hash: "h-3",
+    }).accepted
+    assert p.multipart_parts(1, "del-uuid").len() == 2
+    let deleted = p.apply(tdrive.core.Operation {
+        op_type: .HardDeleteTree, op_id: "del-hard", channel_id: 1, msg_id: 4, obj: "f:3",
+        expected_revision: 1, deleted_at: 900, purge_after: 1000, timestamp: 900, raw_hash: "h-4",
+    })
+    assert deleted.accepted
+    assert p.multipart_parts(1, "del-uuid").len() == 0
+    assert p.file_revisions(1, "f:3").len() == 0
+    assert p.tombstones(1).len() == 1
+    assert p.tombstones(1)[0].object_id == "f:3"
+}
+
+test "rebuild collapses repeated writable publications" {
+    let p = Projector.new()
+    assert p.apply(folder_commit_op(1, 1, "dup-op", "d:x", "", "X")).accepted
+    let duplicate = p.apply(folder_commit_op(1, 2, "dup-op", "d:y", "", "Y"))
+    assert duplicate.accepted
+    assert p.get_folder(1, "d:y") is .None
+    let entries: Vec<tdrive.core.ReplayEntry> = []
+    for record in p.replay_records(1) {
+        entries.push(tdrive.core.ReplayEntry {
+            channel_id: record.channel_id,
+            msg_id: record.msg_id,
+            raw_hash: record.raw_hash.clone(),
+            op_id: record.op_id.clone(),
+            op_type: record.op_type.clone(),
+            actor_id: record.actor_id,
+            timestamp: record.timestamp,
+            accepted: record.outcome.accepted,
+            rejection: record.outcome.rejection.clone(),
+        })
+    }
+    let summary = p.rebuild(entries)
+    assert summary.applied == 1
+    assert summary.skipped == 1
+    assert p.get_folder(1, "d:x") is .Some(_)
+    assert p.get_folder(1, "d:y") is .None
+}
+

@@ -1,0 +1,104 @@
+//! Transport-agnostic request/response boundary.
+//!
+//! Integration supplies a `Transport` layer backed by a real Telegram client
+//! or the in-memory `FakeBackend`. Every operation in this package is built
+//! from these types, so the model stays pure and testable.
+
+namespace tdrive.tg_client
+
+pub enum Request {
+    SendCode { phone: str }
+    SignIn { phone: str, code: str, phone_code_hash: str }
+    SignInPassword { password: str }
+    RestoreSession
+    WhoAmI
+    ListChannels { include_archived: bool }
+    LookupPersonalDrive
+    CreatePersonalDrive { title: str, about: str }
+    GetHistory { peer: Peer, min_id: i64, offset_id: i64, limit: u32 }
+    GetChannelDifference { peer: Peer, pts: i64, limit: u32 }
+    GetChannelPts { peer: Peer }
+    GetChannelMetadata { peer: Peer }
+    UploadPart {
+        peer: Peer,
+        random_id: i64,
+        upload_uuid: str,
+        part_index: u32,
+        part_count: u32,
+        offset: u64,
+        total_size: u64,
+        name: str,
+        caption: str,
+        bytes: Vec<u8>,
+    }
+    DownloadPart { document: DocumentRef, offset: u64, want: u64 }
+    ResendMedia { peer: Peer, random_id: i64, document: DocumentRef, caption: str }
+    SendControl { peer: Peer, random_id: i64, text: str, silent: bool }
+    DeleteMessages { peer: Peer, msg_ids: Vec<i64> }
+    PollUpdates { scope: OperationScope, cursor: i64 }
+    CheckInvite { hash: str }
+    JoinByInvite { hash: str }
+    RequestJoin { hash: str }
+    ListJoinRequests { peer: Peer }
+    ResolveJoinRequest { peer: Peer, user_id: i64, access_hash: i64, approved: bool }
+    LookupChannelTitle { peer: Peer }
+    ExportInviteLink { peer: Peer, request_needed: bool }
+    LeaveChannel { peer: Peer }
+}
+
+pub enum Response {
+    CodeSent { phone_code_hash: str, already_authorized: bool }
+    Authorized { user: tdrive.core.User }
+    SessionStatus { authorized: bool, user: tdrive.core.User }
+    User { user: tdrive.core.User }
+    Channels { channels: Vec<ChannelInfo> }
+    Channel { channel: ChannelInfo }
+    History { messages: Vec<HistoryMessage> }
+    Difference { difference: ChannelDifference }
+    Pts { pts: i64 }
+    UploadedPart { msg_id: i64, size: u64, document_id: i64, access_hash: i64 }
+    DownloadedPart { bytes: Vec<u8>, eof: bool }
+    MediaResent { msg_id: i64 }
+    ControlSent { msg_id: i64 }
+    Deleted { msg_ids: Vec<i64> }
+    UpdateBatch { batch: UpdateBatch }
+    Invite { info: InviteInfo }
+    Joined { peer: Peer }
+    InviteLink { link: str }
+    JoinRequests { requests: Vec<tdrive.core.JoinRequest> }
+    Title { title: str }
+    Done
+}
+
+/// The single pluggable Telegram boundary.
+pub service Transport {
+    fn call(request: Request) -> Response fails { TgError };
+}
+
+/// A layer that always reports a reconnectable transport failure.
+pub layer Transport.Offline: Transport {
+    fn call(_request: Request) -> Response fails { TgError } {
+        fail .Transient { detail: "telegram transport is offline" }
+    }
+}
+
+/// A stateless layer that returns one scripted response. Useful for exercising
+/// response parsers and service wiring in tests or offline replays.
+pub layer Transport.Fixed(move response: Response): Transport {
+    fn call(_request: Request) -> Response fails { TgError } {
+        response.clone()
+    }
+}
+
+test "offline transport becomes a retryable failure" {
+    provide { Transport.Offline } {
+        let retryable: bool = try {
+            let _ = Transport.call(Request.WhoAmI)?
+            false
+        } catch {
+            TgError.Transient { .. } => true
+            _ => false
+        }
+        assert retryable
+    }
+}

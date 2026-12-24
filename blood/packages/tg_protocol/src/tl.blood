@@ -1,0 +1,364 @@
+namespace tdrive.tg_protocol
+
+//! Low-level TL serialization for the Telegram MTProto wire format.
+//!
+//! Fixed-width integers are little-endian. 128- and 256-bit blocks travel as
+//! raw little-endian bytes (MTProto uses them for auth keys, hashes and DH
+//! material).  TL byte arrays and strings share one padded encoding, and
+//! vectors carry the TL vector constructor id followed by a `u32` count.
+
+/// Constructor id of the standard TL vector.
+pub const TL_VECTOR_CONSTRUCTOR: u32 = 0x1cb5c415
+
+/// First length byte of a long TL byte string (length >= 254).
+pub const TL_LONG_STRING_TAG: u8 = 0xfe
+
+/// Maximum bytes a TL `bytes`/`string` length prefix can describe.
+pub const TL_MAX_BYTES: u64 = 0xffffff
+
+/// A 128-bit unsigned block in little-endian limb order.
+@derive(Copy, Eq)
+pub struct Int128 {
+    pub lo: u64
+    pub hi: u64
+}
+
+/// A 256-bit unsigned block in little-endian limb order.
+@derive(Copy, Eq)
+pub struct Int256 {
+    pub limb0: u64
+    pub limb1: u64
+    pub limb2: u64
+    pub limb3: u64
+}
+
+/// Writes a little-endian `u32`.
+pub fn write_u32(mut b: std.bytes.Bytes, value: u32) {
+    b.push_u32_le(value)
+}
+
+/// Writes a little-endian `i32`.
+pub fn write_i32(mut b: std.bytes.Bytes, value: i32) {
+    b.push_u32_le(value.to_u32())
+}
+
+/// Writes a little-endian `u64`.
+pub fn write_u64(mut b: std.bytes.Bytes, value: u64) {
+    b.push_u64_le(value)
+}
+
+/// Writes a little-endian `i64`.
+pub fn write_i64(mut b: std.bytes.Bytes, value: i64) {
+    b.push_u64_le(value.to_u64())
+}
+
+/// Writes a 128-bit block as sixteen little-endian bytes.
+pub fn write_int128(mut b: std.bytes.Bytes, value: Int128) {
+    b.push_u64_le(value.lo)
+    b.push_u64_le(value.hi)
+}
+
+/// Writes a 256-bit block as thirty-two little-endian bytes.
+pub fn write_int256(mut b: std.bytes.Bytes, value: Int256) {
+    b.push_u64_le(value.limb0)
+    b.push_u64_le(value.limb1)
+    b.push_u64_le(value.limb2)
+    b.push_u64_le(value.limb3)
+}
+
+/// Writes a boxed TL constructor id.
+pub fn write_boxed_id(mut b: std.bytes.Bytes, id: u32) {
+    write_u32(mut b, id)
+}
+
+/// Writes a TL vector header (constructor id plus element count).
+pub fn write_vector_header(mut b: std.bytes.Bytes, count: u32) {
+    write_u32(mut b, TL_VECTOR_CONSTRUCTOR)
+    write_u32(mut b, count)
+}
+
+/// Returns the number of padding bytes that follow a `header_len + payload`
+/// run so the next field starts on a 4-byte boundary.
+pub fn padding_len(header_len: u64, payload_len: u64) -> u64 {
+    (4 - ((header_len + payload_len) % 4)) % 4
+}
+
+/// Writes a TL byte array with its padded length prefix.
+///
+/// Lengths up to 253 use a single byte; longer arrays use `0xfe` followed by a
+/// three-byte little-endian length.  The payload is padded to a 4-byte
+/// boundary including the prefix.
+pub fn write_tl_bytes(mut b: std.bytes.Bytes, data: [u8]) fails { tdrive.core.Error } {
+    let len = data.len()
+    if len > TL_MAX_BYTES {
+        fail tdrive.core.Error.Protocol("TL byte array exceeds the 24-bit length limit")
+    }
+    let prefix: u64 = 1
+    if len <= 253 {
+        b.push_byte(len.to_u8())
+    } else {
+        b.push_byte(TL_LONG_STRING_TAG)
+        let l = len.to_u32()
+        b.push_byte((l & 0xff).to_u8())
+        b.push_byte(((l >> 8) & 0xff).to_u8())
+        b.push_byte(((l >> 16) & 0xff).to_u8())
+        prefix = 4
+    }
+    b.push_bytes(data)
+    let pad = padding_len(prefix, len)
+    let i: u64 = 0
+    while i < pad {
+        b.push_byte(0)
+        i += 1
+    }
+}
+
+/// Writes a TL string (UTF-8 text encoded as TL bytes).
+pub fn write_tl_string(mut b: std.bytes.Bytes, text: str) fails { tdrive.core.Error } {
+    let raw = std.bytes.of_str(text)
+    write_tl_bytes(mut b, raw.view_of())?
+}
+
+/// Cursor over an owned TL byte buffer with bounds-checked reads.
+pub struct TlReader {
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+/// Creates a reader positioned at the start of `data`.
+pub fn TlReader.new(data: [u8]) -> TlReader {
+    let copy: Vec<u8> = []
+    for byte in data {
+        copy.push(byte)
+    }
+    TlReader { data: copy, pos: 0 }
+}
+
+/// Bytes left unread.
+pub fn TlReader.remaining(r: TlReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+/// Fails with a protocol error when fewer than `n` bytes remain.
+pub fn TlReader.need(r: TlReader, n: u64) -> () fails { tdrive.core.Error } {
+    if r.remaining() < n {
+        fail tdrive.core.Error.Protocol("truncated TL payload")
+    }
+}
+
+/// Reads exactly `n` bytes and advances the cursor.
+pub fn TlReader.read_exact(mut r: TlReader, n: u64) -> Vec<u8> fails { tdrive.core.Error } {
+    r.need(n)?
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(r.data[r.pos + i])
+        i += 1
+    }
+    r.pos += n
+    out
+}
+
+/// Reads a little-endian `u32`.
+pub fn TlReader.read_u32(mut r: TlReader) -> u32 fails { tdrive.core.Error } {
+    r.need(4)?
+    let v = read_le32_at(r.data, r.pos)
+    r.pos += 4
+    v
+}
+
+/// Reads a little-endian `i32`.
+pub fn TlReader.read_i32(mut r: TlReader) -> i32 fails { tdrive.core.Error } {
+    r.read_u32()?.to_i32()
+}
+
+/// Reads a little-endian `u64`.
+pub fn TlReader.read_u64(mut r: TlReader) -> u64 fails { tdrive.core.Error } {
+    r.need(8)?
+    let lo = read_le32_at(r.data, r.pos).to_u64()
+    let hi = read_le32_at(r.data, r.pos + 4).to_u64()
+    r.pos += 8
+    lo | (hi << 32)
+}
+
+/// Reads a little-endian `i64`.
+pub fn TlReader.read_i64(mut r: TlReader) -> i64 fails { tdrive.core.Error } {
+    r.read_u64()?.to_i64()
+}
+
+/// Reads a 128-bit block.
+pub fn TlReader.read_int128(mut r: TlReader) -> Int128 fails { tdrive.core.Error } {
+    r.need(16)?
+    let lo = r.read_u64()?
+    let hi = r.read_u64()?
+    Int128 { lo: lo, hi: hi }
+}
+
+/// Reads a 256-bit block.
+pub fn TlReader.read_int256(mut r: TlReader) -> Int256 fails { tdrive.core.Error } {
+    r.need(32)?
+    let limb0 = r.read_u64()?
+    let limb1 = r.read_u64()?
+    let limb2 = r.read_u64()?
+    let limb3 = r.read_u64()?
+    Int256 { limb0: limb0, limb1: limb1, limb2: limb2, limb3: limb3 }
+}
+
+/// Reads a boxed TL constructor id.
+pub fn TlReader.read_boxed_id(mut r: TlReader) -> u32 fails { tdrive.core.Error } {
+    r.read_u32()?
+}
+
+/// Reads a TL vector header and returns its element count.
+pub fn TlReader.read_vector_len(mut r: TlReader) -> u64 fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != TL_VECTOR_CONSTRUCTOR {
+        fail tdrive.core.Error.Protocol("expected TL vector constructor")
+    }
+    r.read_u32()?.to_u64()
+}
+
+/// Reads a TL byte array and returns the unpadded payload.
+pub fn TlReader.read_bytes(mut r: TlReader) -> Vec<u8> fails { tdrive.core.Error } {
+    let first = r.read_exact(1)?
+    let head = first[0]
+    let len: u64 = 0
+    let prefix: u64 = 0
+    if head == TL_LONG_STRING_TAG {
+        let l = r.read_exact(3)?
+        len = l[0].to_u64() | (l[1].to_u64() << 8) | (l[2].to_u64() << 16)
+        prefix = 4
+    } else {
+        len = head.to_u64()
+        prefix = 1
+    }
+    if len > TL_MAX_BYTES {
+        fail tdrive.core.Error.Protocol("TL byte array exceeds the 24-bit length limit")
+    }
+    let out = r.read_exact(len)?
+    let pad = padding_len(prefix, len)
+    r.need(pad)?
+    let i: u64 = 0
+    while i < pad {
+        if r.data[r.pos + i] != 0 {
+            fail tdrive.core.Error.Protocol("TL byte array padding is nonzero")
+        }
+        i += 1
+    }
+    r.pos += pad
+    out
+}
+
+/// Reads a TL string and validates that the payload is UTF-8.
+pub fn TlReader.read_string(mut r: TlReader) -> str fails { tdrive.core.Error } {
+    let raw = r.read_bytes()?
+    std.text.from_utf8(raw) catch {
+        _ => fail tdrive.core.Error.Protocol("TL string is not valid UTF-8")
+    }
+}
+
+priv fn read_le32_at(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+test "tl primitives round-trip" {
+    let b = std.bytes.Bytes.new()
+    write_u32(mut b, 0xdeadbeef)
+    write_i32(mut b, -7)
+    write_u64(mut b, 0x0123456789abcdef)
+    write_i64(mut b, -2_000_000_000_000_000_000)
+    write_int128(mut b, Int128 { lo: 7, hi: 9 })
+    write_int256(mut b, Int256 { limb0: 1, limb1: 2, limb2: 3, limb3: 4 })
+    write_boxed_id(mut b, 0x2b9801d0)
+    let r = TlReader.new(b.view_of())
+    assert r.read_u32()? == 0xdeadbeef
+    assert r.read_i32()? == -7
+    assert r.read_u64()? == 0x0123456789abcdef
+    assert r.read_i64()? == -2_000_000_000_000_000_000
+    let small = r.read_int128()?
+    assert small.lo == 7 && small.hi == 9
+    let big = r.read_int256()?
+    assert big.limb0 == 1 && big.limb1 == 2 && big.limb2 == 3 && big.limb3 == 4
+    assert r.read_boxed_id()? == 0x2b9801d0
+    assert r.remaining() == 0
+}
+
+test "tl byte strings round-trip across the long-length boundary" {
+    for size in [0u64, 1, 2, 3, 4, 252, 253, 254, 255, 300, 1023] {
+        let payload: Vec<u8> = []
+        let i: u64 = 0
+        while i < size {
+            payload.push((i % 251).to_u8())
+            i += 1
+        }
+        let b = std.bytes.Bytes.new()
+        write_tl_bytes(mut b, payload.view_of())?
+        assert b.len() % 4 == 0
+        let r = TlReader.new(b.view_of())
+        let back = r.read_bytes()?
+        assert back.len() == payload.len()
+        let j: u64 = 0
+        while j < payload.len() {
+            assert back[j] == payload[j]
+            j += 1
+        }
+        assert r.remaining() == 0
+    }
+}
+
+test "tl strings encode utf-8 and reject malformed data" {
+    let b = std.bytes.Bytes.new()
+    write_tl_string(mut b, "héllo, tdrive")?
+    let r = TlReader.new(b.view_of())
+    assert r.read_string()? == "héllo, tdrive"
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(2)
+    bad.push_byte(0xff)
+    bad.push_byte(0xfe)
+    bad.push_byte(0)
+    bad.push_byte(0)
+    let br = TlReader.new(bad.view_of())
+    let rejected = (br.read_string() ?? "") == ""
+    assert rejected
+}
+
+test "tl vectors encode the constructor id and count" {
+    let b = std.bytes.Bytes.new()
+    write_vector_header(mut b, 3)
+    write_u32(mut b, 10)
+    write_u32(mut b, 11)
+    write_u32(mut b, 12)
+    let r = TlReader.new(b.view_of())
+    assert r.read_vector_len()? == 3
+    assert r.read_u32()? == 10
+    assert r.read_u32()? == 11
+    assert r.read_u32()? == 12
+    let non_vector = std.bytes.Bytes.new()
+    write_u32(mut non_vector, 0x00000001)
+    let nr = TlReader.new(non_vector.view_of())
+    let non_vector_failed = try { let _ = nr.read_vector_len()?; false } catch { _ => true }
+    assert non_vector_failed
+}
+
+test "tl reader fails instead of reading past the end" {
+    let r = TlReader.new(b"\x01\x02")
+    let failed = try { let _ = r.read_u32()?; false } catch { _ => true }
+    assert failed
+    let half = TlReader.new(b"\xff")
+    let bad_vec = try { let _ = half.read_vector_len()?; false } catch { _ => true }
+    assert bad_vec
+}
+
+test "tl padding is rejected when nonzero" {
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(1)
+    bad.push_byte(0x41)
+    bad.push_byte(0)
+    bad.push_byte(9)
+    let r = TlReader.new(bad.view_of())
+    let failed = try { let _ = r.read_bytes()?; false } catch { _ => true }
+    assert failed
+}

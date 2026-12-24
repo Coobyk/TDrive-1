@@ -1,0 +1,61 @@
+//! Backend contract consumed by the WebDAV protocol layer.
+//!
+//! The router only depends on this trait, so filesystem, projection or mock
+//! implementations can be swapped without touching protocol code. Paths are
+//! always drive-relative (`/` or `/a/b`) and already validated.
+
+namespace tdrive.mount_dav
+
+pub struct Entry {
+    pub name: str = ""
+    pub path: str = "/"
+    pub is_dir: bool = false
+    pub size: u64 = 0
+    pub modified: i64 = 0
+    pub revision: i64 = 1
+    pub etag: str = ""
+    pub content_type: str = ""
+}
+
+pub fn entry_etag(entry: Entry) -> str {
+    if !entry.etag.is_empty() {
+        return entry.etag.clone()
+    }
+    "\"${entry.revision}-${entry.size}\""
+}
+
+pub fn entry_content_type(entry: Entry) -> str {
+    if entry.is_dir {
+        return "httpd/unix-directory".clone()
+    }
+    if !entry.content_type.is_empty() {
+        return entry.content_type.clone()
+    }
+    content_type_for(entry.name)
+}
+
+pub struct LockInfo {
+    pub token: str = ""
+    pub path: str = "/"
+    pub depth_infinity: bool = true
+    pub timeout_secs: u64 = 600
+    pub owner_xml: str = ""
+    pub expires_at: i64 = 0
+}
+
+/// One backend implementation behind the WebDAV protocol.
+pub trait Backend {
+    fn stat(x: r#Self, path: str) -> Entry fails { tdrive.core.Error }
+    fn list(x: r#Self, path: str) -> Vec<Entry> fails { tdrive.core.Error }
+    fn read_range(x: r#Self, path: str, range: tdrive.core.ByteRange) -> Vec<u8> fails { tdrive.core.Error }
+    fn write(mut x: r#Self, path: str, data: [u8], append: bool, create_only: bool) -> Entry fails { tdrive.core.Error }
+    fn mkdir(mut x: r#Self, path: str) -> Entry fails { tdrive.core.Error }
+    fn delete(mut x: r#Self, path: str, recursive: bool) -> () fails { tdrive.core.Error }
+    fn move_path(mut x: r#Self, src: str, dst: str, overwrite: bool) -> () fails { tdrive.core.Error }
+    fn copy_path(mut x: r#Self, src: str, dst: str, recursive: bool, overwrite: bool) -> () fails { tdrive.core.Error }
+    fn create_lock(mut x: r#Self, path: str, depth_infinity: bool, owner_xml: str, timeout_secs: u64) -> LockInfo fails { tdrive.core.Error }
+    fn refresh_lock(mut x: r#Self, token: str, timeout_secs: u64) -> LockInfo fails { tdrive.core.Error }
+    fn unlock(mut x: r#Self, path: str, token: str) -> () fails { tdrive.core.Error }
+    fn lookup_lock(x: r#Self, token: str) -> Option<LockInfo>
+    fn locks(x: r#Self) -> Vec<LockInfo>
+}

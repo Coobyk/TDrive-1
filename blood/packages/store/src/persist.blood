@@ -1,0 +1,331 @@
+//! File persistence for snapshots and journals.
+//!
+//! Snapshots are a single versioned JSON document; journals are a JSON array of
+//! sequenced `JournalEntry` values. Writes use `std.sys.write_text`, which
+//! replaces the destination atomically.
+
+namespace tdrive.store
+
+pub fn Store.save_snapshot(s: Store, path: str) needs { std.sys.Fs } fails { tdrive.core.Error } {
+    let text = std.json.encode(s.snapshot())
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail tdrive.core.Error.Io("failed to write store snapshot")
+    }
+}
+
+pub fn Store.load_snapshot(path: str) -> Store needs { std.sys.Fs } fails { tdrive.core.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail tdrive.core.Error.Io("failed to read store snapshot")
+        std.Malformed { .. } => fail tdrive.core.Error.InvalidInput("store snapshot is not valid UTF-8")
+    }
+    let snap: Snapshot = try {
+        std.json.decode<Snapshot>(text)?
+    } catch {
+        std.json.Bad { .. } => fail tdrive.core.Error.InvalidInput("corrupt store snapshot")
+    }
+    Store.from_snapshot(move snap)?
+}
+
+pub fn Store.save_journal(s: Store, path: str) needs { std.sys.Fs } fails { tdrive.core.Error } {
+    let text = std.json.encode(s.journal_entries())
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail tdrive.core.Error.Io("failed to write store journal")
+    }
+}
+
+pub fn Store.load_journal(path: str) -> Vec<JournalEntry> needs { std.sys.Fs } fails { tdrive.core.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail tdrive.core.Error.Io("failed to read store journal")
+        std.Malformed { .. } => fail tdrive.core.Error.InvalidInput("store journal is not valid UTF-8")
+    }
+    let entries: Vec<JournalEntry> = try {
+        std.json.decode<Vec<JournalEntry>>(text)?
+    } catch {
+        std.json.Bad { .. } => fail tdrive.core.Error.InvalidInput("corrupt store journal")
+    }
+    entries
+}
+
+/// Reconstructs a store from a snapshot and its journal.
+pub fn Store.load_with_journal(snapshot_path: str, journal_path: str) -> Store needs { std.sys.Fs } fails { tdrive.core.Error } {
+    let s = Store.load_snapshot(snapshot_path)?
+    let entries = Store.load_journal(journal_path)?
+    let _ = s.replay_journal(move entries)?
+    s
+}
+
+priv fn persist_seed_store() -> Store fails { tdrive.core.Error } {
+    let s = Store.new()
+    s.put_drive(tdrive.core.Drive {
+        id: 100,
+        access_hash: 7,
+        title: "My Drive",
+        kind: .Personal,
+        joined_at: 10,
+        last_synced_msg: 5,
+        last_viewed_msg: 6,
+        has_unseen_content: true,
+        initial_sync_done: true,
+        personal_backfill_done: true,
+        needs_projection_rebuild: true,
+        pts: 9,
+    })?
+    s.put_folder(tdrive.core.Folder {
+        id: "d:1",
+        drive_id: 100,
+        name: "Docs",
+        parent_id: "",
+        revision: 2,
+    })?
+    s.put_file(tdrive.core.FileEntry {
+        id: "f:1",
+        drive_id: 100,
+        name: "a.txt",
+        parent_id: "d:1",
+        size: 12,
+        upload_time: 111,
+        uploader_id: 7,
+        revision: 3,
+        encrypted: true,
+        plaintext_size: 4,
+        content: .Message(55),
+        content_hash: "hh",
+    })?
+    s.put_revision(tdrive.core.FileRevision {
+        drive_id: 100,
+        file_id: "f:1",
+        revision: 1,
+        size: 3,
+        content_hash: "h1",
+        content_msg_id: 54,
+        created_at: 200,
+    })?
+    s.put_revision(tdrive.core.FileRevision {
+        drive_id: 100,
+        file_id: "f:1",
+        revision: 2,
+        size: 4,
+        content_hash: "h2",
+        content_msg_id: 56,
+        created_at: 201,
+    })?
+    s.put_part(tdrive.core.FilePart {
+        drive_id: 100,
+        upload_uuid: "u1",
+        part_index: 1,
+        part_count: 2,
+        msg_id: 90,
+        size: 5,
+        content_hash: "p1",
+    })?
+    s.put_part(tdrive.core.FilePart {
+        drive_id: 100,
+        upload_uuid: "u1",
+        part_index: 0,
+        part_count: 2,
+        msg_id: 89,
+        size: 5,
+        content_hash: "p0",
+    })?
+    let _ = s.observe_replay(tdrive.core.ReplayEntry {
+        channel_id: 100,
+        msg_id: 55,
+        raw_hash: "h55",
+        op_id: "op1",
+        op_type: "fcommit",
+        actor_id: 7,
+        timestamp: 100,
+        accepted: true,
+    })?
+    s.put_tombstone(tdrive.core.Tombstone {
+        drive_id: 100,
+        object_id: "f:9",
+        deleted_at: 50,
+        purge_after: 60,
+        message_id: 91,
+    })?
+    s.put_rendition(tdrive.core.Rendition {
+        drive_id: 100,
+        file_id: "f:1",
+        kind: "thumb",
+        msg_id: 92,
+        content_hash: "rh",
+        width: 10,
+        height: 20,
+        size: 30,
+        upload_uuid: "r1",
+        part_count: 1,
+    })?
+    s.put_join(tdrive.core.PendingJoin {
+        invite_hash: "ih",
+        invite_link: "link",
+        title: "Shared",
+        requested_at: 30,
+        status: .Pending,
+    })?
+    s.put_transfer(TransferJob {
+        drive_id: 100,
+        upload_uuid: "u1",
+        parent_id: "d:1",
+        source_path: "/tmp/a",
+        created_at: 40,
+        progress: tdrive.core.TransferProgress {
+            id: "job1",
+            direction: .Upload,
+            status: .Running,
+            name: "a.txt",
+            bytes_done: 5,
+            bytes_total: 10,
+            speed_bps: 25,
+            retries: 1,
+            retryable: true,
+        },
+    })?
+    s.put_backup(100, tdrive.core.BackupItem {
+        id: "b1",
+        source_path: "/dcim/a.jpg",
+        relative_path: "Camera/a.jpg",
+        size: 77,
+        modified_at: 500,
+        content_hash: "bh",
+        state: .Uploaded,
+        remote_id: "f:1",
+        attempts: 2,
+    })?
+    let _ = s.record_outcome(tdrive.core.OpOutcome {
+        op_id: "op1",
+        channel_id: 100,
+        msg_id: 55,
+        accepted: true,
+        object_id: "f:1",
+        revision: 3,
+    })?
+    s.kv_set("theme", "dark")?
+    s
+}
+
+test "snapshot file round trip preserves every table" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("store-snap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "snapshot.json")
+        let original = persist_seed_store()?
+        original.save_snapshot(path)?
+        let loaded = Store.load_snapshot(path)?
+        assert std.json.encode(original.snapshot()) == std.json.encode(loaded.snapshot())
+        assert loaded.drives().len() == 1
+        assert loaded.kv_get("theme") is .Some(v) && v == "dark"
+        assert loaded.replay_entry(100, 55) is .Some(e) && e.raw_hash == "h55"
+        assert loaded.message_claim(100, 55) is .Some(RawClaim.File("f:1"))
+        assert loaded.message_claim(100, 54) is .Some(RawClaim.Revision("f:1"))
+        assert loaded.message_claim(100, 89) is .Some(RawClaim.Part("u1"))
+        assert loaded.message_claim(100, 92) is .Some(RawClaim.Rendition("f:1"))
+        assert loaded.message_claim(100, 91) is .Some(RawClaim.Tombstone("f:9"))
+        assert loaded.outcome(100, "op1") is .Some(o) && o.accepted
+        assert loaded.pending_join("ih") is .Some(j) && j.title == "Shared"
+        assert loaded.transfer("job1") is .Some(job) && job.progress.status is .Running
+        assert loaded.backup(100, "b1") is .Some(b) && b.state is .Uploaded
+    }
+}
+
+test "snapshot rejects unknown versions and corrupt json" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("store-bad")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let version_path = std.path.join(dir.path(), "version.json")
+        std.sys.write_text(version_path, std.json.encode(Snapshot { version: 999 }))?
+        let bad_version: bool = try {
+            let _ = Store.load_snapshot(version_path)?
+            false
+        } catch {
+            tdrive.core.Error.InvalidInput(_) => true
+            _ => false
+        }
+        assert bad_version
+
+        let corrupt_path = std.path.join(dir.path(), "corrupt.json")
+        std.sys.write_text(corrupt_path, "{\"version\":1,\"drives\":[")?
+        let corrupt: bool = try {
+            let _ = Store.load_snapshot(corrupt_path)?
+            false
+        } catch {
+            tdrive.core.Error.InvalidInput(_) => true
+            _ => false
+        }
+        assert corrupt
+    }
+}
+
+test "journal file replays deterministically in sequence order" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("store-journal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "journal.json")
+        let original = persist_seed_store()?
+        original.save_journal(path)?
+        let entries = Store.load_journal(path)?
+        assert entries.len() == original.journal_entries().len()
+
+        let fresh = Store.new()
+        let applied = fresh.replay_journal(move entries)?
+        assert applied == original.journal_entries().len()
+        assert std.json.encode(fresh.snapshot()) == std.json.encode(original.snapshot())
+
+        let reversed = original.journal_entries()
+        reversed.reverse()
+        let again = Store.new()
+        let applied2 = again.replay_journal(move reversed)?
+        assert applied2 == original.journal_entries().len()
+        assert std.json.encode(again.snapshot()) == std.json.encode(original.snapshot())
+    }
+}
+
+test "journal replay from a snapshot baseline reconstructs later state" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("store-baseline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = Store.new()
+        s.put_drive(tdrive.core.Drive { id: 7, title: "Base", kind: .Personal })?
+        let base = s.snapshot()
+        let base_path = std.path.join(dir.path(), "base.json")
+        let journal_path = std.path.join(dir.path(), "tail.json")
+        std.sys.write_text(base_path, std.json.encode(base))?
+        s.put_folder(tdrive.core.Folder { id: "d:9", drive_id: 7, name: "Tail" })?
+        s.kv_set("step", "two")?
+        s.save_journal(journal_path)?
+        let restored = Store.load_with_journal(base_path, journal_path)?
+        assert std.json.encode(restored.snapshot()) == std.json.encode(s.snapshot())
+    }
+}
+
+test "journal rejects corrupt files and duplicate sequences" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("store-journal-bad")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "journal.json")
+        std.sys.write_text(path, "[{\"seq\":1}]")?
+        let corrupt: bool = try {
+            let _ = Store.load_journal(path)?
+            false
+        } catch {
+            tdrive.core.Error.InvalidInput(_) => true
+            _ => false
+        }
+        assert corrupt
+
+        let s = Store.new()
+        let dup: Vec<JournalEntry> = [
+            JournalEntry { seq: 1, op: JournalOp.KvSet(KvRecord { key: "a", value: "1" }) },
+            JournalEntry { seq: 1, op: JournalOp.KvSet(KvRecord { key: "b", value: "2" }) },
+        ]
+        let duplicate: bool = try {
+            let _ = s.replay_journal(move dup)?
+            false
+        } catch {
+            tdrive.core.Error.InvalidInput(_) => true
+            _ => false
+        }
+        assert duplicate
+        assert s.kv_get("a") is .None
+    }
+}

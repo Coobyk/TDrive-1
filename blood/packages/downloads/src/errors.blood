@@ -1,0 +1,103 @@
+//! Download error classification and retryability.
+//!
+//! Callers branch on stable failure kinds, never on display text. The mapping
+//! mirrors the Go file service's download classification so a transport error
+//! remains distinguishable from a disk, verification or destination failure.
+
+namespace tdrive.downloads
+
+@derive(Copy, Eq)
+pub enum FailureKind {
+    Cancelled
+    Timeout
+    Network
+    NotFound
+    NotFile
+    EmptyDocument
+    Disk
+    DestinationExists
+    DestinationChanged
+    Verification
+    TooLarge
+    InvalidInput
+    Unsupported
+}
+
+/// Stable failure code reported per file or folder entry.
+pub fn failure_code(kind: FailureKind) -> str {
+    match kind {
+        .Cancelled => "canceled"
+        .Timeout => "timeout"
+        .Network => "network_error"
+        .NotFound => "not_found"
+        .NotFile => "not_a_file"
+        .EmptyDocument => "empty_document"
+        .Disk => "disk_error"
+        .DestinationExists => "destination_exists"
+        .DestinationChanged => "destination_changed"
+        .Verification => "verification_failed"
+        .TooLarge => "file_too_large"
+        .InvalidInput => "invalid_input"
+        .Unsupported => "not_supported"
+    }
+}
+
+/// Whether retrying the same read or publication can succeed. A cancelled
+/// operation is resumable after the caller starts it again, but is not retried
+/// automatically; a destination conflict or verification mismatch never is.
+pub fn failure_retryable(kind: FailureKind) -> bool {
+    match kind {
+        .Cancelled | .Timeout | .Network => true,
+        _ => false
+    }
+}
+
+/// Classify a domain error for transfer UI and retry decisions.
+pub fn classify_error(error: tdrive.core.Error) -> FailureKind {
+    match error {
+        .Cancelled => .Cancelled
+        .Timeout => .Timeout
+        .NotFound => .NotFound
+        .TooLarge => .TooLarge
+        .NotSupported => .Unsupported
+        .EmptyFile => .EmptyDocument
+        .Protocol(_) => .Verification
+        .Unavailable(_) | .Uncertain => .Network
+        .Io(_) => .Network
+        .InvalidInput(_) => .InvalidInput
+        .Forbidden(_) | .Unauthorized | .WrongPassword => .Unsupported
+        .Conflict(_) => .DestinationExists
+    }
+}
+
+pub fn error_retryable(error: tdrive.core.Error) -> bool {
+    failure_retryable(classify_error(error))
+}
+
+pub fn verification_error(message: str) -> tdrive.core.Error {
+    .Protocol(message.clone())
+}
+
+pub fn disk_error(message: str) -> tdrive.core.Error {
+    .Io(message.clone())
+}
+
+test "download failures classify and retry" {
+    assert classify_error(.Cancelled) is .Cancelled
+    assert classify_error(.Timeout) is .Timeout
+    assert classify_error(.Io("offline")) is .Network
+    assert classify_error(.Protocol("short read")) is .Verification
+    assert classify_error(.NotFound) is .NotFound
+    assert classify_error(.TooLarge) is .TooLarge
+    assert failure_retryable(.Network)
+    assert failure_retryable(.Timeout)
+    assert failure_retryable(.Cancelled)
+    assert !failure_retryable(.Verification)
+    assert !failure_retryable(.DestinationExists)
+    assert !failure_retryable(.Disk)
+    assert error_retryable(.Unavailable("retry"))
+    assert !error_retryable(.InvalidInput("bad"))
+    assert failure_code(.DestinationExists) == "destination_exists"
+    assert failure_code(.Verification) == "verification_failed"
+    assert failure_code(.EmptyDocument) == "empty_document"
+}

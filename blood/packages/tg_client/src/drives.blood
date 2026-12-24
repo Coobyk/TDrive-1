@@ -1,0 +1,219 @@
+//! Drive/channel listing, personal-drive discovery and history/difference
+//! pagination.
+
+namespace tdrive.tg_client
+
+pub const DEFAULT_PERSONAL_DRIVE_TITLE: str = "TDrive"
+pub const DEFAULT_PERSONAL_DRIVE_ABOUT: str = "TDrive personal storage"
+
+pub struct HistoryCursor {
+    pub min_id: i64 = 0
+    pub offset_id: i64 = 0
+    pub limit: u32 = HISTORY_PAGE_SIZE
+    pub exhausted: bool = false
+}
+
+pub fn HistoryCursor.start(min_id: i64, limit: u32) -> HistoryCursor {
+    HistoryCursor {
+        min_id: min_id,
+        offset_id: 0,
+        limit: if limit == 0 { HISTORY_PAGE_SIZE } else { limit },
+    }
+}
+
+/// Advances a backwards history scan. A non-empty page must move the cursor
+/// strictly older; a short page does not prove exhaustion because deleted
+/// messages and service events still occupy message ids.
+pub fn HistoryCursor.advance(recv: HistoryCursor, page: HistoryPage) -> HistoryCursor fails { TgError } {
+    if page.messages.len() == 0 {
+        return HistoryCursor {
+            min_id: recv.min_id,
+            offset_id: recv.offset_id,
+            limit: recv.limit,
+            exhausted: true,
+        }
+    }
+    if page.next_offset_id <= 0 {
+        fail protocol("history page has no next cursor")
+    }
+    if recv.offset_id > 0 && page.next_offset_id >= recv.offset_id {
+        fail protocol("history pagination made no progress")
+    }
+    HistoryCursor {
+        min_id: recv.min_id,
+        offset_id: page.next_offset_id,
+        limit: recv.limit,
+        exhausted: false,
+    }
+}
+
+pub struct DifferenceCursor {
+    pub pts: i64 = 0
+    pub final: bool = false
+    pub needs_history_rescan: bool = false
+    pub initialized: bool = false
+}
+
+pub fn DifferenceCursor.start(pts: i64) -> DifferenceCursor {
+    DifferenceCursor { pts: pts }
+}
+
+pub fn DifferenceCursor.advance(recv: DifferenceCursor, page: DifferencePage) -> DifferenceCursor fails { TgError } {
+    if page.pts < 0 {
+        fail protocol("negative pts")
+    }
+    if page.too_long {
+        return DifferenceCursor {
+            pts: page.pts,
+            final: true,
+            needs_history_rescan: true,
+            initialized: true,
+        }
+    }
+    if !page.final && recv.initialized && page.pts <= recv.pts {
+        fail protocol("difference pagination made no progress")
+    }
+    DifferenceCursor {
+        pts: page.pts,
+        final: page.final,
+        needs_history_rescan: false,
+        initialized: true,
+    }
+}
+
+pub fn parse_personal_drive_response(response: Response) -> Option<ChannelInfo> fails { TgError } {
+    match response {
+        .Channel { channel } => {
+            if !channel.valid() {
+                fail protocol("personal drive channel is invalid")
+            }
+            .Some(channel.clone())
+        }
+        .Channels { channels } => {
+            let ranked = rank_personal_drives(channels)
+            if ranked.len() == 0 {
+                .None
+            } else {
+                .Some(ranked[0].channel.clone())
+            }
+        }
+        .Done => .None,
+        _ => fail protocol("expected a personal drive response")
+    }
+}
+
+pub fn op_list_channels(include_archived: bool) -> Vec<ChannelInfo> needs { Transport } fails { TgError } {
+    let response = Transport.call(request_list_channels(include_archived))?
+    parse_channels(response)?
+}
+
+/// Lists creator-owned broadcast channels ordered for personal-drive selection.
+/// The transport is responsible for returning only creator-owned channels.
+pub fn discover_personal_drives() -> Vec<PersonalDriveCandidate> needs { Transport } fails { TgError } {
+    let channels = op_list_channels(true)?
+    rank_personal_drives(channels)
+}
+
+pub fn op_lookup_personal_drive() -> Option<ChannelInfo> needs { Transport } fails { TgError } {
+    let response = Transport.call(request_lookup_personal_drive())?
+    parse_personal_drive_response(response)?
+}
+
+pub fn op_create_personal_drive(title: str, about: str) -> ChannelInfo needs { Transport } fails { TgError } {
+    let response = Transport.call(request_create_personal_drive(title, about)?)?
+    parse_channel(response)?
+}
+
+pub fn op_create_default_personal_drive() -> ChannelInfo needs { Transport } fails { TgError } {
+    op_create_personal_drive(DEFAULT_PERSONAL_DRIVE_TITLE, DEFAULT_PERSONAL_DRIVE_ABOUT)?
+}
+
+pub fn op_channel_metadata(peer: Peer) -> ChannelInfo needs { Transport } fails { TgError } {
+    let response = Transport.call(request_channel_metadata(peer)?)?
+    parse_channel(response)?
+}
+
+pub fn op_channel_pts(peer: Peer) -> i64 needs { Transport } fails { TgError } {
+    let response = Transport.call(request_channel_pts(peer)?)?
+    parse_pts(response)?
+}
+
+pub fn op_history_page(peer: Peer, min_id: i64, offset_id: i64, limit: u32) -> HistoryPage needs { Transport } fails { TgError } {
+    let page_limit = if limit == 0 { HISTORY_PAGE_SIZE } else { limit }
+    let request = request_history(peer, min_id, offset_id, limit)?
+    let response = Transport.call(request)?
+    parse_history_page(response, peer, page_limit)?
+}
+
+pub fn op_difference_page(peer: Peer, pts: i64, limit: u32) -> DifferencePage needs { Transport } fails { TgError } {
+    let response = Transport.call(request_difference(peer, pts, limit)?)?
+    parse_difference_page(response, pts)?
+}
+
+test "history cursor detects exhaustion and stalled pagination" {
+    let cursor = HistoryCursor.start(0, 2)
+    let page = HistoryPage {
+        messages: [],
+        next_offset_id: 0,
+        has_more: false,
+    }
+    let done = cursor.advance(page)?
+    assert done.exhausted
+
+    let first = HistoryCursor.start(0, 2).advance(HistoryPage {
+        messages: [HistoryMessage { msg_id: 9 }, HistoryMessage { msg_id: 7 }],
+        next_offset_id: 7,
+        has_more: true,
+    })?
+    assert first.offset_id == 7
+    assert !first.exhausted
+
+    let stalled: bool = try {
+        let _ = first.advance(HistoryPage {
+            messages: [HistoryMessage { msg_id: 7 }],
+            next_offset_id: 7,
+            has_more: true,
+        })?
+        false
+    } catch {
+        TgError.Core(.Protocol(_)) => true
+        _ => false
+    }
+    assert stalled
+}
+
+test "difference cursor handles too-long by requesting a rescan" {
+    let cursor = DifferenceCursor.start(5)
+    let page = DifferencePage { pts: 12, final: true, too_long: true, needs_history_rescan: true }
+    let next = cursor.advance(page)?
+    assert next.needs_history_rescan
+    assert next.pts == 12
+    assert next.final
+}
+
+test "personal drive response ranking picks default title" {
+    let response = Response.Channels { channels: [
+        ChannelInfo { id: 1, access_hash: 1, title: "Other", has_activity: true },
+        ChannelInfo { id: 2, access_hash: 2, title: "TDrive" },
+    ] }
+    let found = parse_personal_drive_response(response)?
+    match found {
+        .Some(channel) => assert channel.id == 2,
+        .None => assert false,
+    }
+    let empty = parse_personal_drive_response(.Done)?
+    assert empty is .None
+}
+
+test "channel metadata and pts run through the fixed transport" {
+    provide { Transport.Fixed(Response.Channel { channel: ChannelInfo {
+        id: 10, access_hash: 20, title: "Drive",
+    } }) } {
+        let info = op_channel_metadata(Peer.channel(10, 20))?
+        assert info.title == "Drive"
+        assert info.id == 10
+    }
+    provide { Transport.Fixed(Response.Pts { pts: 55 }) } {
+        assert op_channel_pts(Peer.channel(10, 20))? == 55
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "tdrive_cli"
+    version: "0.1.0"
+    entry: "tdrive_cli.main"
+    deps: [Dep { name: "core", source: .Path { path: "../core" } }]
+}

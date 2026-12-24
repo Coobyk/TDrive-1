@@ -1,0 +1,181 @@
+//! Cross-package integration facade for the core TDrive workflows.
+//!
+//! Each subsystem package is independently testable; this package composes the
+//! namespace projection, transfer planners, vault/encrypted stream, media
+//! ranges, gallery timeline and backup ledger into one driver-sized surface.
+
+namespace tdrive.engine
+
+pub struct Engine {
+    pub account_id: i64 = 1
+    pub drive_id: i64 = 0
+    pub projector: tdrive.projection.Projector
+    pub gallery: tdrive.gallery.GalleryIndex
+    pub ledger: tdrive.backup.Ledger
+}
+
+pub fn Engine.new(account_id: i64, drive_id: i64) -> Engine {
+    Engine {
+        account_id: account_id
+        drive_id: drive_id
+        projector: tdrive.projection.Projector.new()
+        gallery: tdrive.gallery.GalleryIndex.new(account_id, drive_id, "g1")
+        ledger: tdrive.backup.Ledger.new(tdrive.backup.BackupScope { account_id: account_id, drive_id: drive_id })
+    }
+}
+
+fn hash_for(msg_id: i64) -> str {
+    "h-$msg_id"
+}
+
+/// Commits a folder (create/update) and returns the projector outcome.
+pub fn Engine.mkdir(
+    mut e: Engine,
+    op_id: str,
+    msg_id: i64,
+    obj: str,
+    parent: str,
+    name: str,
+    now: i64,
+) -> tdrive.core.OpOutcome {
+    e.projector.apply(tdrive.core.Operation {
+        op_type: .FolderCommit
+        op_id: op_id.clone()
+        channel_id: e.drive_id
+        msg_id: msg_id
+        obj: obj.clone()
+        parent: parent.clone()
+        name: name.clone()
+        timestamp: now
+        raw_hash: hash_for(msg_id)
+    })
+}
+
+/// Commits one logical file over a hidden content message.
+pub fn Engine.put_file(
+    mut e: Engine,
+    op_id: str,
+    msg_id: i64,
+    obj: str,
+    parent: str,
+    name: str,
+    content_msg_id: i64,
+    size: u64,
+    encrypted: bool,
+    now: i64,
+) -> tdrive.core.OpOutcome {
+    e.projector.apply(tdrive.core.Operation {
+        op_type: .FileCommit
+        op_id: op_id.clone()
+        channel_id: e.drive_id
+        msg_id: msg_id
+        obj: obj.clone()
+        parent: parent.clone()
+        name: name.clone()
+        content_msg_id: content_msg_id
+        content_hash: hash_for(content_msg_id)
+        file_size: size
+        file_upload_time: now
+        encrypted: encrypted
+        timestamp: now
+        raw_hash: hash_for(msg_id)
+    })
+}
+
+pub fn Engine.browse(e: Engine, parent: str) -> tdrive.core.FolderContents {
+    e.projector.list_dir(e.drive_id, parent)
+}
+
+pub fn Engine.upload_plan(size: u64, encrypted: bool) -> tdrive.uploads.UploadPlan fails { tdrive.core.Error } {
+    tdrive.uploads.plan_upload(size, encrypted)?
+}
+
+pub fn Engine.download_plan(remote_path: str, size: u64) -> tdrive.downloads.DownloadPlan fails { tdrive.core.Error } {
+    tdrive.downloads.plan_file(remote_path, size)?
+}
+
+/// Indexes a media file into the gallery timeline.
+pub fn Engine.index_media(
+    mut e: Engine,
+    file_id: str,
+    msg_id: i64,
+    folder_id: str,
+    name: str,
+    mime: str,
+    size: u64,
+    upload_time: i64,
+    encrypted: bool,
+) -> bool {
+    e.gallery.upsert(tdrive.gallery.GalleryMeta {
+        file_id: file_id.clone()
+        msg_id: msg_id
+        drive_id: e.drive_id
+        folder_id: folder_id.clone()
+        name: name.clone()
+        mime: mime.clone()
+        size: size
+        upload_time: upload_time
+        encrypted: encrypted
+    })
+}
+
+pub fn Engine.gallery_page(e: Engine, cursor: str, limit: u64) -> tdrive.core.GalleryPage {
+    e.gallery.page(cursor, limit, tdrive.gallery.GalleryFilter {})
+}
+
+pub fn Engine.queue_backup(
+    mut e: Engine,
+    item: tdrive.core.BackupItem,
+    now: i64,
+) -> tdrive.backup.EnqueueOutcome {
+    e.ledger.enqueue_item(item, now)
+}
+
+pub fn Engine.backup_progress(e: Engine) -> tdrive.backup.Progress {
+    e.ledger.progress()
+}
+
+pub fn Engine.plan_media_range(
+    stored_size: u64,
+    plaintext_size: u64,
+    encrypted: bool,
+    range: tdrive.core.ByteRange,
+) -> tdrive.media.StoredPlan fails { tdrive.core.Error } {
+    let stream = tdrive.media.LogicalStream {
+        stored_size: stored_size
+        plaintext_size: plaintext_size
+        encrypted: encrypted
+        segments: [tdrive.media.Segment { msg_id: 1, size: stored_size }]
+    }
+    tdrive.media.plan_reads(stream, range, 0)?
+}
+
+/// Deterministic fast vault configuration for the demo/integration flow.
+pub fn build_vault(
+    master: [u8; 32],
+    password: str,
+    salt: [u8; 16],
+) -> tdrive.core.VaultConfig fails { tdrive.core.Error } {
+    let params = tdrive.vault.KdfParams {
+        memory_kib: 16384
+        iterations: 1
+        parallelism: 1
+        key_len: 32
+        salt_len: 16
+    }
+    let wrap_nonce: [u8; 24] = b"0123456789abcdefghijklmn"
+    let check_nonce: [u8; 24] = b"nmlkjihgfedcba9876543210"
+    tdrive.vault.build_vault_config(master, password, salt, params, wrap_nonce, check_nonce, "hint")?
+}
+
+pub fn encrypt_content(plain: [u8], master: [u8; 32], salt: [u8; 16]) -> Vec<u8> fails { tdrive.core.Error } {
+    tdrive.crypto_stream.encrypt_all(plain, master, salt)?
+}
+
+pub fn decrypt_content(stored: [u8], master: [u8; 32]) -> Vec<u8> fails { tdrive.core.Error } {
+    tdrive.crypto_stream.decrypt_all(stored, master)?
+}
+
+pub fn read_encrypted_range(stored: [u8], start: u64, len: u64, master: [u8; 32]) -> Vec<u8> fails { tdrive.core.Error } {
+    tdrive.crypto_stream.read_range(stored, start, len, master)?
+}

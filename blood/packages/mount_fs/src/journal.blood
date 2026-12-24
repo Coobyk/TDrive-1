@@ -1,0 +1,783 @@
+//! Durable mounted-write journal and namespace preconditions.
+//!
+//! A mounted write is identified by a durable operation id. It stages content,
+//! records exact remote body receipts, crosses a writable commit boundary and
+//! is only cleaned up from persisted ownership. The journal models the
+//! `mountwrite` coordinator's compare-and-swap state machine so uncertain
+//! remote outcomes never permit blanket body or staging deletion.
+
+namespace tdrive.mount_fs
+
+/// States of one mounted write operation. The names mirror the Go journal.
+@derive(Copy, Eq)
+pub enum WriteState {
+    Receiving
+    Staged
+    Uploading
+    Uploaded
+    Committing
+    Reconciling
+    RemoteCommitted
+    ProjectionPending
+    CleanupPending
+    DeletePlanPending
+    DeletingBodies
+    DeleteFinalizing
+    Done
+    Aborted
+}
+
+pub fn WriteState.wire(s: WriteState) -> str {
+    match s {
+        .Receiving => "receiving"
+        .Staged => "staged"
+        .Uploading => "uploading"
+        .Uploaded => "uploaded"
+        .Committing => "committing"
+        .Reconciling => "reconciling"
+        .RemoteCommitted => "remote_committed"
+        .ProjectionPending => "projection_pending"
+        .CleanupPending => "cleanup_pending"
+        .DeletePlanPending => "delete_plan_pending"
+        .DeletingBodies => "deleting_bodies"
+        .DeleteFinalizing => "delete_finalizing"
+        .Done => "done"
+        .Aborted => "aborted"
+    }
+}
+
+pub fn WriteState.is_terminal(s: WriteState) -> bool {
+    s is .Done | .Aborted
+}
+
+/// Pre-commit states may be aborted without risking a visible namespace
+/// change. Once the commit boundary is crossed, only reconciliation applies.
+pub fn WriteState.is_precommit(s: WriteState) -> bool {
+    s is .Receiving | .Staged | .Uploading | .Uploaded
+}
+
+pub fn WriteState.is_hard_delete(s: WriteState) -> bool {
+    s is .DeletePlanPending | .DeletingBodies | .DeleteFinalizing
+}
+
+/// One durable mounted write. Human-readable paths and bodies are not
+/// secrets; key material or capability tokens are never stored here.
+pub struct WriteRecord {
+    pub operation_id: str = ""
+    pub kind: tdrive.core.OpType = .FileCommit
+    pub drive_id: i64 = 0
+    pub object_id: str = ""
+    pub parent_id: str = ""
+    pub name: str = ""
+    pub expected_revision: i64 = 0
+    pub overwrite_target_id: str = ""
+    pub expected_target_revision: i64 = 0
+    pub state: WriteState = .Receiving
+    pub content_length: u64 = 0
+    pub staging_path: str = ""
+    pub staged: bool = false
+    pub upload_uuid: str = ""
+    pub body_message_ids: Vec<i64> = []
+    pub commit_message_id: i64 = 0
+    pub result_object_id: str = ""
+    pub result_revision: i64 = 0
+    pub error_code: str = ""
+    pub cleanup_done: bool = false
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+pub fn WriteRecord.put(
+    operation_id: str,
+    drive_id: i64,
+    parent_id: str,
+    name: str,
+    expected_revision: i64,
+) -> WriteRecord {
+    WriteRecord {
+        operation_id: operation_id.clone()
+        kind: .FileCommit
+        drive_id: drive_id
+        parent_id: parent_id.clone()
+        name: name.clone()
+        expected_revision: expected_revision
+    }
+}
+
+pub fn WriteRecord.hard_delete(operation_id: str, drive_id: i64, object_id: str) -> WriteRecord {
+    WriteRecord {
+        operation_id: operation_id.clone()
+        kind: .HardDeleteTree
+        drive_id: drive_id
+        object_id: object_id.clone()
+        name: object_id.clone()
+    }
+}
+
+/// Current namespace state observed before a commit. A WebDAV preflight check
+/// cannot replace the revision retained through the commit boundary.
+pub struct NamespaceSnapshot {
+    pub parent_id: str = ""
+    pub name: str = ""
+    pub existing_object_id: str = ""
+    pub existing_revision: i64 = 0
+}
+
+/// Verify compare-and-swap namespace preconditions for a write. Creates must
+/// find no destination; overwrites and updates must match the pinned revision.
+pub fn check_namespace_precondition(
+    record: WriteRecord,
+    snapshot: NamespaceSnapshot,
+) fails { tdrive.core.Error } {
+    if snapshot.parent_id != record.parent_id || snapshot.name != record.name {
+        fail tdrive.core.Error.Conflict("destination path changed")
+    }
+    let is_create = record.overwrite_target_id.is_empty() && record.expected_revision == 0
+    if is_create {
+        if !snapshot.existing_object_id.is_empty() {
+            fail tdrive.core.Error.Conflict("destination already exists")
+        }
+        return
+    }
+    if !record.overwrite_target_id.is_empty() {
+        if snapshot.existing_object_id != record.overwrite_target_id {
+            fail tdrive.core.Error.Conflict("overwrite target changed")
+        }
+        if snapshot.existing_revision != record.expected_target_revision {
+            fail tdrive.core.Error.Conflict("overwrite target revision changed")
+        }
+        return
+    }
+    if record.object_id.is_empty()
+        || snapshot.existing_object_id != record.object_id
+        || snapshot.existing_revision != record.expected_revision {
+        fail tdrive.core.Error.Conflict("object revision changed")
+    }
+}
+
+/// Observed outcome of commit reconciliation.
+pub enum ReconcileOutcome {
+    Applied { object_id: str, revision: i64 }
+    NotApplied
+    Unknown
+}
+
+/// Exact persisted ownership required to remove staging or remote bodies.
+/// Nothing outside this snapshot may be deleted.
+pub struct CleanupPlan {
+    pub operation_id: str = ""
+    pub state: WriteState = .Receiving
+    pub allowed: bool = false
+    pub delete_staging: bool = false
+    pub delete_bodies: bool = false
+    pub staging_path: str = ""
+    pub upload_uuid: str = ""
+    pub body_message_ids: Vec<i64> = []
+    pub commit_message_id: i64 = 0
+    pub reason: str = ""
+}
+
+/// In-memory durable journal with a small linear lookup. State transitions
+/// compare the expected prior state so competing recovery cannot overwrite it.
+pub struct Journal {
+    entries: Vec<WriteRecord> = []
+}
+
+pub fn Journal.new() -> Journal {
+    Journal {}
+}
+
+pub fn Journal.len(j: Journal) -> u64 {
+    j.entries.len()
+}
+
+pub fn Journal.get(j: Journal, operation_id: str) -> Option<WriteRecord> {
+    let idx = find_index(j, operation_id)
+    if idx is .Some(i) {
+        return .Some(j.entries[i].clone())
+    }
+    .None
+}
+
+pub fn Journal.create(
+    mut j: Journal,
+    record: WriteRecord,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    if !valid_operation_id(record.operation_id) {
+        fail tdrive.core.Error.InvalidInput("invalid operation id")
+    }
+    if !record.kind.is_writable() {
+        fail tdrive.core.Error.InvalidInput("operation is not writable")
+    }
+    if record.drive_id == 0 {
+        fail tdrive.core.Error.InvalidInput("drive id is required")
+    }
+    if find_index(j, record.operation_id).is_some() {
+        fail tdrive.core.Error.Conflict("operation already exists")
+    }
+    let stored = record.clone()
+    stored.state = .Receiving
+    stored.error_code = ""
+    stored.cleanup_done = false
+    stored.created_at = now
+    stored.updated_at = now
+    j.entries.push(stored.clone())
+    stored
+}
+
+/// Compare-and-swap transition between two states.
+pub fn Journal.transition(
+    mut j: Journal,
+    operation_id: str,
+    expected: WriteState,
+    next: WriteState,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != expected {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    if !allowed_transition(expected, next) {
+        fail tdrive.core.Error.InvalidInput("invalid journal transition")
+    }
+    j.entries[idx].state = next
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// Record the local staging object for a receiving write.
+pub fn Journal.stage(
+    mut j: Journal,
+    operation_id: str,
+    staging_path: str,
+    content_length: u64,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .Receiving {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    j.entries[idx].staging_path = staging_path.clone()
+    j.entries[idx].staged = true
+    j.entries[idx].content_length = content_length
+    j.entries[idx].state = .Staged
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+pub fn Journal.begin_upload(mut j: Journal, operation_id: str, now: i64) -> WriteRecord fails { tdrive.core.Error } {
+    j.transition(operation_id, .Staged, .Uploading, now)?
+}
+
+/// Persist the exact hidden-body receipts. Without a receipt an uncertain
+/// upload keeps its staging and remains recoverable.
+pub fn Journal.record_body(
+    mut j: Journal,
+    operation_id: str,
+    upload_uuid: str,
+    body_message_ids: Vec<i64>,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .Uploading {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    j.entries[idx].upload_uuid = upload_uuid.clone()
+    j.entries[idx].body_message_ids = body_message_ids.clone()
+    j.entries[idx].state = .Uploaded
+    j.entries[idx].error_code = ""
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// Keep the write in `uploading` with an uncertain-outcome marker.
+pub fn Journal.mark_body_uncertain(
+    mut j: Journal,
+    operation_id: str,
+    upload_uuid: str,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .Uploading {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    j.entries[idx].upload_uuid = upload_uuid.clone()
+    j.entries[idx].error_code = "uncertain_outcome"
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// Cross the writable commit boundary. The namespace precondition is checked
+/// here, and the stable commit message id is persisted before any send.
+pub fn Journal.begin_commit(
+    mut j: Journal,
+    operation_id: str,
+    snapshot: NamespaceSnapshot,
+    commit_message_id: i64,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .Uploaded {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    if commit_message_id <= 0 {
+        fail tdrive.core.Error.InvalidInput("commit message id is required")
+    }
+    check_namespace_precondition(j.entries[idx].clone(), snapshot)?
+    j.entries[idx].commit_message_id = commit_message_id
+    j.entries[idx].state = .Committing
+    j.entries[idx].error_code = ""
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// Persist commit intent for a marker-only mutation (hard delete).
+pub fn Journal.persist_commit_intent(
+    mut j: Journal,
+    operation_id: str,
+    commit_message_id: i64,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .Staged {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    if commit_message_id <= 0 {
+        fail tdrive.core.Error.InvalidInput("commit message id is required")
+    }
+    j.entries[idx].commit_message_id = commit_message_id
+    j.entries[idx].state = .Committing
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// The commit outcome is unknown. Keep journaled bodies for reconciliation.
+pub fn Journal.mark_uncertain(mut j: Journal, operation_id: str, now: i64) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .Committing {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    j.entries[idx].state = .Reconciling
+    j.entries[idx].error_code = "uncertain_outcome"
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+pub fn Journal.confirm_commit(
+    mut j: Journal,
+    operation_id: str,
+    result_object_id: str,
+    result_revision: i64,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .Committing && current != .Reconciling {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    j.entries[idx].result_object_id = result_object_id.clone()
+    j.entries[idx].result_revision = result_revision
+    j.entries[idx].state = .RemoteCommitted
+    j.entries[idx].error_code = ""
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// Reconcile an uncertain commit outcome before any cleanup or deletion.
+pub fn Journal.reconcile(
+    mut j: Journal,
+    operation_id: str,
+    outcome: ReconcileOutcome,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .Committing && current != .Reconciling {
+        fail tdrive.core.Error.Conflict("operation is not awaiting reconciliation")
+    }
+    match outcome {
+        .Applied { object_id, revision } => {
+            j.entries[idx].result_object_id = object_id.clone()
+            j.entries[idx].result_revision = revision
+            j.entries[idx].state = .RemoteCommitted
+            j.entries[idx].error_code = ""
+        }
+        .NotApplied => {
+            j.entries[idx].state = .Aborted
+            j.entries[idx].error_code = "not_applied"
+        }
+        .Unknown => {
+            j.entries[idx].state = .Reconciling
+            j.entries[idx].error_code = "uncertain_outcome"
+        }
+    }
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+pub fn Journal.mark_projection_pending(mut j: Journal, operation_id: str, now: i64) -> WriteRecord fails { tdrive.core.Error } {
+    j.transition(operation_id, .RemoteCommitted, .ProjectionPending, now)?
+}
+
+pub fn Journal.mark_cleanup_pending(mut j: Journal, operation_id: str, now: i64) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current != .RemoteCommitted && current != .ProjectionPending {
+        fail tdrive.core.Error.Conflict("journal compare-and-swap conflict")
+    }
+    j.entries[idx].state = .CleanupPending
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+pub fn Journal.complete(mut j: Journal, operation_id: str, now: i64) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if !allowed_transition(current, .Done) {
+        fail tdrive.core.Error.InvalidInput("invalid journal transition")
+    }
+    j.entries[idx].state = .Done
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// Abort pre-commit work. Persisted receipts remain available to cleanup.
+pub fn Journal.abort_precommit(
+    mut j: Journal,
+    operation_id: str,
+    error_code: str,
+    now: i64,
+) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if !current.is_precommit() {
+        fail tdrive.core.Error.Conflict("operation crossed the commit boundary")
+    }
+    j.entries[idx].state = .Aborted
+    j.entries[idx].error_code = error_code.clone()
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// Build the exact cleanup capability for a record. Callers may remove only
+/// what this plan names; an uncertain commit yields `allowed == false`.
+pub fn Journal.cleanup_plan(j: Journal, operation_id: str) -> CleanupPlan fails { tdrive.core.Error } {
+    let .Some(record) = Journal.get(j, operation_id) else {
+        fail tdrive.core.Error.NotFound
+    }
+    let plan = CleanupPlan {
+        operation_id: record.operation_id.clone()
+        state: record.state
+        staging_path: record.staging_path.clone()
+        upload_uuid: record.upload_uuid.clone()
+        body_message_ids: record.body_message_ids.clone()
+        commit_message_id: record.commit_message_id
+    }
+    match record.state {
+        .Receiving | .Staged | .Uploading | .Uploaded => {
+            plan.allowed = true
+            plan.delete_staging = record.staged && !record.staging_path.is_empty()
+            plan.delete_bodies = record.body_message_ids.len() > 0
+            plan.reason = "precommit abort"
+        }
+        .Committing | .Reconciling => {
+            plan.allowed = false
+            plan.reason = "commit outcome is uncertain"
+        }
+        .RemoteCommitted | .ProjectionPending | .CleanupPending => {
+            plan.allowed = true
+            plan.delete_staging = record.staged && !record.staging_path.is_empty()
+            plan.delete_bodies = false
+            plan.reason = "committed body ownership retained"
+        }
+        .DeletePlanPending | .DeletingBodies | .DeleteFinalizing => {
+            plan.allowed = false
+            plan.reason = "hard delete is in progress"
+        }
+        .Done => {
+            plan.allowed = !record.cleanup_done
+            plan.delete_staging = record.staged && !record.staging_path.is_empty() && !record.cleanup_done
+            plan.delete_bodies = false
+            plan.reason = if record.cleanup_done { "already cleaned" } else { "committed cleanup" }
+        }
+        .Aborted => {
+            plan.allowed = !record.cleanup_done
+            plan.delete_staging = record.staged && !record.staging_path.is_empty() && !record.cleanup_done
+            plan.delete_bodies = record.body_message_ids.len() > 0 && !record.cleanup_done
+            plan.reason = if record.cleanup_done { "already cleaned" } else { "aborted cleanup" }
+        }
+    }
+    plan
+}
+
+/// Record that the allowed cleanup completed. `cleanup_pending` finishes here;
+/// pre-commit aborts keep their `aborted` terminal state.
+pub fn Journal.mark_cleaned(mut j: Journal, operation_id: str, now: i64) -> WriteRecord fails { tdrive.core.Error } {
+    let idx = require_index(j, operation_id)?
+    let current = j.entries[idx].state
+    if current is .Committing | .Reconciling {
+        fail tdrive.core.Error.Conflict("commit outcome is uncertain")
+    }
+    if current is .DeletePlanPending | .DeletingBodies | .DeleteFinalizing {
+        fail tdrive.core.Error.Conflict("hard delete is in progress")
+    }
+    if j.entries[idx].cleanup_done {
+        fail tdrive.core.Error.Conflict("operation already cleaned")
+    }
+    j.entries[idx].cleanup_done = true
+    if current is .CleanupPending {
+        j.entries[idx].state = .Done
+    }
+    j.entries[idx].updated_at = now
+    j.entries[idx].clone()
+}
+
+/// Records that need startup recovery: every non-terminal state.
+pub fn Journal.list_recoverable(j: Journal) -> Vec<WriteRecord> {
+    let out: Vec<WriteRecord> = []
+    for record in j.entries {
+        if !record.state.is_terminal() {
+            out.push(record.clone())
+        }
+    }
+    out
+}
+
+pub fn Journal.is_cleaned(j: Journal, operation_id: str) -> bool {
+    let .Some(record) = Journal.get(j, operation_id) else {
+        return false
+    }
+    record.cleanup_done
+}
+
+priv fn find_index(j: Journal, operation_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < j.entries.len() {
+        if j.entries[i].operation_id == operation_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn require_index(j: Journal, operation_id: str) -> u64 fails { tdrive.core.Error } {
+    let .Some(idx) = find_index(j, operation_id) else {
+        fail tdrive.core.Error.NotFound
+    }
+    idx
+}
+
+priv fn valid_operation_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false
+    }
+    for ch in id.chars() {
+        let ok = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '-'
+            || ch == '_'
+            || ch == ':'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn allowed_transition(from: WriteState, next: WriteState) -> bool {
+    if from.is_terminal() {
+        return false
+    }
+    match from {
+        .Receiving => next is .Staged | .Aborted
+        .Staged => next is .Uploading | .Committing | .Aborted
+        .Uploading => next is .Uploaded | .Aborted
+        .Uploaded => next is .Committing | .Aborted
+        .Committing => next is .Reconciling | .RemoteCommitted | .Aborted
+        .Reconciling => next is .RemoteCommitted | .Aborted
+        .RemoteCommitted => next is .ProjectionPending | .CleanupPending | .DeletePlanPending | .Done
+        .ProjectionPending => next is .CleanupPending | .Done
+        .CleanupPending => next is .Done | .Aborted
+        .DeletePlanPending => next is .DeletingBodies | .Aborted
+        .DeletingBodies => next is .DeleteFinalizing
+        .DeleteFinalizing => next is .Done
+        .Done => false
+        .Aborted => false
+    }
+}
+
+test "write journal crosses the commit boundary and preserves bodies while uncertain" {
+    let j = Journal.new()
+    let rec = WriteRecord.put("op-1", 3, "d:root", "photo.jpg", 0)
+    let created = j.create(rec, 10)?
+    assert created.state is .Receiving
+    assert created.created_at == 10 && created.updated_at == 10
+
+    let staged = j.stage("op-1", "staging/op-1.part", 2048, 11)?
+    assert staged.state is .Staged
+    let _ = j.begin_upload("op-1", 12)?
+    let uploaded = j.record_body("op-1", "uuid-a", [41, 42], 13)?
+    assert uploaded.state is .Uploaded
+    assert uploaded.body_message_ids.len() == 2
+
+    let snapshot = NamespaceSnapshot {
+        parent_id: "d:root"
+        name: "photo.jpg"
+        existing_object_id: ""
+        existing_revision: 0
+    }
+    let committing = j.begin_commit("op-1", snapshot, 900, 14)?
+    assert committing.state is .Committing
+    assert committing.commit_message_id == 900
+
+    let uncertain = j.mark_uncertain("op-1", 15)?
+    assert uncertain.state is .Reconciling
+    assert uncertain.error_code == "uncertain_outcome"
+    let body_receipts = uncertain.body_message_ids.clone()
+    assert body_receipts.len() == 2
+
+    let plan = j.cleanup_plan("op-1")?
+    assert !plan.allowed
+    assert !plan.delete_bodies
+    assert plan.body_message_ids.len() == 2
+    assert plan.commit_message_id == 900
+
+    let applied = j.reconcile("op-1", ReconcileOutcome.Applied { object_id: "f:1", revision: 4 }, 16)?
+    assert applied.state is .RemoteCommitted
+    assert applied.result_object_id == "f:1"
+    let committed_plan = j.cleanup_plan("op-1")?
+    assert committed_plan.allowed
+    assert committed_plan.delete_staging
+    assert !committed_plan.delete_bodies
+
+    let done = j.complete("op-1", 17)?
+    assert done.state is .Done
+}
+
+test "namespace preconditions enforce compare and swap revisions" {
+    let create = WriteRecord.put("op-c", 1, "d:root", "new.txt", 0)
+    let existing = NamespaceSnapshot {
+        parent_id: "d:root"
+        name: "new.txt"
+        existing_object_id: "f:9"
+        existing_revision: 1
+    }
+    let conflict = try {
+        check_namespace_precondition(create, existing)?
+        false
+    } catch {
+        _ => true
+    }
+    assert conflict
+
+    let empty = NamespaceSnapshot { parent_id: "d:root", name: "new.txt" }
+    let precondition_ok = try {
+        check_namespace_precondition(create, empty)?
+        true
+    } catch {
+        _ => false
+    }
+    assert precondition_ok
+
+    let rec = WriteRecord.put("op-u", 1, "d:root", "doc.txt", 7)
+    rec.object_id = "f:5".clone()
+    let matching = NamespaceSnapshot {
+        parent_id: "d:root"
+        name: "doc.txt"
+        existing_object_id: "f:5"
+        existing_revision: 7
+    }
+    let matching_ok = try {
+        check_namespace_precondition(rec, matching)?
+        true
+    } catch {
+        _ => false
+    }
+    assert matching_ok
+
+    let stale = NamespaceSnapshot {
+        parent_id: "d:root"
+        name: "doc.txt"
+        existing_object_id: "f:5"
+        existing_revision: 6
+    }
+    let stale_conflict = try {
+        check_namespace_precondition(rec, stale)?
+        false
+    } catch {
+        _ => true
+    }
+    assert stale_conflict
+}
+
+test "durable operation ids are unique and precommit abort keeps receipts" {
+    let j = Journal.new()
+    let rec = WriteRecord.put("op-2", 2, "d:root", "a.bin", 0)
+    let _ = j.create(rec, 1)?
+    let duplicate = try {
+        let again = WriteRecord.put("op-2", 2, "d:root", "b.bin", 0)
+        let _ = j.create(again, 2)?
+        false
+    } catch {
+        tdrive.core.Error.Conflict(_) => true
+        _ => false
+    }
+    assert duplicate
+
+    let _ = j.stage("op-2", "staging/op-2.part", 10, 3)?
+    let _ = j.begin_upload("op-2", 4)?
+    let uploaded = j.record_body("op-2", "uuid-b", [7], 5)?
+    assert uploaded.state is .Uploaded
+    let aborted = j.abort_precommit("op-2", "cancelled", 6)?
+    assert aborted.state is .Aborted
+    assert aborted.body_message_ids.len() == 1
+    let plan = j.cleanup_plan("op-2")?
+    assert plan.allowed && plan.delete_staging && plan.delete_bodies
+    let cleaned = j.mark_cleaned("op-2", 7)?
+    assert cleaned.cleanup_done
+    let after = j.cleanup_plan("op-2")?
+    assert !after.allowed
+}
+
+test "uncertain upload retains staging without body receipts" {
+    let j = Journal.new()
+    let rec = WriteRecord.put("op-3", 4, "d:root", "big.bin", 0)
+    let _ = j.create(rec, 1)?
+    let _ = j.stage("op-3", "staging/op-3.part", 99, 2)?
+    let _ = j.begin_upload("op-3", 3)?
+    let uncertain = j.mark_body_uncertain("op-3", "uuid-c", 4)?
+    assert uncertain.state is .Uploading
+    assert uncertain.error_code == "uncertain_outcome"
+    assert uncertain.body_message_ids.len() == 0
+    let plan = j.cleanup_plan("op-3")?
+    assert plan.allowed
+    assert plan.delete_staging
+    assert !plan.delete_bodies
+    assert j.list_recoverable().len() == 1
+}
+
+test "commit transition is rejected before upload receipts exist" {
+    let j = Journal.new()
+    let rec = WriteRecord.put("op-4", 4, "d:root", "x.bin", 0)
+    let _ = j.create(rec, 1)?
+    let _ = j.stage("op-4", "staging/op-4.part", 1, 2)?
+    let snapshot = NamespaceSnapshot { parent_id: "d:root", name: "x.bin" }
+    let refused = try {
+        let _ = j.begin_commit("op-4", snapshot, 55, 3)?
+        false
+    } catch {
+        tdrive.core.Error.Conflict(_) => true
+        _ => false
+    }
+    assert refused
+}

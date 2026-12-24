@@ -1,0 +1,364 @@
+//! Deterministic backend and lifecycle fake used by daemon tests.
+
+namespace tdrive.daemon
+
+pub struct FakeBackend {
+    pub pid: i64 = 4242
+    pub active_drive_id: i64 = 10
+    pub online: bool = true
+    pub engine_fatal: bool = false
+    pub engine_offline: bool = false
+    pub backup_fatal: bool = false
+    pub mount_fatal: bool = false
+    pub mount_offline: bool = false
+    pub fail_list: bool = false
+    pub fail_whoami: bool = false
+    pub fail_cat: bool = false
+    pub fail_put: bool = false
+    pub sweep_count: u64 = 2
+    pub cleanup_update_ok: bool = true
+    pub calls: Vec<str> = []
+    pub lifecycle: Vec<str> = []
+    pub drive_views: Vec<tdrive.core.Drive> = []
+    pub listed: tdrive.core.FolderContents = tdrive.core.FolderContents {}
+    pub file_bytes: Vec<u8> = []
+    pub vault_unlocked: bool = false
+    pub vault_password: str = ""
+    pub mount_view: MountInfo = MountInfo {}
+}
+
+pub fn FakeBackend.new() -> FakeBackend {
+    FakeBackend {}
+}
+
+priv fn copy_content(content: tdrive.core.ContentRef) -> tdrive.core.ContentRef {
+    match content {
+        .Message(id) => .Message(id)
+        .Multipart { upload_uuid, part_count, content_hash } => .Multipart {
+            upload_uuid: upload_uuid.clone(),
+            part_count: part_count,
+            content_hash: content_hash.clone(),
+        }
+        .None => .None
+    }
+}
+
+priv fn copy_contents(contents: tdrive.core.FolderContents) -> tdrive.core.FolderContents {
+    let out = tdrive.core.FolderContents {}
+    for folder in contents.folders {
+        out.folders.push(tdrive.core.Folder {
+            id: folder.id.clone(),
+            drive_id: folder.drive_id,
+            name: folder.name.clone(),
+            parent_id: folder.parent_id.clone(),
+            revision: folder.revision,
+            tombstoned: folder.tombstoned,
+            deleted_at: folder.deleted_at,
+            purge_after: folder.purge_after,
+        })
+    }
+    for file in contents.files {
+        out.files.push(tdrive.core.FileEntry {
+            id: file.id.clone(),
+            drive_id: file.drive_id,
+            name: file.name.clone(),
+            parent_id: file.parent_id.clone(),
+            size: file.size,
+            upload_time: file.upload_time,
+            uploader_id: file.uploader_id,
+            revision: file.revision,
+            encrypted: file.encrypted,
+            plaintext_size: file.plaintext_size,
+            content: copy_content(file.content),
+            content_hash: file.content_hash.clone(),
+            deleted_at: file.deleted_at,
+            purge_after: file.purge_after,
+        })
+    }
+    out
+}
+
+pub fn FakeBackend.seed_text(mut b: FakeBackend, text: str) {
+    b.file_bytes.clear()
+    for byte in std.bytes.of_str(text) {
+        b.file_bytes.push(byte)
+    }
+}
+
+impl Backend for FakeBackend {
+    fn status(mut b: FakeBackend) -> StatusInfo {
+        b.calls.push("status")
+        StatusInfo {
+            pid: b.pid,
+            active_channel_id: b.active_drive_id,
+            current_path: "/",
+            vault_available: true,
+            vault_configured: true,
+            vault_unlocked: b.vault_unlocked,
+            online: b.online,
+        }
+    }
+
+    fn whoami(mut b: FakeBackend) -> UserInfo fails { tdrive.core.Error } {
+        b.calls.push("whoami")
+        if b.fail_whoami {
+            fail tdrive.core.Error.Unauthorized
+        }
+        UserInfo { user_id: 7, display_name: "Tester", username: "tester" }
+    }
+
+    fn drives(mut b: FakeBackend) -> Vec<tdrive.core.Drive> {
+        b.calls.push("drives")
+        let out: Vec<tdrive.core.Drive> = []
+        if b.drive_views.len() == 0 {
+            out.push(tdrive.core.Drive {
+                id: b.active_drive_id,
+                title: "Personal",
+                kind: .Personal,
+            })
+            return out
+        }
+        for drive in b.drive_views {
+            out.push(tdrive.core.Drive {
+                id: drive.id,
+                access_hash: drive.access_hash,
+                title: drive.title.clone(),
+                kind: drive.kind,
+                invite_link: drive.invite_link.clone(),
+                joined_at: drive.joined_at,
+                last_synced_msg: drive.last_synced_msg,
+                last_viewed_msg: drive.last_viewed_msg,
+                has_unseen_content: drive.has_unseen_content,
+                initial_sync_done: drive.initial_sync_done,
+                personal_backfill_done: drive.personal_backfill_done,
+                needs_projection_rebuild: drive.needs_projection_rebuild,
+                pts: drive.pts,
+            })
+        }
+        out
+    }
+
+    fn active_drive(b: FakeBackend, account_id: i64) -> i64 {
+        b.active_drive_id
+    }
+
+    fn list(
+        mut b: FakeBackend,
+        drive_id: i64,
+        path: str,
+    ) -> tdrive.core.FolderContents fails { tdrive.core.Error } {
+        b.calls.push("list:${drive_id}:${path}")
+        if b.fail_list {
+            fail tdrive.core.Error.NotFound
+        }
+        copy_contents(b.listed)
+    }
+
+    fn put(
+        mut b: FakeBackend,
+        drive_id: i64,
+        path: str,
+        local_path: str,
+        encrypt: bool,
+    ) -> tdrive.core.FileEntry fails { tdrive.core.Error } {
+        b.calls.push("put:${drive_id}:${path}:${local_path}")
+        if b.fail_put {
+            fail tdrive.core.Error.Unavailable("telegram offline")
+        }
+        tdrive.core.FileEntry {
+            id: "f:1",
+            drive_id: drive_id,
+            name: tdrive.core.base_name(path),
+            size: 5,
+            revision: 1,
+            encrypted: encrypt,
+        }
+    }
+
+    fn get(
+        mut b: FakeBackend,
+        drive_id: i64,
+        path: str,
+        local_path: str,
+    ) -> tdrive.core.FileEntry fails { tdrive.core.Error } {
+        b.calls.push("get:${drive_id}:${path}:${local_path}")
+        tdrive.core.FileEntry {
+            id: "f:1",
+            drive_id: drive_id,
+            name: tdrive.core.base_name(path),
+            size: b.file_bytes.len(),
+            revision: 2,
+        }
+    }
+
+    fn cat(
+        mut b: FakeBackend,
+        drive_id: i64,
+        path: str,
+    ) -> Vec<u8> fails { tdrive.core.Error } {
+        b.calls.push("cat:${drive_id}:${path}")
+        if b.fail_cat {
+            fail tdrive.core.Error.NotFound
+        }
+        let out: Vec<u8> = []
+        for byte in b.file_bytes {
+            out.push(byte)
+        }
+        out
+    }
+
+    fn mkdir(
+        mut b: FakeBackend,
+        drive_id: i64,
+        path: str,
+        parents: bool,
+    ) -> tdrive.core.Folder fails { tdrive.core.Error } {
+        b.calls.push("mkdir:${drive_id}:${path}")
+        tdrive.core.Folder {
+            id: "d:1",
+            drive_id: drive_id,
+            name: tdrive.core.base_name(path),
+            revision: 1,
+        }
+    }
+
+    fn mv(
+        mut b: FakeBackend,
+        drive_id: i64,
+        source: str,
+        destination: str,
+    ) -> () fails { tdrive.core.Error } {
+        b.calls.push("mv:${drive_id}:${source}:${destination}")
+    }
+
+    fn rm(
+        mut b: FakeBackend,
+        drive_id: i64,
+        path: str,
+        recursive: bool,
+    ) -> () fails { tdrive.core.Error } {
+        b.calls.push("rm:${drive_id}:${path}:${recursive}")
+    }
+
+    fn sync(mut b: FakeBackend, drive_id: i64) -> SyncInfo fails { tdrive.core.Error } {
+        b.calls.push("sync:${drive_id}")
+        SyncInfo { drive_id: drive_id, scanned: 4, applied: 3, last_msg_id: 99, complete: true }
+    }
+
+    fn rebuild(mut b: FakeBackend, drive_id: i64) -> RebuildInfo fails { tdrive.core.Error } {
+        b.calls.push("rebuild:${drive_id}")
+        RebuildInfo { drive_id: drive_id, operations: 12, last_msg_id: 100, complete: true }
+    }
+
+    fn vault_unlock(mut b: FakeBackend, password: str) -> VaultInfo fails { tdrive.core.Error } {
+        b.calls.push("vault_unlock")
+        if b.vault_password.is_empty() || password != b.vault_password {
+            fail tdrive.core.Error.WrongPassword
+        }
+        b.vault_unlocked = true
+        VaultInfo { available: true, configured: true, unlocked: true }
+    }
+
+    fn mount_status(mut b: FakeBackend) -> MountInfo {
+        b.calls.push("mount_status")
+        MountInfo {
+            running: b.mount_view.running,
+            mounted: b.mount_view.mounted,
+            phase: b.mount_view.phase.clone(),
+            mode: b.mount_view.mode.clone(),
+            write_state: b.mount_view.write_state.clone(),
+            accepting_writes: b.mount_view.accepting_writes,
+            active_writes: b.mount_view.active_writes,
+            label: b.mount_view.label.clone(),
+            location: b.mount_view.location.clone(),
+            error: b.mount_view.error.clone(),
+        }
+    }
+}
+
+impl EngineLifecycle for FakeBackend {
+    fn open_engine(mut b: FakeBackend, data_dir: str) -> () fails { EngineError } {
+        b.lifecycle.push("open_engine")
+        if b.engine_fatal {
+            fail EngineError.Fatal { code: CODE_STORAGE_UNAVAILABLE, message: "database schema failed" }
+        }
+        if b.engine_offline {
+            fail EngineError.Offline("telegram connect failed")
+        }
+    }
+
+    fn close_engine(mut b: FakeBackend) {
+        b.lifecycle.push("close_engine")
+    }
+
+    fn open_backup(mut b: FakeBackend) -> () fails { EngineError } {
+        b.lifecycle.push("open_backup")
+        if b.backup_fatal {
+            fail EngineError.Fatal { code: "backup_failed", message: "backup ledger corrupt" }
+        }
+    }
+
+    fn close_backup(mut b: FakeBackend) {
+        b.lifecycle.push("close_backup")
+    }
+
+    fn mount_start(mut b: FakeBackend, mount_point: str) -> MountInfo fails { EngineError } {
+        b.lifecycle.push("mount_start")
+        if b.mount_fatal {
+            fail EngineError.Fatal { code: "mount_failed", message: "mount point unavailable" }
+        }
+        if b.mount_offline {
+            fail EngineError.Offline("mount helper unavailable")
+        }
+        MountInfo {
+            running: true,
+            mounted: true,
+            phase: "running",
+            mode: "readwrite",
+            write_state: "ready",
+            accepting_writes: true,
+            label: "TDrive",
+            location: mount_point.clone(),
+        }
+    }
+
+    fn mount_stop(mut b: FakeBackend) {
+        b.lifecycle.push("mount_stop")
+    }
+
+    fn sweep(mut b: FakeBackend) -> u64 {
+        b.lifecycle.push("sweep")
+        b.sweep_count
+    }
+
+    fn cleanup_update(mut b: FakeBackend) -> bool {
+        b.lifecycle.push("cleanup_update")
+        b.cleanup_update_ok
+    }
+
+    fn telegram_online(b: FakeBackend) -> bool {
+        b.online
+    }
+}
+
+pub fn test_host_config() -> HostConfig {
+    HostConfig {
+        role: "daemon",
+        pid: 4242,
+        now: 1_700_000_000,
+        data_dir: "/tmp/tdrive-data",
+        cache_dir: "/tmp/tdrive-cache",
+        log_file: "/tmp/tdrive-data/daemon.log",
+        mount_point: "/tmp/tdrive-mount",
+        current_version: "1.2.0",
+    }
+}
+
+pub fn accepted_manifest() -> UpdateManifest {
+    UpdateManifest {
+        version: "1.3.0",
+        asset_name: "tdrive.tar.gz",
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        url: "https://example.invalid/tdrive.tar.gz",
+    }
+}

@@ -1,0 +1,22 @@
+namespace tdrive.tg_protocol
+
+//! Telegram MTProto wire layer for TDrive.
+//!
+//! - `tl.blood`: little-endian primitives, 128/256-bit blocks, padded TL
+//!   bytes/strings, vectors and bounds-checked readers.
+//! - `transport.blood`: abridged/intermediate/full framing, an incremental
+//!   `StreamDecoder` across split buffers, and obfuscated2 header handling.
+//! - `envelope.blood`: MTProto envelopes, containers, RPC results/errors,
+//!   `FLOOD_WAIT_x` extraction, message id generation and idempotent
+//!   `random_id` derivation.
+//! - `auth.blood`: `sendCode` -> `signIn` -> 2FA `checkPassword` state machine,
+//!   deterministic auth-key/DH state and the persisted session record.
+//! - `constructors.blood`: builders and parsers for the request constructors
+//!   the client needs.
+//!
+//! No value in this package is logged; auth keys, phone numbers, codes and
+//! passwords stay in memory and `AuthFlow.summary` reports only the stage.
+
+pub fn package_ready() -> bool {
+    true
+}

@@ -1,0 +1,590 @@
+//! Protocol-level router tests using the in-memory backend.
+
+namespace tdrive.mount_dav
+
+priv fn test_config() -> ServerConfig {
+    ServerConfig { writable: true, authority: "", capability_path: "", auth: AuthConfig { required: false } }
+}
+
+priv fn test_session() -> StaticSession {
+    StaticSession { token: "capability-token" }
+}
+
+priv fn body_str(response: Response) -> str {
+    std.text.from_utf8_slice(response.body.view_of()) ?? ""
+}
+
+priv fn seed_backend() -> MemoryBackend fails { tdrive.core.Error } {
+    let backend = MemoryBackend.new()
+    let _ = backend.mkdir("/docs")?
+    let _ = backend.write("/docs/a.txt", std.bytes.of_str("hello").view_of(), false, false)?
+    backend
+}
+
+priv fn header_token(response: Response) -> str {
+    let raw = response.header("Lock-Token") ?? ""
+    strip_angle(raw)
+}
+
+test "options advertises methods and headers" {
+    let backend = MemoryBackend.new()
+    let response = handle(mut backend, test_session(), test_config(), Request { method: .Options, target: "/" })
+    assert response.status == 200
+    assert (response.header("Allow") ?? "") == "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, MOVE, DELETE, COPY, LOCK, UNLOCK"
+    assert (response.header("DAV") ?? "") == "1, 2"
+    assert (response.header("Accept-Ranges") ?? "") == "bytes"
+    assert (response.header("Content-Length") ?? "") == "0"
+}
+
+test "unknown and disallowed methods return 405 with Allow" {
+    let backend = MemoryBackend.new()
+    let unknown = handle(mut backend, test_session(), test_config(), Request { method: .Unknown, target: "/" })
+    assert unknown.status == 405
+    assert (unknown.header("Allow") ?? "").contains("PROPFIND")
+    let read_only = ServerConfig { writable: false, auth: AuthConfig { required: false } }
+    let put = handle(mut backend, test_session(), read_only, Request { method: .Put, target: "/x" })
+    assert put.status == 405
+}
+
+test "request target validation and capability paths" {
+    let backend = MemoryBackend.new()
+    let query = handle(mut backend, test_session(), test_config(), Request { method: .Options, target: "/x?y=1" })
+    assert query.status == 400
+    let relative = handle(mut backend, test_session(), test_config(), Request { method: .Options, target: "x" })
+    assert relative.status == 400
+    let config = ServerConfig { capability_path: "/cap", auth: AuthConfig { required: false } }
+    let outside = handle(mut backend, test_session(), config, Request { method: .Options, target: "/other/x" })
+    assert outside.status == 404
+    let inside = handle(mut backend, test_session(), config, Request { method: .Options, target: "/cap/x" })
+    assert inside.status == 200
+    let traversal = handle(mut backend, test_session(), config, Request { method: .Options, target: "/cap/../x" })
+    assert traversal.status == 400
+}
+
+test "authorization boundary challenges without echoing secrets" {
+    let backend = MemoryBackend.new()
+    let config = ServerConfig { auth: AuthConfig { required: true, allow_bearer: true, allow_basic: false } }
+    let missing = handle(mut backend, test_session(), config, Request { method: .Options, target: "/" })
+    assert missing.status == 401
+    assert (missing.header("WWW-Authenticate") ?? "").contains("Bearer")
+    assert !body_str(missing).contains("capability-token")
+    let request = Request {
+        method: .Options,
+        target: "/",
+        headers: [Header { name: "Authorization", value: "Bearer capability-token" }],
+    }
+    let allowed = handle(mut backend, test_session(), config, request)
+    assert allowed.status == 200
+    let wrong = Request {
+        method: .Options,
+        target: "/",
+        headers: [Header { name: "Authorization", value: "Bearer secret-wrong" }],
+    }
+    let denied = handle(mut backend, test_session(), config, wrong)
+    assert denied.status == 401
+    assert !body_str(denied).contains("secret-wrong")
+}
+
+test "propfind depth 0 and 1 produce deterministic multistatus" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let depth0 = Request {
+        method: .Propfind,
+        target: "/docs",
+        headers: [Header { name: "Depth", value: "0" }],
+    }
+    let response = handle(mut backend, test_session(), config, depth0)
+    assert response.status == 207
+    assert (response.header("Content-Type") ?? "").contains("application/xml")
+    let xml = body_str(response)
+    assert xml.starts_with("<D:multistatus xmlns:D=\"DAV:\">")
+    assert xml.contains("<D:href>/docs/</D:href>")
+    assert !xml.contains("a.txt")
+    assert xml.contains("<D:collection/>")
+    let depth1 = Request {
+        method: .Propfind,
+        target: "/docs",
+        headers: [Header { name: "Depth", value: "1" }],
+    }
+    let listed = body_str(handle(mut backend, test_session(), config, depth1))
+    assert listed.contains("/docs/a.txt")
+    assert listed.contains("<D:getcontentlength>5</D:getcontentlength>")
+    let infinity = Request {
+        method: .Propfind,
+        target: "/docs",
+        headers: [Header { name: "Depth", value: "infinity" }],
+    }
+    assert handle(mut backend, test_session(), config, infinity).status == 403
+    let missing = Request {
+        method: .Propfind,
+        target: "/nope",
+        headers: [Header { name: "Depth", value: "0" }],
+    }
+    assert handle(mut backend, test_session(), config, missing).status == 404
+}
+
+test "propfind honors selected and unknown properties" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let selected_body = "<D:propfind xmlns:D=\"DAV:\"><D:prop><D:getetag/><D:unknown/></D:prop></D:propfind>"
+    let selected = Request {
+        method: .Propfind,
+        target: "/docs/a.txt",
+        headers: [
+            Header { name: "Depth", value: "0" },
+            Header { name: "Content-Length", value: "${selected_body.len()}" },
+        ],
+        body: std.bytes.of_str(selected_body),
+    }
+    let response = handle(mut backend, test_session(), config, selected)
+    assert response.status == 207
+    let xml = body_str(response)
+    assert xml.contains("<D:getetag>")
+    assert !xml.contains("<D:displayname>")
+    assert xml.contains("<D:unknown/>")
+    assert xml.contains("HTTP/1.1 404 Not Found")
+    let propname_body = "<D:propfind xmlns:D=\"DAV:\"><D:propname/></D:propfind>"
+    let propname = Request {
+        method: .Propfind,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Depth", value: "0" }],
+        body: std.bytes.of_str(propname_body),
+    }
+    let names = body_str(handle(mut backend, test_session(), config, propname))
+    assert names.contains("<D:displayname/>")
+    assert !names.contains("<D:displayname>")
+    let malformed = Request {
+        method: .Propfind,
+        target: "/docs",
+        headers: [Header { name: "Depth", value: "0" }],
+        body: std.bytes.of_str("<D:propfind><D:prop>"),
+    }
+    assert handle(mut backend, test_session(), config, malformed).status == 400
+}
+
+test "get and head expose metadata and ranges" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let get = Request { method: .Get, target: "/docs/a.txt" }
+    let response = handle(mut backend, test_session(), config, get)
+    assert response.status == 200
+    assert body_str(response) == "hello"
+    assert (response.header("Content-Length") ?? "") == "5"
+    assert (response.header("Content-Type") ?? "") == "text/plain; charset=utf-8"
+    assert (response.header("Accept-Ranges") ?? "") == "bytes"
+    assert !(response.header("ETag") ?? "").is_empty()
+    assert !(response.header("Last-Modified") ?? "").is_empty()
+    let partial = Request {
+        method: .Get,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Range", value: "bytes=1-3" }],
+    }
+    let ranged = handle(mut backend, test_session(), config, partial)
+    assert ranged.status == 206
+    assert body_str(ranged) == "ell"
+    assert (ranged.header("Content-Range") ?? "") == "bytes 1-3/5"
+    assert (ranged.header("Content-Length") ?? "") == "3"
+    let suffix = Request {
+        method: .Get,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Range", value: "bytes=-2" }],
+    }
+    let tail = handle(mut backend, test_session(), config, suffix)
+    assert tail.status == 206 && body_str(tail) == "lo"
+    let bad_range = Request {
+        method: .Get,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Range", value: "bytes=99-" }],
+    }
+    let unsat = handle(mut backend, test_session(), config, bad_range)
+    assert unsat.status == 416
+    assert (unsat.header("Content-Range") ?? "") == "bytes */5"
+    let head = handle(mut backend, test_session(), config, Request { method: .Head, target: "/docs/a.txt" })
+    assert head.status == 200
+    assert head.body.len() == 0
+    assert (head.header("Content-Length") ?? "") == "5"
+    assert handle(mut backend, test_session(), config, Request { method: .Get, target: "/docs" }).status == 405
+    assert handle(mut backend, test_session(), config, Request { method: .Get, target: "/missing" }).status == 404
+}
+
+test "conditional get and mutation preconditions" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let first = handle(mut backend, test_session(), config, Request { method: .Get, target: "/docs/a.txt" })
+    let etag = first.header("ETag") ?? ""
+    let not_modified = Request {
+        method: .Get,
+        target: "/docs/a.txt",
+        headers: [Header { name: "If-None-Match", value: etag.clone() }],
+    }
+    assert handle(mut backend, test_session(), config, not_modified).status == 304
+    let stale = Request {
+        method: .Put,
+        target: "/docs/a.txt",
+        headers: [Header { name: "If-Match", value: "\"stale\"" }],
+        body: std.bytes.of_str("x"),
+    }
+    assert handle(mut backend, test_session(), config, stale).status == 412
+    let create_only = Request {
+        method: .Put,
+        target: "/docs/a.txt",
+        headers: [Header { name: "If-None-Match", value: "*" }],
+        body: std.bytes.of_str("x"),
+    }
+    assert handle(mut backend, test_session(), config, create_only).status == 412
+}
+
+test "put creates replaces appends and validates length" {
+    let backend = MemoryBackend.new()
+    let config = test_config()
+    let create = Request {
+        method: .Put,
+        target: "/new.txt",
+        headers: [Header { name: "Content-Length", value: "3" }],
+        body: std.bytes.of_str("abc"),
+    }
+    let created = handle(mut backend, test_session(), config, create)
+    assert created.status == 201
+    assert !(created.header("ETag") ?? "").is_empty()
+    let replace = Request {
+        method: .Put,
+        target: "/new.txt",
+        body: std.bytes.of_str("hello"),
+    }
+    assert handle(mut backend, test_session(), config, replace).status == 204
+    let append = Request {
+        method: .Put,
+        target: "/new.txt",
+        headers: [Header { name: "Content-Range", value: "bytes 5-10/11" }],
+        body: std.bytes.of_str(" world"),
+    }
+    assert handle(mut backend, test_session(), config, append).status == 204
+    let check = handle(mut backend, test_session(), config, Request { method: .Get, target: "/new.txt" })
+    assert body_str(check) == "hello world"
+    let mismatch = Request {
+        method: .Put,
+        target: "/bad.txt",
+        headers: [Header { name: "Content-Length", value: "10" }],
+        body: std.bytes.of_str("abc"),
+    }
+    assert handle(mut backend, test_session(), config, mismatch).status == 400
+    let missing_parent = Request {
+        method: .Put,
+        target: "/missing/file.txt",
+        body: std.bytes.of_str("x"),
+    }
+    assert handle(mut backend, test_session(), config, missing_parent).status == 409
+    let wrong_offset = Request {
+        method: .Put,
+        target: "/new.txt",
+        headers: [Header { name: "Content-Range", value: "bytes 2-3/11" }],
+        body: std.bytes.of_str("ab"),
+    }
+    assert handle(mut backend, test_session(), config, wrong_offset).status == 409
+    let root = Request { method: .Put, target: "/", body: std.bytes.of_str("x") }
+    assert handle(mut backend, test_session(), config, root).status == 403
+}
+
+test "mkcol handles creation conflicts and bodies" {
+    let backend = MemoryBackend.new()
+    let config = test_config()
+    let created = handle(mut backend, test_session(), config, Request { method: .Mkcol, target: "/folder" })
+    assert created.status == 201
+    let again = handle(mut backend, test_session(), config, Request { method: .Mkcol, target: "/folder" })
+    assert again.status == 405
+    let missing_parent = handle(mut backend, test_session(), config, Request { method: .Mkcol, target: "/a/b" })
+    assert missing_parent.status == 409
+    let with_body = Request {
+        method: .Mkcol,
+        target: "/other",
+        body: std.bytes.of_str("x"),
+    }
+    assert handle(mut backend, test_session(), config, with_body).status == 415
+    assert handle(mut backend, test_session(), config, Request { method: .Mkcol, target: "/" }).status == 405
+}
+
+test "delete removes trees and checks depth and root" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let root = handle(mut backend, test_session(), config, Request { method: .Delete, target: "/" })
+    assert root.status == 403
+    let missing = handle(mut backend, test_session(), config, Request { method: .Delete, target: "/nope" })
+    assert missing.status == 404
+    let shallow = Request {
+        method: .Delete,
+        target: "/docs",
+        headers: [Header { name: "Depth", value: "0" }],
+    }
+    assert handle(mut backend, test_session(), config, shallow).status == 400
+    let deleted = Request {
+        method: .Delete,
+        target: "/docs",
+        headers: [Header { name: "Depth", value: "infinity" }],
+    }
+    assert handle(mut backend, test_session(), config, deleted).status == 204
+    assert handle(mut backend, test_session(), config, Request { method: .Get, target: "/docs/a.txt" }).status == 404
+}
+
+test "move honors destination overwrite and depth" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let moved = Request {
+        method: .Move,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Destination", value: "/moved.txt" }],
+    }
+    let response = handle(mut backend, test_session(), config, moved)
+    assert response.status == 201
+    assert (response.header("Location") ?? "") == "/moved.txt"
+    assert handle(mut backend, test_session(), config, Request { method: .Get, target: "/moved.txt" }).status == 200
+    let seed_other = Request {
+        method: .Put,
+        target: "/other.txt",
+        body: std.bytes.of_str("other"),
+    }
+    assert handle(mut backend, test_session(), config, seed_other).status == 201
+    let no_overwrite = Request {
+        method: .Move,
+        target: "/moved.txt",
+        headers: [
+            Header { name: "Destination", value: "/other.txt" },
+            Header { name: "Overwrite", value: "F" },
+        ],
+    }
+    assert handle(mut backend, test_session(), config, no_overwrite).status == 412
+    let overwrite = Request {
+        method: .Move,
+        target: "/moved.txt",
+        headers: [
+            Header { name: "Destination", value: "/other.txt" },
+            Header { name: "Overwrite", value: "T" },
+        ],
+    }
+    assert handle(mut backend, test_session(), config, overwrite).status == 204
+    assert handle(mut backend, test_session(), config, Request { method: .Get, target: "/moved.txt" }).status == 404
+    assert handle(mut backend, test_session(), config, Request { method: .Get, target: "/other.txt" }).status == 200
+    let no_destination = Request { method: .Move, target: "/other.txt" }
+    assert handle(mut backend, test_session(), config, no_destination).status == 400
+    let same = Request {
+        method: .Move,
+        target: "/other.txt",
+        headers: [Header { name: "Destination", value: "/other.txt" }],
+    }
+    assert handle(mut backend, test_session(), config, same).status == 403
+    let missing_parent = Request {
+        method: .Move,
+        target: "/other.txt",
+        headers: [Header { name: "Destination", value: "/missing/x" }],
+    }
+    assert handle(mut backend, test_session(), config, missing_parent).status == 409
+    let shallow = Request {
+        method: .Move,
+        target: "/docs",
+        headers: [
+            Header { name: "Destination", value: "/renamed" },
+            Header { name: "Depth", value: "0" },
+        ],
+    }
+    assert handle(mut backend, test_session(), config, shallow).status == 400
+    let inside = Request {
+        method: .Move,
+        target: "/docs",
+        headers: [Header { name: "Destination", value: "/docs/inner" }],
+    }
+    assert handle(mut backend, test_session(), config, inside).status == 403
+}
+
+test "copy supports recursive and shallow directory copies" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let copied = Request {
+        method: .Copy,
+        target: "/docs",
+        headers: [Header { name: "Destination", value: "/copy" }],
+    }
+    assert handle(mut backend, test_session(), config, copied).status == 201
+    assert handle(mut backend, test_session(), config, Request { method: .Get, target: "/copy/a.txt" }).status == 200
+    let shallow = Request {
+        method: .Copy,
+        target: "/docs",
+        headers: [
+            Header { name: "Destination", value: "/shallow" },
+            Header { name: "Depth", value: "0" },
+        ],
+    }
+    assert handle(mut backend, test_session(), config, shallow).status == 201
+    assert handle(mut backend, test_session(), config, Request { method: .Get, target: "/shallow/a.txt" }).status == 404
+    let no_overwrite = Request {
+        method: .Copy,
+        target: "/docs",
+        headers: [
+            Header { name: "Destination", value: "/copy" },
+            Header { name: "Overwrite", value: "F" },
+        ],
+    }
+    assert handle(mut backend, test_session(), config, no_overwrite).status == 412
+    let outside = Request {
+        method: .Copy,
+        target: "/docs",
+        headers: [Header { name: "Destination", value: "/../escape" }],
+    }
+    assert handle(mut backend, test_session(), config, outside).status == 400
+    let bad_depth = Request {
+        method: .Copy,
+        target: "/docs",
+        headers: [
+            Header { name: "Destination", value: "/other" },
+            Header { name: "Depth", value: "1" },
+        ],
+    }
+    assert handle(mut backend, test_session(), config, bad_depth).status == 400
+}
+
+test "destination authority and capability are enforced" {
+    let backend = seed_backend()?
+    let config = ServerConfig {
+        authority: "127.0.0.1:8080",
+        capability_path: "/cap",
+        auth: AuthConfig { required: false },
+    }
+    let good = Request {
+        method: .Copy,
+        target: "/cap/docs/a.txt",
+        headers: [Header { name: "Destination", value: "http://127.0.0.1:8080/cap/out.txt" }],
+    }
+    assert handle(mut backend, test_session(), config, good).status == 201
+    let wrong_host = Request {
+        method: .Copy,
+        target: "/cap/docs/a.txt",
+        headers: [Header { name: "Destination", value: "http://evil/cap/out2.txt" }],
+    }
+    assert handle(mut backend, test_session(), config, wrong_host).status == 502
+    let outside_root = Request {
+        method: .Copy,
+        target: "/cap/docs/a.txt",
+        headers: [Header { name: "Destination", value: "/elsewhere/out.txt" }],
+    }
+    assert handle(mut backend, test_session(), config, outside_root).status == 403
+}
+
+test "lock and unlock lifecycle with opaque tokens" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let lock_body = "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>me</D:href></D:owner></D:lockinfo>"
+    let lock_request = Request {
+        method: .Lock,
+        target: "/docs/a.txt",
+        headers: [
+            Header { name: "Depth", value: "0" },
+            Header { name: "Timeout", value: "Second-120" },
+        ],
+        body: std.bytes.of_str(lock_body),
+    }
+    let locked = handle(mut backend, test_session(), config, lock_request)
+    assert locked.status == 200
+    let token = header_token(locked)
+    assert token.starts_with("opaquelocktoken:")
+    assert body_str(locked).contains("<D:depth>0</D:depth>")
+    assert body_str(locked).contains("Second-120")
+    let conflict = Request {
+        method: .Lock,
+        target: "/docs/a.txt",
+        body: std.bytes.of_str(lock_body),
+    }
+    assert handle(mut backend, test_session(), config, conflict).status == 423
+    let blocked_put = Request {
+        method: .Put,
+        target: "/docs/a.txt",
+        body: std.bytes.of_str("blocked"),
+    }
+    assert handle(mut backend, test_session(), config, blocked_put).status == 423
+    let allowed_put = Request {
+        method: .Put,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Lock-Token", value: "<$token>" }],
+        body: std.bytes.of_str("allowed"),
+    }
+    assert handle(mut backend, test_session(), config, allowed_put).status == 204
+    let refresh = Request {
+        method: .Lock,
+        target: "/docs/a.txt",
+        headers: [
+            Header { name: "If", value: "(<$token>)" },
+            Header { name: "Timeout", value: "Second-60" },
+        ],
+    }
+    let refreshed = handle(mut backend, test_session(), config, refresh)
+    assert refreshed.status == 200
+    assert body_str(refreshed).contains("Second-60")
+    let wrong_path = Request {
+        method: .Unlock,
+        target: "/docs",
+        headers: [Header { name: "Lock-Token", value: "<$token>" }],
+    }
+    assert handle(mut backend, test_session(), config, wrong_path).status == 403
+    let missing_header = Request { method: .Unlock, target: "/docs/a.txt" }
+    assert handle(mut backend, test_session(), config, missing_header).status == 400
+    let unlock = Request {
+        method: .Unlock,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Lock-Token", value: "<$token>" }],
+    }
+    assert handle(mut backend, test_session(), config, unlock).status == 204
+    let unlock_again = Request {
+        method: .Unlock,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Lock-Token", value: "<$token>" }],
+    }
+    assert handle(mut backend, test_session(), config, unlock_again).status == 409
+}
+
+test "lock validation rejects malformed lock requests" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let malformed = Request {
+        method: .Lock,
+        target: "/docs/a.txt",
+        body: std.bytes.of_str("<D:lockinfo>"),
+    }
+    assert handle(mut backend, test_session(), config, malformed).status == 400
+    let bad_depth = Request {
+        method: .Lock,
+        target: "/docs/a.txt",
+        headers: [Header { name: "Depth", value: "1" }],
+        body: std.bytes.of_str("<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"),
+    }
+    assert handle(mut backend, test_session(), config, bad_depth).status == 400
+    let empty_refresh = Request {
+        method: .Lock,
+        target: "/docs/a.txt",
+        body: [],
+    }
+    assert handle(mut backend, test_session(), config, empty_refresh).status == 400
+    let unknown_refresh = Request {
+        method: .Lock,
+        target: "/docs/a.txt",
+        headers: [Header { name: "If", value: "(<opaquelocktoken:nope>)" }],
+    }
+    assert handle(mut backend, test_session(), config, unknown_refresh).status == 412
+}
+
+test "propfind reports active locks" {
+    let backend = seed_backend()?
+    let config = test_config()
+    let lock = backend.create_lock("/docs", true, "", 600)?
+    let request = Request {
+        method: .Propfind,
+        target: "/docs",
+        headers: [Header { name: "Depth", value: "0" }],
+    }
+    let xml = body_str(handle(mut backend, test_session(), config, request))
+    assert xml.contains("<D:lockdiscovery>")
+    assert xml.contains(lock.token)
+}
+
+test "write error mapping covers conflict and storage limits" {
+    assert write_error_response(tdrive.core.Error.NotFound).status == 409
+    assert write_error_response(tdrive.core.Error.TooLarge).status == 507
+    assert write_error_response(tdrive.core.Error.Conflict("exists")).status == 409
+    assert write_error_response(tdrive.core.Error.InvalidInput("bad")).status == 400
+}

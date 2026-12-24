@@ -1,0 +1,316 @@
+//! Transactional publication of a verified staging file or folder.
+//!
+//! Staged bytes are verified, then moved into place with one rename. An
+//! existing destination is preserved unless the caller allowed overwriting;
+//! replacement moves the previous destination aside and restores it if the
+//! final rename fails. Staging is removed on every non-published outcome so a
+//! failed or cancelled download never leaks a partial file.
+
+namespace tdrive.downloads
+
+@derive(Copy, Eq)
+pub enum PublishStatus {
+    Published
+    Conflict
+    Failed
+}
+
+@derive(Copy, Eq)
+pub struct PublishOptions {
+    pub allow_overwrite: bool = false
+    pub expected_size: Option<u64> = .None
+}
+
+pub struct PublishResult {
+    pub status: PublishStatus = .Conflict
+    pub rolled_back: bool = false
+    pub staging_removed: bool = false
+    pub message: str = ""
+    pub error: Option<tdrive.core.Error> = .None
+}
+
+pub fn PublishResult.is_ok(r: PublishResult) -> bool {
+    r.status is .Published
+}
+
+priv fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match try { std.sys.Fs.stat(path.clone())? } {
+        .Ok(st) => .Some(st.kind)
+        .Err(_) => .None
+    }
+}
+
+priv fn stat_len(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match try { std.sys.Fs.stat(path.clone())? } {
+        .Ok(st) => .Some(st.len)
+        .Err(_) => .None
+    }
+}
+
+priv fn try_rename(from_path: str, to_path: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.rename(from_path.clone(), to_path.clone())? } {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn try_remove(path: str, is_folder: bool) -> bool needs { std.sys.Fs } {
+    let result = if is_folder {
+        try { std.sys.Fs.remove_tree(path.clone())? }
+    } else {
+        try { std.sys.Fs.remove(path.clone())? }
+    }
+    result.is_ok()
+}
+
+priv fn fail_publish(result: PublishResult, staging_path: str, is_folder: bool, error: tdrive.core.Error) -> PublishResult needs { std.sys.Fs } {
+    let removed = try_remove(staging_path, is_folder)
+    PublishResult {
+        status: .Failed
+        rolled_back: result.rolled_back
+        staging_removed: removed
+        message: error.message()
+        error: .Some(error.clone())
+    }
+}
+
+/// Publish a completed file from staging. The staging path must be a regular
+/// file; `expected_size` verifies the staged length before the rename.
+pub fn publish_staged_file(staging_path: str, final_path: str, options: PublishOptions) -> PublishResult needs { std.sys.Fs } {
+    publish_staged(staging_path, final_path, false, options)
+}
+
+/// Publish a completed folder tree from staging. Overwriting moves an existing
+/// destination directory aside only to restore it if the final rename fails.
+pub fn publish_staged_folder(staging_path: str, final_path: str, options: PublishOptions) -> PublishResult needs { std.sys.Fs } {
+    publish_staged(staging_path, final_path, true, options)
+}
+
+/// Remove a staging path after a failed or cancelled download. Cleanup is
+/// best-effort and safe to call twice.
+pub fn cleanup_staging(staging_path: str, is_folder: bool) -> bool needs { std.sys.Fs } {
+    if staging_path.is_empty() {
+        return true
+    }
+    if stat_kind(staging_path) is .None {
+        return true
+    }
+    try_remove(staging_path, is_folder)
+}
+
+priv fn publish_staged(staging_path: str, final_path: str, is_folder: bool, options: PublishOptions) -> PublishResult needs { std.sys.Fs } {
+    let result = PublishResult {}
+    if staging_path.is_empty() || final_path.is_empty() || staging_path == final_path {
+        result.status = .Failed
+        result.message = "invalid download staging or final path"
+        result.error = .Some(.InvalidInput("invalid download staging or final path"))
+        return result
+    }
+    let staged_kind = stat_kind(staging_path)
+    if staged_kind is .None {
+        result.status = .Failed
+        result.message = "staged download is missing"
+        result.error = .Some(.NotFound)
+        return result
+    }
+    let matches_kind = if is_folder {
+        staged_kind is .Some(k) && k is .Dir
+    } else {
+        staged_kind is .Some(k) && k is .File
+    }
+    if !matches_kind {
+        return fail_publish(result, staging_path, is_folder, verification_error("staged download kind does not match"))
+    }
+    if options.expected_size is .Some(expected) {
+        let actual = stat_len(staging_path)
+        if actual is .None || actual != .Some(expected) {
+            return fail_publish(result, staging_path, is_folder, verification_error("staged download length mismatch"))
+        }
+    }
+
+    let final_kind = stat_kind(final_path)
+    if final_kind is .Some(_) {
+        if !options.allow_overwrite {
+            let _ = try_remove(staging_path, is_folder)
+            result.staging_removed = true
+            result.status = .Conflict
+            result.message = "destination already exists"
+            result.error = .Some(.Conflict("destination already exists"))
+            return result
+        }
+        let final_is_folder = final_kind is .Some(k) && k is .Dir
+        if final_is_folder && !is_folder {
+            let _ = try_remove(staging_path, is_folder)
+            result.staging_removed = true
+            result.status = .Conflict
+            result.message = "destination is a folder"
+            result.error = .Some(.Conflict("destination is a folder"))
+            return result
+        }
+        let backup_path = "$final_path.tdrive-backup"
+        if stat_kind(backup_path) is .Some(_) {
+            return fail_publish(result, staging_path, is_folder, .Conflict("destination backup already exists"))
+        }
+        if !try_rename(final_path, backup_path) {
+            return fail_publish(result, staging_path, is_folder, disk_error("could not move the existing destination aside"))
+        }
+        if !try_rename(staging_path, final_path) {
+            let restored = try_rename(backup_path, final_path)
+            result.rolled_back = restored
+            return fail_publish(result, staging_path, is_folder, disk_error("could not publish the download"))
+        }
+        let _ = try_remove(backup_path, final_is_folder)
+        result.status = .Published
+        return result
+    }
+
+    if !try_rename(staging_path, final_path) {
+        return fail_publish(result, staging_path, is_folder, disk_error("could not publish the download"))
+    }
+    result.status = .Published
+    result
+}
+
+@derive(Copy, Eq)
+pub enum DownloadStatus {
+    Success
+    Conflict
+    Cancelled
+    Failed
+}
+
+pub struct DownloadFinish {
+    pub status: DownloadStatus = .Failed
+    pub staging_removed: bool = false
+    pub rolled_back: bool = false
+    pub message: str = ""
+    pub error: Option<tdrive.core.Error> = .None
+}
+
+/// Finish one file or folder transfer. A verified fetch is published; a
+/// failed or cancelled fetch removes its staging path and reports the
+/// classified outcome.
+pub fn finish_download(
+    staging_path: str,
+    final_path: str,
+    is_folder: bool,
+    fetched: FetchReport,
+    options: PublishOptions,
+) -> DownloadFinish needs { std.sys.Fs } {
+    let finish = DownloadFinish {}
+    if !fetched.complete {
+        let removed = cleanup_staging(staging_path, is_folder)
+        finish.staging_removed = removed
+        if fetched.error is .Some(.Cancelled) {
+            finish.status = .Cancelled
+            finish.message = "download cancelled"
+            finish.error = .Some(.Cancelled)
+        } else {
+            finish.status = .Failed
+            finish.message = "download failed"
+            match fetched.error {
+                .Some(error) => finish.error = .Some(error.clone())
+                .None => {}
+            }
+        }
+        return finish
+    }
+    let published = if is_folder {
+        publish_staged_folder(staging_path, final_path, options)
+    } else {
+        publish_staged_file(staging_path, final_path, options)
+    }
+    finish.staging_removed = published.staging_removed
+    finish.rolled_back = published.rolled_back
+    finish.message = published.message.clone()
+    finish.error = published.error.clone()
+    finish.status = match published.status {
+        .Published => .Success
+        .Conflict => .Conflict
+        .Failed => .Failed
+    }
+    finish
+}
+
+test "failed or cancelled fetch removes staging" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("downloads-finish")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let staging = std.path.join(dir.path(), "partial.bin")
+        let final = std.path.join(dir.path(), "final.bin")
+        std.sys.Fs.write(staging.clone(), std.bytes.of_str("partial"))?
+        let report = FetchReport { complete: false, error: .Some(.Cancelled) }
+        let finish = finish_download(staging.clone(), final.clone(), false, report, PublishOptions {})
+        assert finish.status is .Cancelled
+        assert finish.staging_removed
+        assert stat_kind(staging.clone()) is .None
+        assert stat_kind(final.clone()) is .None
+    }
+}
+
+test "staged file publishes and staging disappears" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("downloads-publish")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let staging = std.path.join(dir.path(), "stage.bin")
+        let final = std.path.join(dir.path(), "final.bin")
+        let bytes: Vec<u8> = [1u8, 2, 3, 4]
+        std.sys.Fs.write(staging.clone(), bytes)?
+        let options = PublishOptions { expected_size: .Some(4) }
+        let result = publish_staged_file(staging.clone(), final.clone(), options)
+        assert PublishResult.is_ok(result)
+        assert !stat_kind(staging.clone()).is_some()
+        let out = std.sys.Fs.read(final)?
+        assert out.len() == 4 && out[0] == 1 && out[3] == 4
+    }
+}
+
+test "publish refuses overwriting unless allowed and cleans staging" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("downloads-conflict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let staging = std.path.join(dir.path(), "stage.bin")
+        let final = std.path.join(dir.path(), "final.bin")
+        std.sys.Fs.write(staging.clone(), std.bytes.of_str("new"))?
+        std.sys.Fs.write(final.clone(), std.bytes.of_str("old"))?
+        let result = publish_staged_file(staging.clone(), final.clone(), PublishOptions {})
+        assert result.status is .Conflict
+        assert result.staging_removed
+        let kept = std.sys.Fs.read_text(final.clone())?
+        assert kept == "old"
+
+        let staging2 = std.path.join(dir.path(), "stage2.bin")
+        std.sys.Fs.write(staging2.clone(), std.bytes.of_str("newer"))?
+        let options = PublishOptions { allow_overwrite: true, expected_size: .Some(5) }
+        let replaced = publish_staged_file(staging2.clone(), final.clone(), options)
+        assert PublishResult.is_ok(replaced)
+        let updated = std.sys.Fs.read_text(final)?
+        assert updated == "newer"
+    }
+}
+
+test "publish rejects length mismatch and restores destination on overwrite" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("downloads-verify")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let staging = std.path.join(dir.path(), "stage.bin")
+        let final = std.path.join(dir.path(), "final.bin")
+        std.sys.Fs.write(staging.clone(), std.bytes.of_str("abc"))?
+        let bad = publish_staged_file(staging.clone(), final.clone(), PublishOptions { expected_size: .Some(99) })
+        assert bad.status is .Failed
+        assert bad.staging_removed
+        assert stat_kind(staging.clone()) is .None
+        assert stat_kind(final.clone()) is .None
+
+        let stage_folder = std.path.join(dir.path(), "stage-dir")
+        let final_folder = std.path.join(dir.path(), "final-dir")
+        std.sys.Fs.make_dir_all(stage_folder.clone())?
+        std.sys.Fs.make_dir_all(final_folder.clone())?
+        std.sys.Fs.write(std.path.join(stage_folder.clone(), "new.txt"), std.bytes.of_str("new"))?
+        std.sys.Fs.write(std.path.join(final_folder.clone(), "old.txt"), std.bytes.of_str("old"))?
+        let replaced = publish_staged_folder(stage_folder, final_folder.clone(), PublishOptions { allow_overwrite: true })
+        assert PublishResult.is_ok(replaced)
+        let new_text = std.sys.Fs.read_text(std.path.join(final_folder, "new.txt"))?
+        assert new_text == "new"
+    }
+}

@@ -1,0 +1,875 @@
+//! Pure remote metadata synchronization state machine.
+//!
+//! `SyncEngine` owns the per-drive sync state and nothing else. Callers give it
+//! a bound drive, a clock value and fetched data; it returns `SyncEffect`s that
+//! ask for the next fetch, an atomic projection batch, a projection rebuild or
+//! a backoff wait. It is deliberately a sans-IO feed so it can be tested
+//! without Telegram, SQLite or timers.
+
+namespace tdrive.sync
+
+/// Base delay for transient fetch retries, doubled per attempt.
+const RETRY_BASE_MS: i64 = 500
+/// Maximum delay between transient fetch retries.
+const RETRY_MAX_MS: i64 = 60_000
+/// Number of transient failures before the pass is marked failed.
+const MAX_RETRY_ATTEMPTS: u32 = 6
+/// Default number of messages requested per history page.
+const DEFAULT_PAGE_LIMIT: u32 = 100
+/// Maximum pages held in the in-memory initial-scan spool.
+const DEFAULT_MAX_SPOOL_PAGES: u32 = 2
+
+@derive(Copy, Eq)
+priv enum RebuildResume {
+    Done
+    Difference
+}
+
+priv struct SpoolPage {
+    entries: Vec<SyncEntry> = []
+}
+
+priv struct PageBound {
+    upper: i64 = 0
+}
+
+priv struct PendingApply {
+    batch_id: u64 = 0
+    scan_id: u64 = 0
+    scope: Scope = Scope {}
+    kind: ApplyKind = .Initial
+    through_msg_id: i64 = 0
+    new_pts: i64 = 0
+    added_ids: Vec<i64> = []
+    pending_repair: bool = false
+    is_last_initial: bool = false
+    is_final_difference: bool = false
+}
+
+/// Per-drive synchronization state and scheduling.
+pub struct SyncEngine {
+    bound: bool = false
+    scope: Scope = Scope {}
+    drive_kind: tdrive.core.DriveKind = .Personal
+    phase: Phase = .Idle
+    generation: u64 = 0
+    scan_id: u64 = 0
+    last_now: i64 = 0
+
+    last_synced_msg: i64 = 0
+    pts: i64 = 0
+    initial_sync_done: bool = false
+    personal_backfill_done: bool = false
+    needs_projection_rebuild: bool = false
+    pending_repair: bool = false
+    last_error: str = ""
+
+    retry_attempt: u32 = 0
+    retry_at: i64 = 0
+    retry_phase: Option<Phase> = .None
+    outstanding: Option<FetchRequest> = .None
+
+    page_limit: u32 = DEFAULT_PAGE_LIMIT
+    max_spool_pages: u32 = DEFAULT_MAX_SPOOL_PAGES
+    min_id: i64 = 0
+    cursor: i64 = 0
+    highest_seen: i64 = 0
+    bounds: Vec<PageBound> = []
+    apply_index: i64 = -1
+    spool: Vec<SpoolPage> = []
+
+    pending: Option<PendingApply> = .None
+    next_batch_id: u64 = 1
+    rebuild_resume: RebuildResume = .Done
+
+    live_last_id: i64 = 0
+    first_seen: Map<i64, str> = Map.new()
+    tamper: Vec<TamperEvidence> = []
+}
+
+pub fn SyncEngine.new() -> SyncEngine {
+    SyncEngine {}
+}
+
+/// The scope the engine is currently bound to.
+pub fn SyncEngine.scope(e: SyncEngine) -> Scope {
+    e.scope
+}
+
+/// Bind the engine to one account/drive and load its persisted watermarks.
+/// Rebinding a different scope invalidates every in-flight page and batch.
+pub fn SyncEngine.bind_scope(
+    mut e: SyncEngine,
+    scope: Scope,
+    drive: tdrive.core.Drive,
+    now: i64,
+) -> Vec<SyncEffect> {
+    e.abandon_pending()
+    e.generation += 1
+    let same_scope = e.bound && e.scope == scope
+    if !same_scope {
+        e.first_seen = Map.new()
+        e.tamper = []
+    }
+    e.scope = scope
+    e.bound = true
+    e.drive_kind = drive.kind
+    e.phase = .Idle
+    e.spool = []
+    e.bounds = []
+    e.apply_index = -1
+    e.last_synced_msg = drive.last_synced_msg
+    e.pts = drive.pts
+    e.initial_sync_done = drive.initial_sync_done
+    e.personal_backfill_done = drive.personal_backfill_done
+    e.needs_projection_rebuild = drive.needs_projection_rebuild
+    e.pending_repair = drive.needs_projection_rebuild
+    e.live_last_id = drive.last_synced_msg
+    e.last_error = ""
+    e.retry_attempt = 0
+    e.retry_at = 0
+    e.retry_phase = .None
+    e.outstanding = .None
+    e.rebuild_resume = .Done
+    e.scan_id = e.generation
+    e.last_now = now
+    []
+}
+
+/// Seed one already-projected message so later observations of the same
+/// identity are deduplicated and hash changes are recorded as tamper evidence.
+pub fn SyncEngine.remember_canonical(mut e: SyncEngine, msg_id: i64, raw_hash: str) {
+    if msg_id > 0 {
+        e.first_seen.insert(msg_id, raw_hash.clone())
+    }
+}
+
+/// Start a pass: a full history scan when history authority or repair is
+/// missing, a channel difference when `pts` is usable, otherwise a history
+/// scan from the contiguous watermark.
+pub fn SyncEngine.begin_sync(mut e: SyncEngine, now: i64) -> Vec<SyncEffect> {
+    if !e.bound {
+        e.last_error = "sync: engine is not bound to a drive"
+        return []
+    }
+    e.last_now = now
+    e.last_error = ""
+    e.retry_attempt = 0
+    e.retry_at = 0
+    e.retry_phase = .None
+    e.outstanding = .None
+    e.spool = []
+    e.bounds = []
+    e.apply_index = -1
+    e.abandon_pending()
+    e.generation += 1
+    e.scan_id = e.generation
+    if e.pending_repair || e.needs_projection_rebuild || !e.initial_sync_done {
+        return e.start_history_scan(0)
+    }
+    if e.pts > 0 && e.last_synced_msg > 0 {
+        return e.request_difference()
+    }
+    e.start_history_scan(e.last_synced_msg)
+}
+
+/// Cancel the active scan. In-flight pages and apply results are ignored and
+/// uncommitted first-seen entries are rolled back. Watermarks stay untouched.
+pub fn SyncEngine.cancel(mut e: SyncEngine, now: i64) -> Vec<SyncEffect> {
+    e.last_now = now
+    e.abandon_pending()
+    e.generation += 1
+    e.scan_id = e.generation
+    e.spool = []
+    e.bounds = []
+    e.apply_index = -1
+    e.phase = .Idle
+    e.retry_attempt = 0
+    e.retry_at = 0
+    e.retry_phase = .None
+    e.outstanding = .None
+    []
+}
+
+/// Mark the personal backfill as complete. Only a personal drive can publish
+/// this flag; shared drives and repeated calls are no-ops.
+pub fn SyncEngine.complete_personal_backfill(mut e: SyncEngine, now: i64) -> Vec<SyncEffect> {
+    e.last_now = now
+    if !e.bound || e.drive_kind != .Personal {
+        return []
+    }
+    if e.personal_backfill_done {
+        return []
+    }
+    e.personal_backfill_done = true
+    e.current_persist_effect()
+}
+
+/// Feed the result of one initial-scan page fetch.
+pub fn SyncEngine.on_history_page(
+    mut e: SyncEngine,
+    move page: HistoryPage,
+    now: i64,
+) -> Vec<SyncEffect> {
+    e.last_now = now
+    if !e.bound {
+        return []
+    }
+    if page.scope != e.scope {
+        return [.Rejected(Rejected { scope: page.scope, msg_id: 0, reason: .StaleScope })]
+    }
+    if page.scan_id != e.scan_id {
+        return [.Rejected(Rejected { scope: page.scope, msg_id: 0, reason: .StaleGeneration })]
+    }
+    if e.phase == .Counting {
+        return e.on_counting_page(page, now)
+    }
+    if e.phase == .InitialApplying {
+        return e.on_apply_page(move page, now)
+    }
+    []
+}
+
+/// Feed one channel-difference page.
+pub fn SyncEngine.on_difference_page(
+    mut e: SyncEngine,
+    move page: DifferencePage,
+    now: i64,
+) -> Vec<SyncEffect> {
+    e.last_now = now
+    if !e.bound {
+        return []
+    }
+    if page.scope != e.scope {
+        return [.Rejected(Rejected { scope: page.scope, msg_id: 0, reason: .StaleScope })]
+    }
+    if e.phase != .Difference {
+        return [.Rejected(Rejected { scope: page.scope, msg_id: 0, reason: .NotReady })]
+    }
+    if page.too_long {
+        e.needs_projection_rebuild = true
+        e.pending_repair = true
+        return e.start_history_scan(0)
+    }
+    if page.base_pts != e.pts || (!page.final_page && page.pts <= e.pts) {
+        return e.difference_gap(0, now)
+    } else if e.pending is .Some(_) {
+        return [.Rejected(Rejected { scope: page.scope, msg_id: 0, reason: .Busy })]
+    } else {
+        let is_final = page.final_page
+        let new_pts = page.pts
+        return e.build_apply(
+            move page.entries,
+            .Difference,
+            new_pts,
+            move page.deleted_ids,
+            false,
+            is_final,
+            now,
+        )
+    }
+}
+
+/// Feed one ordered live update for the bound drive.
+pub fn SyncEngine.on_live_update(
+    mut e: SyncEngine,
+    move update: LiveUpdate,
+    now: i64,
+) -> Vec<SyncEffect> {
+    e.last_now = now
+    if !e.bound {
+        return [.Rejected(Rejected { scope: update.scope, msg_id: update.entry.msg_id, reason: .NotReady })]
+    }
+    if update.scope != e.scope {
+        return [.Rejected(Rejected { scope: update.scope, msg_id: update.entry.msg_id, reason: .StaleScope })]
+    }
+    if update.entry.msg_id <= 0 {
+        return [.Rejected(Rejected { scope: e.scope, msg_id: update.entry.msg_id, reason: .OutOfOrder })]
+    }
+    if e.phase != .Idle || e.pending is .Some(_) {
+        return [.Rejected(Rejected { scope: e.scope, msg_id: update.entry.msg_id, reason: .Busy })]
+    }
+    if e.first_seen.lookup(update.entry.msg_id) is .Some(existing) {
+        if existing != update.entry.raw_hash {
+            return e.record_tamper(update.entry.msg_id, existing, update.entry.raw_hash, now)
+        }
+        return [.Rejected(Rejected { scope: e.scope, msg_id: update.entry.msg_id, reason: .Duplicate })]
+    }
+    if update.entry.msg_id <= e.live_last_id || update.entry.msg_id <= e.last_synced_msg {
+        return [.Rejected(Rejected { scope: e.scope, msg_id: update.entry.msg_id, reason: .OutOfOrder })]
+    }
+    let expected = e.live_last_id + 1
+    if e.live_last_id == 0 {
+        if e.last_synced_msg == 0 {
+            if update.entry.msg_id > 1 {
+                return e.live_gap(update.entry.msg_id, now)
+            }
+        }
+    } else if update.entry.msg_id > expected {
+        return e.live_gap(update.entry.msg_id, now)
+    }
+    let msg_id = update.entry.msg_id
+    e.build_apply([update.entry], .Live, 0, [], false, false, now)
+}
+
+/// Feed the sink's result for an emitted apply batch.
+pub fn SyncEngine.on_apply_result(
+    mut e: SyncEngine,
+    result: ApplyResult,
+    now: i64,
+) -> Vec<SyncEffect> {
+    e.last_now = now
+    if !e.bound {
+        return []
+    }
+    if result.scope != e.scope {
+        return [.Rejected(Rejected { scope: result.scope, msg_id: 0, reason: .StaleScope })]
+    }
+    let pending_opt = std.mem.take(mut e.pending)
+    let .Some(pending) = pending_opt else {
+        return []
+    }
+    if result.batch_id != pending.batch_id {
+        e.pending = .Some(pending)
+        return [.Rejected(Rejected { scope: e.scope, msg_id: 0, reason: .StaleGeneration })]
+    }
+    if !result.ok {
+        for id in pending.added_ids {
+            e.first_seen.remove(id)
+        }
+        e.last_error = result.error.message()
+        e.phase = .Failed
+        return []
+    }
+    if pending.through_msg_id > e.last_synced_msg {
+        e.last_synced_msg = pending.through_msg_id
+    }
+    if pending.new_pts > 0 {
+        e.pts = pending.new_pts
+    }
+    e.retry_attempt = 0
+    e.retry_at = 0
+    e.retry_phase = .None
+    e.outstanding = .None
+    let repair = result.overlap || pending.pending_repair || e.needs_projection_rebuild
+    if repair {
+        e.needs_projection_rebuild = true
+        e.pending_repair = true
+    }
+    let effects: Vec<SyncEffect> = []
+    match pending.kind {
+        .Initial => {
+            if pending.is_last_initial {
+                e.initial_sync_done = true
+                e.live_last_id = e.last_synced_msg
+                effects.push(.Persist(e.current_persist()))
+                if e.pending_repair {
+                    e.phase = .Rebuilding
+                    e.rebuild_resume = .Done
+                    effects.push(.Rebuild { scope: e.scope, scan_id: e.scan_id })
+                } else {
+                    e.phase = .Idle
+                }
+            } else {
+                e.apply_index -= 1
+                if e.spool.len() > 0 {
+                    let next = e.dispatch_spooled(now)
+                    for effect in move next {
+                        effects.push(effect)
+                    }
+                } else {
+                    let next = e.request_apply_page()
+                    for effect in move next {
+                        effects.push(effect)
+                    }
+                }
+            }
+        }
+        .Difference => {
+            if repair {
+                e.phase = .Rebuilding
+                e.rebuild_resume = .Difference
+                effects.push(.Rebuild { scope: e.scope, scan_id: e.scan_id })
+            } else if pending.is_final_difference {
+                e.live_last_id = e.last_synced_msg
+                e.phase = .Idle
+                effects.push(.Persist(e.current_persist()))
+            } else {
+                let next = e.request_difference()
+                for effect in move next {
+                    effects.push(effect)
+                }
+            }
+        }
+        .Live => {
+            e.live_last_id = e.last_synced_msg
+            e.phase = .Idle
+            effects.push(.Persist(e.current_persist()))
+        }
+    }
+    effects
+}
+
+/// Feed the result of a projection rebuild.
+pub fn SyncEngine.on_rebuild_result(
+    mut e: SyncEngine,
+    scope: Scope,
+    scan_id: u64,
+    ok: bool,
+    now: i64,
+) -> Vec<SyncEffect> {
+    e.last_now = now
+    if !e.bound || scope != e.scope || scan_id != e.scan_id {
+        return [.Rejected(Rejected { scope: scope, msg_id: 0, reason: .StaleGeneration })]
+    }
+    if !ok {
+        e.last_error = "sync: projection rebuild failed"
+        e.phase = .Failed
+        return []
+    }
+    e.needs_projection_rebuild = false
+    e.pending_repair = false
+    let resume = e.rebuild_resume
+    e.rebuild_resume = .Done
+    if resume == .Difference && e.pts > 0 && e.initial_sync_done && !e.needs_projection_rebuild {
+        return e.request_difference()
+    } else {
+        e.phase = .Idle
+        e.live_last_id = e.last_synced_msg
+        e.current_persist_effect()
+    }
+}
+
+/// Feed a fetch failure. Retryable failures schedule a capped exponential
+/// backoff; non-retryable failures end the pass.
+pub fn SyncEngine.on_fetch_error(
+    mut e: SyncEngine,
+    err: tdrive.core.Error,
+    now: i64,
+) -> Vec<SyncEffect> {
+    e.last_now = now
+    e.last_error = err.message()
+    if err.retryable() && e.retry_attempt < MAX_RETRY_ATTEMPTS {
+        let delay = backoff_delay(e.retry_attempt)
+        e.retry_attempt += 1
+        e.retry_at = now + delay
+        e.retry_phase = .Some(e.phase)
+        e.phase = .WaitingRetry
+        return [.Wait(RetryWait {
+            scope: e.scope,
+            retry_at: e.retry_at,
+            attempt: e.retry_attempt,
+            delay_ms: delay,
+        })]
+    }
+    e.phase = .Failed
+    e.retry_attempt = 0
+    []
+}
+
+/// Advance the clock and emit the pending fetch once a backoff expires.
+pub fn SyncEngine.tick(mut e: SyncEngine, now: i64) -> Vec<SyncEffect> {
+    e.last_now = now
+    if e.phase != .WaitingRetry || now < e.retry_at {
+        return []
+    }
+    let next_phase = e.retry_phase ?? .Idle
+    e.phase = next_phase
+    e.retry_phase = .None
+    let request = e.outstanding.clone()
+    if request is .Some(req) {
+        return [.Fetch(req)]
+    }
+    []
+}
+
+/// Current sync status for the bound drive.
+pub fn SyncEngine.status(e: SyncEngine) -> tdrive.core.SyncStatus {
+    tdrive.core.SyncStatus {
+        drive_id: e.scope.drive_id,
+        syncing: e.phase is .Counting | .InitialApplying | .Difference | .Rebuilding,
+        last_synced_msg: e.last_synced_msg,
+        pts: e.pts,
+        pending_ops: e.pending_ops(),
+        last_error: e.last_error.clone(),
+    }
+}
+
+/// The engine's current phase.
+pub fn SyncEngine.phase(e: SyncEngine) -> Phase {
+    e.phase
+}
+
+/// Whether a complete initial history scan has committed.
+pub fn SyncEngine.initial_sync_done(e: SyncEngine) -> bool {
+    e.initial_sync_done
+}
+
+/// Whether the personal backfill flag is set.
+pub fn SyncEngine.personal_backfill_done(e: SyncEngine) -> bool {
+    e.personal_backfill_done
+}
+
+/// Whether a local overlap or incomplete history still needs a rebuild.
+pub fn SyncEngine.needs_projection_rebuild(e: SyncEngine) -> bool {
+    e.needs_projection_rebuild
+}
+
+/// Number of entries currently parked in the initial-scan spool.
+pub fn SyncEngine.spool_len(e: SyncEngine) -> u64 {
+    let total: u64 = 0
+    for page in e.spool {
+        total += page.entries.len()
+    }
+    total
+}
+
+/// All tamper evidence collected so far.
+pub fn SyncEngine.tamper_evidence(e: SyncEngine) -> Vec<TamperEvidence> {
+    e.tamper.clone()
+}
+
+/// The persisted fields the engine currently believes.
+pub fn SyncEngine.persist_state(e: SyncEngine) -> PersistState {
+    e.current_persist()
+}
+
+priv fn SyncEngine.pending_ops(e: SyncEngine) -> u64 {
+    let total: u64 = 0
+    if e.pending is .Some(pending) {
+        total += pending.added_ids.len()
+    }
+    for page in e.spool {
+        total += page.entries.len()
+    }
+    total
+}
+
+priv fn SyncEngine.current_persist(e: SyncEngine) -> PersistState {
+    PersistState {
+        scope: e.scope,
+        last_synced_msg: e.last_synced_msg,
+        pts: e.pts,
+        initial_sync_done: e.initial_sync_done,
+        personal_backfill_done: e.personal_backfill_done,
+        needs_projection_rebuild: e.needs_projection_rebuild,
+    }
+}
+
+priv fn SyncEngine.current_persist_effect(e: SyncEngine) -> Vec<SyncEffect> {
+    [.Persist(e.current_persist())]
+}
+
+priv fn SyncEngine.abandon_pending(mut e: SyncEngine) {
+    let pending_opt = std.mem.take(mut e.pending)
+    if pending_opt is .Some(pending) {
+        for id in pending.added_ids {
+            e.first_seen.remove(id)
+        }
+    }
+}
+
+priv fn SyncEngine.start_history_scan(mut e: SyncEngine, min_id: i64) -> Vec<SyncEffect> {
+    e.phase = .Counting
+    e.min_id = min_id
+    e.cursor = 0
+    e.highest_seen = min_id
+    e.bounds = []
+    e.spool = []
+    e.apply_index = -1
+    let req = FetchRequest {
+        scan_id: e.scan_id,
+        scope: e.scope,
+        kind: .History,
+        cursor: 0,
+        min_id: min_id,
+        pts: 0,
+        limit: e.page_limit,
+    }
+    e.outstanding = .Some(req.clone())
+    [.Fetch(req)]
+}
+
+priv fn SyncEngine.request_difference(mut e: SyncEngine) -> Vec<SyncEffect> {
+    e.phase = .Difference
+    let req = FetchRequest {
+        scan_id: e.scan_id,
+        scope: e.scope,
+        kind: .Difference,
+        cursor: 0,
+        min_id: 0,
+        pts: e.pts,
+        limit: e.page_limit,
+    }
+    e.outstanding = .Some(req.clone())
+    [.Fetch(req)]
+}
+
+priv fn SyncEngine.request_apply_page(mut e: SyncEngine) -> Vec<SyncEffect> {
+    let index = e.apply_index.to_u64()
+    let bound = e.bounds[index].upper
+    let req = FetchRequest {
+        scan_id: e.scan_id,
+        scope: e.scope,
+        kind: .History,
+        cursor: bound,
+        min_id: e.min_id,
+        pts: 0,
+        limit: e.page_limit,
+    }
+    e.outstanding = .Some(req.clone())
+    [.Fetch(req)]
+}
+
+priv fn SyncEngine.on_counting_page(mut e: SyncEngine, page: HistoryPage, now: i64) -> Vec<SyncEffect> {
+    if page.entries.len() == 0 {
+        if e.bounds.len() == 0 {
+            e.phase = .Idle
+            if !e.initial_sync_done {
+                e.initial_sync_done = true
+            }
+            e.live_last_id = e.last_synced_msg
+            let effects: Vec<SyncEffect> = []
+            effects.push(.Persist(e.current_persist()))
+            if e.pending_repair || e.needs_projection_rebuild {
+                e.phase = .Rebuilding
+                e.rebuild_resume = .Done
+                effects.push(.Rebuild { scope: e.scope, scan_id: e.scan_id })
+            }
+            return effects
+        }
+        e.spool = []
+        e.apply_index = e.bounds.len().to_i64() - 1
+        e.phase = .InitialApplying
+        return e.request_apply_page()
+    }
+    let lowest = page.entries[0].msg_id
+    let highest = lowest
+    for entry in page.entries {
+        if entry.msg_id < lowest {
+            lowest = entry.msg_id
+        }
+        if entry.msg_id > highest {
+            highest = entry.msg_id
+        }
+    }
+    if e.cursor != 0 && lowest >= e.cursor {
+        return e.protocol_failure("sync: history pagination made no progress", now)
+    }
+    let upper = if e.cursor == 0 { highest + 1 } else { e.cursor }
+    e.bounds.push(PageBound { upper: upper })
+    if highest > e.highest_seen {
+        e.highest_seen = highest
+    }
+    e.cursor = lowest
+    let req = FetchRequest {
+        scan_id: e.scan_id,
+        scope: e.scope,
+        kind: .History,
+        cursor: lowest,
+        min_id: e.min_id,
+        pts: 0,
+        limit: e.page_limit,
+    }
+    e.outstanding = .Some(req.clone())
+    [.Fetch(req)]
+}
+
+priv fn SyncEngine.on_apply_page(mut e: SyncEngine, move page: HistoryPage, now: i64) -> Vec<SyncEffect> {
+    if e.spool.len() >= e.max_spool_pages.to_u64() {
+        return e.protocol_failure("sync: initial-scan spool overflow", now)
+    }
+    e.spool.push(SpoolPage { entries: page.entries })
+    if e.pending is .Some(_) {
+        return []
+    }
+    e.dispatch_spooled(now)
+}
+
+priv fn SyncEngine.dispatch_spooled(mut e: SyncEngine, now: i64) -> Vec<SyncEffect> {
+    if e.spool.len() == 0 || e.pending is .Some(_) {
+        return []
+    }
+    let page = e.spool.remove(0) ?? SpoolPage {}
+    let last_page = e.apply_index == 0
+    e.build_apply(move page.entries, .Initial, 0, [], last_page, false, now)
+}
+
+priv fn SyncEngine.build_apply(
+    mut e: SyncEngine,
+    move entries: Vec<SyncEntry>,
+    kind: ApplyKind,
+    new_pts: i64,
+    move deletions: Vec<i64>,
+    is_last_initial: bool,
+    is_final_difference: bool,
+    now: i64,
+) -> Vec<SyncEffect> {
+    entries.sort_by { a, b => a.msg_id.cmp(b.msg_id) }
+    let accepted: Vec<SyncEntry> = []
+    let added_ids: Vec<i64> = []
+    let tamper_effects: Vec<SyncEffect> = []
+    let overlap = false
+    let through = e.last_synced_msg
+    for entry in move entries {
+        if entry.msg_id <= 0 {
+            continue
+        }
+        if kind == .Difference && entry.msg_id <= e.last_synced_msg {
+            continue
+        }
+        if entry.msg_id > through {
+            through = entry.msg_id
+        }
+        if e.first_seen.lookup(entry.msg_id) is .Some(existing) {
+            if existing != entry.raw_hash {
+                let evidence = TamperEvidence {
+                    scope: e.scope,
+                    msg_id: entry.msg_id,
+                    existing_hash: existing,
+                    observed_hash: entry.raw_hash.clone(),
+                    detected_at: now,
+                }
+                e.tamper.push(evidence.clone())
+                tamper_effects.push(.Tamper(evidence))
+            } else if kind == .Difference {
+                overlap = true
+            }
+            continue
+        }
+        e.first_seen.insert(entry.msg_id, entry.raw_hash.clone())
+        added_ids.push(entry.msg_id)
+        accepted.push(entry)
+    }
+    let batch_id = e.next_batch_id
+    e.next_batch_id += 1
+    let repair = overlap || e.needs_projection_rebuild
+    let persist = PersistState {
+        scope: e.scope,
+        last_synced_msg: through,
+        pts: if new_pts > 0 { new_pts } else { e.pts },
+        initial_sync_done: e.initial_sync_done || (kind == .Initial && is_last_initial),
+        personal_backfill_done: e.personal_backfill_done,
+        needs_projection_rebuild: repair,
+    }
+    let batch = ApplyBatch {
+        batch_id: batch_id,
+        scan_id: e.scan_id,
+        scope: e.scope,
+        kind: kind,
+        entries: accepted,
+        deleted_ids: deletions,
+        through_msg_id: through,
+        new_pts: new_pts,
+        pending_repair: overlap,
+        persist: persist,
+    }
+    e.pending = .Some(PendingApply {
+        batch_id: batch_id,
+        scan_id: e.scan_id,
+        scope: e.scope,
+        kind: kind,
+        through_msg_id: through,
+        new_pts: new_pts,
+        added_ids: added_ids,
+        pending_repair: overlap,
+        is_last_initial: is_last_initial,
+        is_final_difference: is_final_difference,
+    })
+    let effects: Vec<SyncEffect> = []
+    effects.push(.Apply(batch))
+    for evidence in move tamper_effects {
+        effects.push(evidence)
+    }
+    effects
+}
+
+priv fn SyncEngine.record_tamper(
+    mut e: SyncEngine,
+    msg_id: i64,
+    existing_hash: str,
+    observed_hash: str,
+    now: i64,
+) -> Vec<SyncEffect> {
+    let evidence = TamperEvidence {
+        scope: e.scope,
+        msg_id: msg_id,
+        existing_hash: existing_hash.clone(),
+        observed_hash: observed_hash.clone(),
+        detected_at: now,
+    }
+    e.tamper.push(evidence.clone())
+    [
+        .Tamper(evidence),
+        .Rejected(Rejected { scope: e.scope, msg_id: msg_id, reason: .Duplicate }),
+    ]
+}
+
+priv fn SyncEngine.live_gap(mut e: SyncEngine, msg_id: i64, now: i64) -> Vec<SyncEffect> {
+    e.last_error = "sync: live update gap; resyncing"
+    e.abandon_pending()
+    e.generation += 1
+    e.scan_id = e.generation
+    e.spool = []
+    e.bounds = []
+    let effects: Vec<SyncEffect> = []
+    effects.push(.Rejected(Rejected { scope: e.scope, msg_id: msg_id, reason: .Gap }))
+    if e.pts > 0 && e.initial_sync_done && !e.pending_repair && !e.needs_projection_rebuild {
+        let resync = e.request_difference()
+        for effect in move resync {
+            effects.push(effect)
+        }
+    } else {
+        let min_id = if e.initial_sync_done { e.last_synced_msg } else { 0 }
+        let resync = e.start_history_scan(min_id)
+        for effect in move resync {
+            effects.push(effect)
+        }
+    }
+    effects
+}
+
+priv fn SyncEngine.difference_gap(mut e: SyncEngine, msg_id: i64, now: i64) -> Vec<SyncEffect> {
+    e.last_error = "sync: channel difference gap; rescanning history"
+    e.abandon_pending()
+    e.generation += 1
+    e.scan_id = e.generation
+    e.spool = []
+    e.bounds = []
+    e.pts = 0
+    let effects: Vec<SyncEffect> = []
+    effects.push(.Rejected(Rejected { scope: e.scope, msg_id: msg_id, reason: .Gap }))
+    effects.push(.Persist(e.current_persist()))
+    let min_id = if e.initial_sync_done { e.last_synced_msg } else { 0 }
+    let resync = e.start_history_scan(min_id)
+    for effect in move resync {
+        effects.push(effect)
+    }
+    effects
+}
+
+priv fn SyncEngine.protocol_failure(mut e: SyncEngine, message: str, now: i64) -> Vec<SyncEffect> {
+    e.last_now = now
+    e.last_error = message.clone()
+    e.phase = .Failed
+    e.pending_repair = true
+    e.needs_projection_rebuild = true
+    []
+}
+
+priv fn backoff_delay(attempt: u32) -> i64 {
+    let delay: i64 = RETRY_BASE_MS
+    let i: u32 = 0
+    while i < attempt {
+        if delay >= RETRY_MAX_MS / 2 {
+            return RETRY_MAX_MS
+        }
+        delay *= 2
+        i += 1
+    }
+    if delay > RETRY_MAX_MS {
+        RETRY_MAX_MS
+    } else {
+        delay
+    }
+}

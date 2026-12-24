@@ -1,0 +1,147 @@
+//! Portable name canonicalization and object identifier parsing.
+//!
+//! The Go projector stores a deterministic sibling name key so macOS, Windows
+//! and Linux converge on one namespace. Blood keeps the same rules with ASCII
+//! case folding; full Unicode folding stays a caller concern when a name has to
+//! cross a platform boundary.
+
+namespace tdrive.projection
+
+pub const MAX_NAME_BYTES: u64 = 240
+
+pub struct Rejection {
+    pub code: str = ""
+    pub message: str = ""
+}
+
+priv fn reject(code: str, message: str) -> Rejection {
+    Rejection { code: code.clone(), message: message.clone() }
+}
+
+pub fn Rejection.reason(r: Rejection) -> str {
+    if r.message.is_empty() {
+        r.code.clone()
+    } else {
+        "${r.code}: ${r.message}"
+    }
+}
+
+pub fn is_folder_id(value: str) -> bool {
+    value.starts_with("d:") && value.len() > 2
+}
+
+pub fn is_file_id(value: str) -> bool {
+    value.starts_with("f:") && value.len() > 2
+}
+
+pub fn parse_file_msg_id(value: str) -> i64 fails { Rejection } {
+    if !is_file_id(value) {
+        fail reject("invalid_input", "not a file id")
+    }
+    let raw: view str = value[2..value.len()]
+    if raw.is_empty() {
+        fail reject("invalid_input", "empty file id")
+    }
+    let parsed: i64 = 0
+    for ch in raw.chars() {
+        if ch < '0' || ch > '9' {
+            fail reject("invalid_input", "file id has a non-digit")
+        }
+        if parsed > 922_337_203_685_477_580 {
+            fail reject("invalid_input", "file id out of range")
+        }
+        parsed = parsed * 10 + (ch - '0').to_i64()
+    }
+    if parsed <= 0 {
+        fail reject("invalid_input", "file id must be positive")
+    }
+    parsed
+}
+
+priv fn is_reserved_windows_base(value: str) -> bool {
+    if value == "con" || value == "prn" || value == "aux" || value == "nul" || value == "clock$" {
+        return true
+    }
+    if value.starts_with("com") || value.starts_with("lpt") {
+        if value.len() == 4 {
+            let slot = value.byte(3)
+            if slot >= '1' && slot <= '9' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_forbidden_code_point(code: u32) -> bool {
+    if code < 32 || code == 127 {
+        return true
+    }
+    if code == 0x061c {
+        return true
+    }
+    if code == 0x200e || code == 0x200f {
+        return true
+    }
+    if code >= 0x202a && code <= 0x202e {
+        return true
+    }
+    if code >= 0x2066 && code <= 0x2069 {
+        return true
+    }
+    code == '<' || code == '>' || code == ':' || code == '"' || code == '/' ||
+        code == '\\' || code == '|' || code == '?' || code == '*'
+}
+
+/// Validates one filename component and derives its deterministic sibling key.
+/// The key folds ASCII case and rejects reserved, control and path-separator
+/// characters before any namespace mutation happens.
+pub fn canonical_name_key(name: str) -> str fails { tdrive.core.Error } {
+    if name.is_empty() || name == "." || name == ".." {
+        fail tdrive.core.Error.InvalidInput("empty or reserved name")
+    }
+    if name.len() > MAX_NAME_BYTES {
+        fail tdrive.core.Error.InvalidInput("name exceeds the portable length")
+    }
+    let last = name.byte(name.len() - 1)
+    if last == ' ' || last == '.' {
+        fail tdrive.core.Error.InvalidInput("trailing space or period")
+    }
+    for ch in name.chars() {
+        if is_forbidden_code_point(ch) {
+            fail tdrive.core.Error.InvalidInput("forbidden character in name")
+        }
+    }
+    let lowered = std.text.ascii_lower_str(name)
+    let dot_at: u64 = lowered.find(".") catch { _ => lowered.len() }
+    let base: view str = lowered[0..dot_at]
+    if is_reserved_windows_base(base) {
+        fail tdrive.core.Error.InvalidInput("reserved Windows device name")
+    }
+    lowered
+}
+
+test "canonical name folds ASCII case" {
+    let first = canonical_name_key("Photo.JPG")?
+    let second = canonical_name_key("photo.jpg")?
+    assert first == "photo.jpg"
+    assert first == second
+}
+
+test "canonical name rejects unsafe components" {
+    let bad = ["", ".", "..", "a ", "a.", "a/b", "a\\b", "CON", "lpt1.txt", "bad\nname"]
+    for name in bad {
+        let refused = canonical_name_key(name) catch { _ => "refused" }
+        assert refused == "refused"
+    }
+    let ok = canonical_name_key("Family photo (1).jpg")?
+    assert ok == "family photo (1).jpg"
+}
+
+test "file id parsing" {
+    assert parse_file_msg_id("f:42")? == 42
+    let bad = parse_file_msg_id("d:42") catch { _ => -1 }
+    assert bad == -1
+    let zero = parse_file_msg_id("f:0") catch { _ => -1 }
+    assert zero == -1
+}

@@ -1,0 +1,198 @@
+//! Bounded image lease lifecycle. A lease pins one cache key until the viewer
+//! releases it, it expires, or the session revokes it.
+
+namespace tdrive.media
+
+pub const MAX_IMAGE_LEASES: u64 = 8
+pub const DEFAULT_LEASE_TTL_SECS: u64 = 7200
+
+pub struct ImageLease {
+    pub id: str = ""
+    pub cache_key: str = ""
+    pub revision: i64 = 0
+    pub pinned: bool = false
+    pub acquired_at: u64 = 0
+    pub expires_at: u64 = 0
+}
+
+pub struct ImageLeaseBook {
+    priv leases: Vec<ImageLease> = []
+    pub max_leases: u64 = MAX_IMAGE_LEASES
+}
+
+pub fn ImageLeaseBook.new(max_leases: u64) -> ImageLeaseBook {
+    let limit = if max_leases == 0 { MAX_IMAGE_LEASES } else { max_leases }
+    ImageLeaseBook { max_leases: limit }
+}
+
+priv fn lease_limit(book: ImageLeaseBook) -> u64 {
+    if book.max_leases == 0 { MAX_IMAGE_LEASES } else { book.max_leases }
+}
+
+priv fn lease_saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn lease_find(book: ImageLeaseBook, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < book.leases.len() {
+        if tokens_equal(book.leases[i].id, id) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Acquires a lease for a downloaded image and pins its cache key. Caller
+/// supplied random bytes become the lease capability, so acquisition never
+/// reaches for an implicit RNG.
+pub fn ImageLeaseBook.acquire(mut book: ImageLeaseBook, random: [u8], cache_key: str, revision: i64, now: u64, ttl: u64) -> ImageLease fails { tdrive.core.Error } {
+    if cache_key.is_empty() {
+        fail tdrive.core.Error.InvalidInput("image lease needs a cache key")
+    }
+    if revision < 0 {
+        fail tdrive.core.Error.InvalidInput("image lease revision must be non-negative")
+    }
+    let _ = book.expire(now)
+    if book.leases.len() >= lease_limit(book) {
+        fail tdrive.core.Error.Unavailable("image lease budget reached")
+    }
+    let id = token_from_bytes(random)?
+    if lease_find(book, id) is .Some(_) {
+        fail tdrive.core.Error.Conflict("image lease id already active")
+    }
+    let effective_ttl = if ttl == 0 { DEFAULT_LEASE_TTL_SECS } else { ttl }
+    let lease = ImageLease {
+        id: id
+        cache_key: cache_key.clone()
+        revision: revision
+        pinned: true
+        acquired_at: now
+        expires_at: lease_saturating_add(now, effective_ttl)
+    }
+    book.leases.push(lease.clone())
+    lease
+}
+
+/// Releases one lease and unpins its cache key.
+pub fn ImageLeaseBook.release(mut book: ImageLeaseBook, id: str) -> bool {
+    let before = book.leases.len()
+    book.leases.retain { lease => !tokens_equal(lease.id, id) }
+    book.leases.len() != before
+}
+
+pub fn ImageLeaseBook.revoke(mut book: ImageLeaseBook, id: str) -> bool {
+    book.release(id)
+}
+
+/// Drops every active lease and returns them so the caller can evict the
+/// corresponding cache entries.
+pub fn ImageLeaseBook.revoke_all(mut book: ImageLeaseBook) -> Vec<ImageLease> {
+    let removed: Vec<ImageLease> = []
+    for lease in book.leases {
+        removed.push(lease.clone())
+    }
+    book.leases.clear()
+    removed
+}
+
+/// Removes expired leases and returns them for cache eviction.
+pub fn ImageLeaseBook.expire(mut book: ImageLeaseBook, now: u64) -> Vec<ImageLease> {
+    let expired: Vec<ImageLease> = []
+    let kept: Vec<ImageLease> = []
+    for lease in book.leases {
+        if lease.expires_at <= now {
+            expired.push(lease.clone())
+        } else {
+            kept.push(lease.clone())
+        }
+    }
+    book.leases = kept
+    expired
+}
+
+pub fn ImageLeaseBook.touch(mut book: ImageLeaseBook, id: str, now: u64, ttl: u64) -> bool {
+    let .Some(index) = lease_find(book, id) else {
+        return false
+    }
+    let effective_ttl = if ttl == 0 { DEFAULT_LEASE_TTL_SECS } else { ttl }
+    book.leases[index].expires_at = lease_saturating_add(now, effective_ttl)
+    true
+}
+
+pub fn ImageLeaseBook.is_pinned_at(book: ImageLeaseBook, cache_key: str, now: u64) -> bool {
+    for lease in book.leases {
+        if lease.pinned && lease.expires_at > now && lease.cache_key == cache_key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ImageLeaseBook.count(book: ImageLeaseBook) -> u64 {
+    book.leases.len()
+}
+
+test "leases pin, release and bound the cache" {
+    let book = ImageLeaseBook.new(2)
+    let random_a: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let random_b: Vec<u8> = [2u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let random_c: Vec<u8> = [3u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let first = book.acquire(random_a, "thumb:1", 1, 100, 60)?
+    let second = book.acquire(random_b, "thumb:2", 1, 100, 60)?
+    assert first.pinned && second.pinned
+    assert book.count() == 2
+    assert book.is_pinned_at("thumb:1", 101)
+    assert book.is_pinned_at("thumb:2", 101)
+    let over = book.acquire(random_c, "thumb:3", 1, 100, 60) catch {
+        _ => ImageLease { id: "over" }
+    }
+    assert over.id == "over"
+    assert book.release(first.id)
+    assert !book.is_pinned_at("thumb:1", 101)
+    assert book.count() == 1
+    let third = book.acquire(random_c, "thumb:3", 1, 100, 60)?
+    assert third.id.len() == 32
+    assert book.count() == 2
+}
+
+test "lease expiry and revocation release pinned keys" {
+    let book = ImageLeaseBook.new(8)
+    let random_a: Vec<u8> = [5u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let random_b: Vec<u8> = [6u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let short = book.acquire(random_a, "thumb:a", 1, 100, 30)?
+    let expiring = book.expire(130)
+    assert expiring.len() == 1
+    assert expiring[0].id == short.id
+    assert !book.is_pinned_at("thumb:a", 130)
+    let live = book.acquire(random_b, "thumb:b", 2, 100, 300)?
+    assert book.is_pinned_at("thumb:b", 130)
+    let revoked = book.revoke_all()
+    assert revoked.len() == 1
+    assert revoked[0].id == live.id
+    assert book.count() == 0
+    assert !book.is_pinned_at("thumb:b", 130)
+}
+
+test "lease acquisition rejects bad identity and expiry reuses a slot" {
+    let book = ImageLeaseBook.new(1)
+    let random_a: Vec<u8> = [7u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let random_b: Vec<u8> = [8u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let empty_key = book.acquire(random_a, "", 1, 0, 30) catch {
+        _ => ImageLease { id: "empty" }
+    }
+    assert empty_key.id == "empty"
+    let negative_revision = book.acquire(random_a, "thumb:1", -1, 0, 30) catch {
+        _ => ImageLease { id: "negative" }
+    }
+    assert negative_revision.id == "negative"
+    let _ = book.acquire(random_a, "thumb:1", 1, 0, 10)?
+    // The previous lease expires, freeing the slot for a new acquisition.
+    let next = book.acquire(random_b, "thumb:2", 1, 20, 10)?
+    assert next.cache_key == "thumb:2"
+    assert book.count() == 1
+    assert book.touch(next.id, 25, 10)
+    assert book.is_pinned_at("thumb:2", 34)
+    assert !book.is_pinned_at("thumb:2", 35)
+}

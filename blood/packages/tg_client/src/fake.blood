@@ -1,0 +1,510 @@
+//! In-memory Telegram backend for tests and offline integration.
+//!
+//! The handler mirrors the Go fake's observable contracts: idempotent sends
+//! keyed by random ID, newest-first history, pts differences, removable
+//! message bodies, injectable failures and invite approval state.
+
+namespace tdrive.tg_client
+
+pub struct FakeDocument {
+    pub msg_id: i64 = 0
+    pub size: u64 = 0
+    pub body: Vec<u8> = []
+    pub document_id: i64 = 0
+    pub access_hash: i64 = 0
+}
+
+pub struct FakeControl {
+    pub peer: Peer = Peer {}
+    pub random_id: i64 = 0
+    pub text: str = ""
+    pub silent: bool = false
+    pub msg_id: i64 = 0
+}
+
+pub struct FakeMediaResend {
+    pub peer: Peer = Peer {}
+    pub random_id: i64 = 0
+    pub caption: str = ""
+    pub msg_id: i64 = 0
+}
+
+pub struct FakeUpload {
+    pub peer: Peer = Peer {}
+    pub random_id: i64 = 0
+    pub upload_uuid: str = ""
+    pub part_index: u32 = 0
+    pub offset: u64 = 0
+    pub size: u64 = 0
+    pub msg_id: i64 = 0
+}
+
+pub struct FakeBackend {
+    pub account_id: i64 = 777
+    pub authorized: bool = true
+    pub password_required: bool = false
+    pub phone_code_hash: str = "phone-hash"
+    pub expected_code: str = "12345"
+    pub expected_password: str = "hunter2"
+    pub password_hint: str = "pet name"
+    pub next_msg_id: i64 = 100
+    pub next_channel_id: i64 = 1000
+    pub pts: i64 = 1
+    pub channels: Vec<ChannelInfo> = []
+    pub history: Vec<HistoryMessage> = []
+    pub documents: Vec<FakeDocument> = []
+    pub updates: Vec<UpdateBatch> = []
+    pub join_requests: Vec<tdrive.core.JoinRequest> = []
+    pub pending_join: bool = false
+    pub joined_channels: Vec<Peer> = []
+    pub deleted: Vec<i64> = []
+    pub sent_controls: Vec<FakeControl> = []
+    pub sent_media: Vec<FakeMediaResend> = []
+    pub uploaded: Vec<FakeUpload> = []
+    pub requests_seen: Vec<Request> = []
+    pub failures: Vec<TgError> = []
+    pub difference: ChannelDifference = ChannelDifference {}
+    pub has_difference: bool = false
+    pub invite_info: InviteInfo = InviteInfo {}
+    pub has_invite_info: bool = false
+}
+
+pub fn FakeBackend.new() -> FakeBackend {
+    FakeBackend {}
+}
+
+pub fn FakeBackend.inject(mut recv: FakeBackend, error: TgError) {
+    recv.failures.push(error.clone())
+}
+
+priv fn fake_take_failure(mut backend: FakeBackend) -> Option<TgError> {
+    if backend.failures.len() == 0 {
+        return .None
+    }
+    let at = backend.failures.len() - 1
+    let error = backend.failures[at].clone()
+    backend.failures.truncate(at)
+    .Some(error)
+}
+
+priv fn fake_self_user(backend: FakeBackend) -> tdrive.core.User {
+    tdrive.core.User { id: backend.account_id, display_name: "Fake User", username: "fake" }
+}
+
+priv fn fake_sort_history_desc(messages: Vec<HistoryMessage>) -> Vec<HistoryMessage> {
+    let used: Vec<bool> = []
+    for _ in messages {
+        used.push(false)
+    }
+    let ordered: Vec<HistoryMessage> = []
+    for _ in messages {
+        let best: i64 = -1
+        for index in 0..messages.len() {
+            if !used[index] {
+                if best < 0 || messages[index].msg_id > messages[best.to_u64()].msg_id {
+                    best = index.to_i64()
+                }
+            }
+        }
+        if best >= 0 {
+            let at = best.to_u64()
+            used[at] = true
+            ordered.push(messages[at].clone())
+        }
+    }
+    ordered
+}
+
+priv fn fake_find_channel(backend: FakeBackend, channel_id: i64) -> Option<ChannelInfo> {
+    for channel in backend.channels {
+        if channel.id == channel_id {
+            return .Some(channel.clone())
+        }
+    }
+    .None
+}
+
+priv fn fake_remove_channel(mut backend: FakeBackend, channel_id: i64) -> bool {
+    let kept: Vec<ChannelInfo> = []
+    let removed = false
+    for channel in backend.channels {
+        if channel.id == channel_id {
+            removed = true
+        } else {
+            kept.push(channel.clone())
+        }
+    }
+    backend.channels = kept
+    removed
+}
+
+pub fn FakeBackend.handle(mut recv: FakeBackend, request: Request) -> Response fails { TgError } {
+    recv.requests_seen.push(request.clone())
+    if fake_take_failure(mut recv) is .Some(error) {
+        fail error
+    }
+    match request {
+        .SendCode { phone } => {
+            if recv.authorized {
+                .CodeSent { phone_code_hash: recv.phone_code_hash.clone(), already_authorized: true }
+            } else {
+                .CodeSent { phone_code_hash: recv.phone_code_hash.clone(), already_authorized: false }
+            }
+        }
+        .SignIn { code, .. } => {
+            if recv.authorized {
+                return .Authorized { user: fake_self_user(recv) }
+            }
+            if code != recv.expected_code {
+                fail invalid_input("PHONE_CODE_INVALID")
+            }
+            if recv.password_required {
+                fail .PasswordRequired { hint: recv.password_hint.clone() }
+            }
+            recv.authorized = true
+            .Authorized { user: fake_self_user(recv) }
+        }
+        .SignInPassword { password } => {
+            if password != recv.expected_password {
+                fail .Core(.WrongPassword)
+            }
+            recv.authorized = true
+            .Authorized { user: fake_self_user(recv) }
+        }
+        .RestoreSession => .SessionStatus {
+            authorized: recv.authorized,
+            user: fake_self_user(recv),
+        }
+        .WhoAmI => {
+            if !recv.authorized {
+                fail .Core(.Unauthorized)
+            }
+            .User { user: fake_self_user(recv) }
+        }
+        .ListChannels { .. } => .Channels { channels: recv.channels.clone() },
+        .LookupPersonalDrive => {
+            let ranked = rank_personal_drives(recv.channels.clone())
+            if ranked.len() == 0 {
+                .Done
+            } else {
+                .Channel { channel: ranked[0].channel.clone() }
+            }
+        }
+        .CreatePersonalDrive { title, about } => {
+            let id = recv.next_channel_id
+            recv.next_channel_id += 1
+            let channel = ChannelInfo {
+                id: id,
+                access_hash: id * 2,
+                title: title.clone(),
+                username: "",
+                kind: .Channel,
+                drive_kind: .Personal,
+                joined: true,
+            }
+            recv.channels.push(channel.clone())
+            .Channel { channel: channel }
+        }
+        .GetHistory { peer, min_id, offset_id, limit } => {
+            let selected: Vec<HistoryMessage> = []
+            for message in recv.history {
+                let same_channel = message.channel_id == 0 || message.channel_id == peer.channel_id
+                let above_min = min_id == 0 || message.msg_id > min_id
+                let below_offset = offset_id == 0 || message.msg_id < offset_id
+                if same_channel && message.peer_kind == peer.kind && above_min && below_offset {
+                    selected.push(message.clone())
+                }
+            }
+            let ordered = fake_sort_history_desc(selected)
+            let page = min_u64(ordered.len(), limit.to_u64())
+            let out: Vec<HistoryMessage> = []
+            for index in 0..page {
+                out.push(ordered[index].clone())
+            }
+            .History { messages: out }
+        }
+        .GetChannelDifference { peer, pts, .. } => {
+            if recv.has_difference {
+                // The explicit fixture path is used by tests that seed one page.
+                return .Difference { difference: recv.difference.clone() }
+            }
+            let out = ChannelDifference { pts: recv.pts, final: true }
+            for batch in recv.updates {
+                let same_account = batch.account_id == 0 || batch.account_id == recv.account_id
+                let same_channel = batch.channel_id == 0 || batch.channel_id == peer.channel_id
+                if same_account && same_channel && batch.cursor > pts {
+                    out = ChannelDifference { pts: batch.cursor, final: !batch.has_more }
+                    for event in batch.events {
+                        match event.kind {
+                            .NewMessage | .EditedMessage => {
+                                for id in event.msg_ids {
+                                    out.new_messages.push(HistoryMessage {
+                                        channel_id: peer.channel_id,
+                                        msg_id: id,
+                                        peer_kind: peer.kind,
+                                        text: "",
+                                    })
+                                }
+                            }
+                            .DeletedMessages => {
+                                for id in event.msg_ids {
+                                    out.deleted_ids.push(id)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    break
+                }
+            }
+            .Difference { difference: out }
+        }
+        .GetChannelPts { .. } => .Pts { pts: recv.pts },
+        .GetChannelMetadata { peer } => match fake_find_channel(recv, peer.channel_id) {
+            .Some(channel) => .Channel { channel: channel },
+            .None => fail not_found(),
+        },
+        .UploadPart { peer, random_id, upload_uuid, part_index, offset, bytes, .. } => {
+            for existing in recv.uploaded {
+                if existing.peer.channel_id == peer.channel_id &&
+                    existing.random_id == random_id &&
+                    existing.part_index == part_index {
+                    return .UploadedPart {
+                        msg_id: existing.msg_id,
+                        size: existing.size,
+                        document_id: existing.msg_id,
+                        access_hash: random_id,
+                    }
+                }
+            }
+            let msg_id = recv.next_msg_id
+            recv.next_msg_id += 1
+            let size = bytes.len()
+            recv.uploaded.push(FakeUpload {
+                peer: peer,
+                random_id: random_id,
+                upload_uuid: upload_uuid.clone(),
+                part_index: part_index,
+                offset: offset,
+                size: size,
+                msg_id: msg_id,
+            })
+            .UploadedPart { msg_id: msg_id, size: size, document_id: msg_id, access_hash: random_id }
+        }
+        .DownloadPart { document, offset, want } => {
+            for stored in recv.documents {
+                if stored.msg_id == document.msg_id {
+                    if offset >= stored.size {
+                        return .DownloadedPart { bytes: [], eof: true }
+                    }
+                    let available = min_u64(stored.size - offset, stored.body.len() - min_u64(offset, stored.body.len()))
+                    let take = min_u64(want, available)
+                    let out: Vec<u8> = []
+                    for index in 0..take {
+                        out.push(stored.body[offset + index])
+                    }
+                    let eof = offset + take >= stored.size
+                    return .DownloadedPart { bytes: out, eof: eof }
+                }
+            }
+            fail not_found()
+        }
+        .ResendMedia { peer, random_id, caption, .. } => {
+            for existing in recv.sent_media {
+                if existing.peer.channel_id == peer.channel_id && existing.random_id == random_id {
+                    return .MediaResent { msg_id: existing.msg_id }
+                }
+            }
+            let msg_id = recv.next_msg_id
+            recv.next_msg_id += 1
+            recv.sent_media.push(FakeMediaResend {
+                peer: peer, random_id: random_id, caption: caption.clone(), msg_id: msg_id,
+            })
+            .MediaResent { msg_id: msg_id }
+        }
+        .SendControl { peer, random_id, text, silent } => {
+            for existing in recv.sent_controls {
+                if existing.peer.channel_id == peer.channel_id && existing.random_id == random_id {
+                    return .ControlSent { msg_id: existing.msg_id }
+                }
+            }
+            let msg_id = recv.next_msg_id
+            recv.next_msg_id += 1
+            recv.sent_controls.push(FakeControl {
+                peer: peer, random_id: random_id, text: text.clone(), silent: silent, msg_id: msg_id,
+            })
+            recv.history.push(HistoryMessage {
+                channel_id: peer.channel_id,
+                msg_id: msg_id,
+                peer_kind: peer.kind,
+                text: text.clone(),
+                outgoing: true,
+                from_id: recv.account_id,
+            })
+            recv.pts += 1
+            .ControlSent { msg_id: msg_id }
+        }
+        .DeleteMessages { peer, msg_ids } => {
+            for id in msg_ids {
+                recv.deleted.push(id)
+            }
+            let kept_history: Vec<HistoryMessage> = []
+            for message in recv.history {
+                if !msg_ids.contains(message.msg_id) {
+                    kept_history.push(message.clone())
+                }
+            }
+            recv.history = kept_history
+            let kept_docs: Vec<FakeDocument> = []
+            for document in recv.documents {
+                if !msg_ids.contains(document.msg_id) {
+                    kept_docs.push(document.clone())
+                }
+            }
+            recv.documents = kept_docs
+            .Deleted { msg_ids: msg_ids.clone() }
+        }
+        .PollUpdates { scope, cursor } => {
+            for batch in recv.updates {
+                if batch.account_id == scope.account_id && batch.channel_id == scope.drive_id && batch.cursor > cursor {
+                    return .UpdateBatch { batch: batch.clone() }
+                }
+            }
+            .UpdateBatch { batch: UpdateBatch {
+                account_id: scope.account_id,
+                channel_id: scope.drive_id,
+                cursor: cursor,
+                events: [],
+                has_more: false,
+            } }
+        }
+        .CheckInvite { .. } => {
+            if recv.has_invite_info {
+                return .Invite { info: recv.invite_info.clone() }
+            }
+            if recv.pending_join {
+                .Invite { info: InviteInfo {
+                    already_joined: false, request_needed: true, title: "Pending",
+                    channel_id: 500, access_hash: 501,
+                } }
+            } else {
+                .Invite { info: InviteInfo {
+                    already_joined: false, request_needed: false, title: "Open",
+                    channel_id: 500, access_hash: 501,
+                } }
+            }
+        }
+        .JoinByInvite { .. } => {
+            let peer = Peer.channel(500, 501)
+            recv.joined_channels.push(peer)
+            .Joined { peer: peer }
+        }
+        .RequestJoin { .. } => {
+            recv.pending_join = true
+            .Done
+        }
+        .ListJoinRequests { .. } => .JoinRequests { requests: recv.join_requests.clone() },
+        .ResolveJoinRequest { user_id, approved, .. } => {
+            let kept: Vec<tdrive.core.JoinRequest> = []
+            for request in recv.join_requests {
+                if request.user_id != user_id {
+                    kept.push(request.clone())
+                }
+            }
+            recv.join_requests = kept
+            if approved {
+                recv.joined_channels.push(Peer.channel(500, 501))
+            }
+            .Done
+        }
+        .LookupChannelTitle { peer } => match fake_find_channel(recv, peer.channel_id) {
+            .Some(channel) => .Title { title: channel.title.clone() },
+            .None => .Title { title: "" },
+        },
+        .ExportInviteLink { .. } => .InviteLink { link: "https://t.me/+fakehash".clone() },
+        .LeaveChannel { peer } => {
+            let _ = fake_remove_channel(mut recv, peer.channel_id)
+            .Done
+        }
+    }
+}
+
+test "fake backend deduplicates sends by random id" {
+    let backend = FakeBackend.new()
+    let peer = Peer.channel(10, 20)
+    let first = backend.handle(request_send_control(peer, 42, "TDX1|t=mkdir", true)?)?
+    let second = backend.handle(request_send_control(peer, 42, "TDX1|t=mkdir", true)?)?
+    match first {
+        .ControlSent { msg_id } => assert msg_id == 100,
+        _ => assert false,
+    }
+    match second {
+        .ControlSent { msg_id } => assert msg_id == 100,
+        _ => assert false,
+    }
+    assert backend.sent_controls.len() == 1
+    assert backend.requests_seen.len() == 2
+}
+
+test "fake backend serves newest-first history and deletes messages" {
+    let backend = FakeBackend.new()
+    backend.history.push(HistoryMessage { channel_id: 10, msg_id: 1, peer_kind: .Channel })
+    backend.history.push(HistoryMessage { channel_id: 10, msg_id: 2, peer_kind: .Channel })
+    backend.history.push(HistoryMessage { channel_id: 10, msg_id: 3, peer_kind: .Channel })
+    let peer = Peer.channel(10, 20)
+    let page = parse_history_page(backend.handle(request_history(peer, 0, 0, 2)?)?, peer, 2)?
+    assert page.messages.len() == 2
+    assert page.messages[0].msg_id == 3
+    assert page.messages[1].msg_id == 2
+    assert page.has_more
+    let next = parse_history_page(backend.handle(request_history(peer, 0, 2, 2)?)?, peer, 2)?
+    assert next.messages.len() == 1
+    assert next.messages[0].msg_id == 1
+
+    let deleted = backend.handle(request_delete_messages(peer, [2])?)?
+    match deleted {
+        .Deleted { msg_ids } => assert msg_ids.len() == 1,
+        _ => assert false,
+    }
+    assert backend.history.len() == 2
+}
+
+test "fake backend downloads documents and reports eof" {
+    let backend = FakeBackend.new()
+    let body: Vec<u8> = []
+    for _ in 0..5000 {
+        body.push('a')
+    }
+    backend.documents.push(FakeDocument {
+        msg_id: 5, size: 5000, body: body, document_id: 6, access_hash: 7,
+    })
+    let document = DocumentRef {
+        peer: Peer.channel(10, 20), msg_id: 5, size: 5000, document_id: 6,
+        access_hash: 7, file_reference: b"r",
+    }
+    let chunk = parse_download_chunk(backend.handle(request_download_part(document.clone(), 0, 3)?)?, 3)?
+    assert chunk.bytes.len() == 3
+    assert !chunk.eof
+    let tail = parse_download_chunk(backend.handle(request_download_part(document, 4096, 4096)?)?, 904)?
+    assert tail.eof
+    assert tail.bytes.len() == 904
+}
+
+test "fake backend surfaces injected transport and flood failures" {
+    let backend = FakeBackend.new()
+    backend.inject(.Transient { detail: "engine forcibly closed" })
+    let failed: bool = try {
+        let _ = backend.handle(request_who_am_i())?
+        false
+    } catch {
+        TgError.Transient { .. } => true
+        _ => false
+    }
+    assert failed
+    assert backend.failures.len() == 0
+    let user = backend.handle(request_who_am_i())?
+    match user {
+        .User { user } => assert user.id == 777,
+        _ => assert false,
+    }
+}

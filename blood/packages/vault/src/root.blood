@@ -1,0 +1,16 @@
+//! TDrive password vault, key lifecycle, per-file keys, drive policy and
+//! biometric enrollment contract.
+//!
+//! * `params.blood` - bounded Argon2id parameters and strict JSON metadata.
+//! * `envelope.blood` - wrapped master key, key-check marker and nonce mapping.
+//! * `session.blood` - locked/unlocked session, password change and key leases.
+//! * `keys.blood` - HKDF-SHA256 per-file keys and file key-check markers.
+//! * `policy.blood` - personal-drive versus active-drive encryption gates.
+//! * `biometric.blood` - device enrollment scope, status and cancel epoch.
+//!
+//! The public entry points are summarized in `src/api.md`.
+
+namespace tdrive.vault
+
+/// Version stored in a persisted vault configuration.
+pub const VAULT_CONFIG_VERSION: u32 = 1

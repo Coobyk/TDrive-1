@@ -1,0 +1,449 @@
+//! Unlocked vault session state and key leases.
+//!
+//! `VaultSession` owns the only in-memory copy of the unlocked master key and
+//! exposes defensive copies through short-lived `KeyLease` values. Locking
+//! zeros the session copy; leases must be closed by their owners. Wiping is
+//! best effort and cannot revoke copies already handed to other consumers.
+
+namespace tdrive.vault
+
+/// Maximum unlocked session state. The configuration is always retained, so
+/// a locked session still carries the wrapped key and KDF metadata.
+pub struct VaultSession {
+    pub config: tdrive.core.VaultConfig = tdrive.core.VaultConfig {}
+    pub state: tdrive.core.VaultState = .Disabled
+    priv master: [u8; 32] = [0; 32]
+}
+
+/// Independent copy of the unlocked master key for a long-lived consumer such
+/// as a mount or media session. `key()` returns another defensive copy and
+/// `close()` zeros the lease-owned key.
+pub struct KeyLease {
+    priv secret: [u8; 32] = [0; 32]
+    priv active: bool = false
+}
+
+/// A password change must satisfy the same basic policy as initial setup.
+pub fn validate_new_password(password: str) fails { tdrive.core.Error } {
+    if password.trim().len() == 0 {
+        fail tdrive.core.Error.InvalidInput("password required")
+    }
+    if password.len() < 8 {
+        fail tdrive.core.Error.InvalidInput("use at least 8 characters")
+    }
+}
+
+priv fn config_present(config: tdrive.core.VaultConfig) -> bool {
+    config.wrapped_master_key.len() != 0
+}
+
+/// Validates version, KDF metadata, salt and envelope sizes before any secret
+/// is derived or decrypted.
+pub fn validate_vault_material(config: tdrive.core.VaultConfig) fails { tdrive.core.Error } {
+    if config.version != VAULT_CONFIG_VERSION {
+        fail tdrive.core.Error.NotSupported
+    }
+    let params = KdfParams.parse(config.kdf_params.clone())?
+    if config.salt.len() != params.salt_len.to_u64() {
+        fail tdrive.core.Error.InvalidInput("invalid KDF salt")
+    }
+    if config.wrapped_master_key.len() != WRAPPED_MASTER_KEY_BYTES {
+        fail tdrive.core.Error.InvalidInput("corrupt encryption key data")
+    }
+    if config.key_check.len() != KEY_CHECK_ENVELOPE_BYTES {
+        fail tdrive.core.Error.InvalidInput("corrupt encryption key data")
+    }
+}
+
+/// Builds a fresh vault configuration that wraps `master` under a KEK derived
+/// from `password` and `salt`. The wrapped key and key check must use separate
+/// nonces; all entropy is supplied by the caller.
+pub fn build_vault_config(
+    master: [u8; 32],
+    password: str,
+    salt: [u8],
+    params: KdfParams,
+    wrap_nonce: [u8],
+    check_nonce: [u8],
+    hint: str,
+) -> tdrive.core.VaultConfig fails { tdrive.core.Error } {
+    params.validate()?
+    if salt.len() != params.salt_len.to_u64() {
+        fail tdrive.core.Error.InvalidInput("invalid KDF salt")
+    }
+    if wrap_nonce.len() != ENVELOPE_NONCE_BYTES || check_nonce.len() != ENVELOPE_NONCE_BYTES {
+        fail tdrive.core.Error.InvalidInput("invalid envelope nonce length")
+    }
+    let kek = derive_kek(password, salt, params)?
+    let wrapped = seal_envelope(kek, wrap_nonce, master)?
+    wipe_key(mut kek)
+    let check = encode_key_check(master, check_nonce)?
+    let salt_vec: Vec<u8> = []
+    salt_vec.push_bytes(salt)
+    tdrive.core.VaultConfig {
+        version: VAULT_CONFIG_VERSION,
+        salt: salt_vec,
+        kdf_params: params.encode(),
+        wrapped_master_key: wrapped,
+        key_check: check,
+        hint: hint.clone(),
+    }
+}
+
+priv fn unwrap_config_master(
+    config: tdrive.core.VaultConfig,
+    password: str,
+) -> [u8; 32] fails { tdrive.core.Error } {
+    validate_vault_material(config)?
+    let params = KdfParams.parse(config.kdf_params.clone())?
+    let salt = config.salt.clone()
+    let wrapped = config.wrapped_master_key.clone()
+    let check = config.key_check.clone()
+    let kek = derive_kek(password, salt, params)?
+    let unwrapped: Result<[u8; 32], tdrive.core.Error> = try {
+        Result.Ok(unwrap_master_key(wrapped, kek)?)
+    } catch {
+        tdrive.core.Error.WrongPassword => Result.Err(tdrive.core.Error.WrongPassword),
+        _ => ?,
+    }
+    wipe_key(mut kek)
+    let master = match unwrapped {
+        .Ok(key) => key,
+        .Err(err) => fail err,
+    }
+    if !verify_key_check(master, check) {
+        wipe_key(mut master)
+        fail tdrive.core.Error.WrongPassword
+    }
+    master
+}
+
+pub fn VaultSession.new(config: tdrive.core.VaultConfig) -> VaultSession {
+    let present = config.wrapped_master_key.len() != 0
+    VaultSession {
+        config: config.clone(),
+        state: if present { tdrive.core.VaultState.Locked } else { tdrive.core.VaultState.Disabled },
+    }
+}
+
+pub fn VaultSession.is_unlocked(s: VaultSession) -> bool {
+    s.state is .Unlocked
+}
+
+/// Unlocks the session by deriving the KEK, unwrapping the master key and
+/// verifying its key-check marker. A wrong password and tampered key material
+/// both fail `WrongPassword`, and the session stays locked.
+pub fn VaultSession.unlock(mut s: VaultSession, password: str) fails { tdrive.core.Error } {
+    if !config_present(s.config) {
+        fail tdrive.core.Error.InvalidInput("encryption password is not set")
+    }
+    let master = unwrap_config_master(s.config, password)?
+    let previous = s.master
+    wipe_key(mut previous)
+    s.master = previous
+    s.master = master
+    wipe_key(mut master)
+    s.state = tdrive.core.VaultState.Unlocked
+}
+
+/// Locks the session and best-effort zeros its owned master key.
+pub fn VaultSession.lock(mut s: VaultSession) {
+    let previous = s.master
+    wipe_key(mut previous)
+    s.master = previous
+    s.state = if config_present(s.config) {
+        tdrive.core.VaultState.Locked
+    } else {
+        tdrive.core.VaultState.Disabled
+    }
+}
+
+/// Returns a defensive copy of the unlocked key, or `None` while locked.
+pub fn VaultSession.loaded_key(s: VaultSession) -> Option<[u8; 32]> {
+    if s.state is .Unlocked {
+        .Some(s.master)
+    } else {
+        .None
+    }
+}
+
+/// Verifies a candidate master key against the stored key-check marker,
+/// useful for accepting a key returned by a biometric provider.
+pub fn VaultSession.verify_key(s: VaultSession, key: [u8; 32]) -> bool {
+    if !config_present(s.config) {
+        return false
+    }
+    if s.config.key_check.len() != KEY_CHECK_ENVELOPE_BYTES {
+        return false
+    }
+    verify_key_check(key, s.config.key_check)
+}
+
+/// Re-wraps the same master key under a new password and salt. The underlying
+/// content key is not rotated; every previously encrypted file stays readable.
+/// On success the session is unlocked with the unchanged master key.
+pub fn VaultSession.change_password(
+    mut s: VaultSession,
+    current_password: str,
+    new_password: str,
+    new_salt: [u8],
+    new_params: KdfParams,
+    wrap_nonce: [u8],
+    check_nonce: [u8],
+) -> tdrive.core.VaultConfig fails { tdrive.core.Error } {
+    validate_new_password(new_password)?
+    let master = unwrap_config_master(s.config, current_password)?
+    let hint = s.config.hint.clone()
+    let new_config = build_vault_config(
+        master,
+        new_password,
+        new_salt,
+        new_params,
+        wrap_nonce,
+        check_nonce,
+        hint,
+    )?
+    let previous = s.master
+    wipe_key(mut previous)
+    s.master = previous
+    s.master = master
+    wipe_key(mut master)
+    s.config = new_config.clone()
+    s.state = tdrive.core.VaultState.Unlocked
+    new_config
+}
+
+/// Grants an independent key lease only while the session is unlocked.
+pub fn VaultSession.acquire_lease(s: VaultSession) -> KeyLease fails { tdrive.core.Error } {
+    if !(s.state is .Unlocked) {
+        fail tdrive.core.Error.Unauthorized
+    }
+    KeyLease { secret: s.master, active: true }
+}
+
+pub fn KeyLease.key(l: KeyLease) -> Option<[u8; 32]> {
+    if l.active {
+        .Some(l.secret)
+    } else {
+        .None
+    }
+}
+
+pub fn KeyLease.is_closed(l: KeyLease) -> bool {
+    !l.active
+}
+
+/// Releases the lease and best-effort zeros its copy of the key. Safe to call
+/// repeatedly.
+pub fn KeyLease.close(mut l: KeyLease) {
+    let previous = l.secret
+    wipe_key(mut previous)
+    l.secret = previous
+    l.active = false
+}
+
+priv fn sample_config(password: str) -> tdrive.core.VaultConfig fails { tdrive.core.Error } {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let salt: [u8; 16] = b"0123456789abcdef"
+    let wrap_nonce: [u8; 24] = b"0123456789abcdefghijklmn"
+    let check_nonce: [u8; 24] = b"nmlkjihgfedcba9876543210"
+    build_vault_config(master, password, salt, fast_params(), wrap_nonce, check_nonce, "hint")?
+}
+
+test "unlock verifies password and key check, lock wipes the session key" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let config = sample_config("correct horse battery staple")?
+    let session = VaultSession.new(config)
+    assert session.state is .Locked
+    assert !session.is_unlocked()
+
+    let wrong = try {
+        session.unlock("wrong horse battery staple")?
+        "ok"
+    } catch {
+        tdrive.core.Error.WrongPassword => "invalid_encryption_password",
+        _ => "other",
+    }
+    assert wrong == "invalid_encryption_password"
+    assert session.state is .Locked
+
+    session.unlock("correct horse battery staple")?
+    assert session.state is .Unlocked
+    assert session.is_unlocked()
+    assert session.verify_key(master)
+    assert !session.verify_key([0; 32])
+
+    session.lock()
+    assert session.state is .Locked
+    assert session.master == [0; 32]
+    assert session.loaded_key().is_none()
+}
+
+test "key leases own independent copies and clear on close" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let session = VaultSession.new(sample_config("correct horse battery staple")?)
+    let locked_lease: Option<KeyLease> = try {
+        Option.Some(session.acquire_lease()?)
+    } catch {
+        _ => Option.None,
+    }
+    assert locked_lease.is_none()
+
+    session.unlock("correct horse battery staple")?
+    let lease = session.acquire_lease()?
+    let initial = lease.key()
+    if initial is .Some(key) {
+        assert key == master
+    } else {
+        assert false
+    }
+    session.lock()
+    if lease.key() is .Some(still_present) {
+        assert still_present == master
+    } else {
+        assert false
+    }
+    lease.close()
+    assert lease.is_closed()
+    assert lease.key().is_none()
+    assert lease.secret == [0; 32]
+}
+
+test "tampered key material maps to wrong password" {
+    let bad_check = sample_config("correct horse battery staple")?
+    bad_check.key_check[10] ^= 1
+    let session = VaultSession.new(bad_check)
+    let code = try {
+        session.unlock("correct horse battery staple")?
+        "ok"
+    } catch {
+        tdrive.core.Error.WrongPassword => "invalid_encryption_password",
+        _ => "other",
+    }
+    assert code == "invalid_encryption_password"
+    assert session.state is .Locked
+
+    let bad_wrapped = sample_config("correct horse battery staple")?
+    bad_wrapped.wrapped_master_key[30] ^= 1
+    let session2 = VaultSession.new(bad_wrapped)
+    let code2 = try {
+        session2.unlock("correct horse battery staple")?
+        "ok"
+    } catch {
+        tdrive.core.Error.WrongPassword => "invalid_encryption_password",
+        _ => "other",
+    }
+    assert code2 == "invalid_encryption_password"
+}
+
+test "configuration validation rejects unsupported versions and malformed material" {
+    let config = sample_config("correct horse battery staple")?
+    let wrong_version = config.clone()
+    wrong_version.version = 2
+    let session = VaultSession.new(wrong_version)
+    let code = try {
+        session.unlock("correct horse battery staple")?
+        "ok"
+    } catch {
+        tdrive.core.Error.NotSupported => "not_supported",
+        _ => "other",
+    }
+    assert code == "not_supported"
+
+    let short_salt = config.clone()
+    let trimmed: Vec<u8> = []
+    trimmed.push_bytes(short_salt.salt[0..15])
+    short_salt.salt = trimmed
+    let session2 = VaultSession.new(short_salt)
+    let code2 = try {
+        session2.unlock("correct horse battery staple")?
+        "ok"
+    } catch {
+        tdrive.core.Error.InvalidInput(message) => message.clone(),
+        _ => "other",
+    }
+    assert code2.contains("salt")
+}
+
+test "change password rewraps the same master key and invalidates the old password" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let config = sample_config("old password")?
+    let original_wrapped = config.wrapped_master_key.clone()
+    let original_check = config.key_check.clone()
+    let session = VaultSession.new(config)
+    session.unlock("old password")?
+    let before_lease = session.acquire_lease()?
+    let before_key = before_lease.key() ?? [0; 32]
+    before_lease.close()
+
+    let new_salt: [u8; 16] = b"fedcba9876543210"
+    let wrap_nonce: [u8; 24] = b"ABCDEFGHIJKLMNOPQRSTUVWX"
+    let check_nonce: [u8; 24] = b"abcdefghijklmnopqrstuvwx"
+    let new_config = session.change_password(
+        "old password",
+        "new password",
+        new_salt,
+        fast_params(),
+        wrap_nonce,
+        check_nonce,
+    )?
+    assert std.bytes.eq(new_config.salt, new_salt)
+    assert !std.bytes.eq(new_config.wrapped_master_key, original_wrapped)
+    assert !std.bytes.eq(new_config.key_check, original_check)
+    assert session.state is .Unlocked
+
+    let after_lease = session.acquire_lease()?
+    let after_key = after_lease.key() ?? [0; 32]
+    assert after_key == before_key
+    after_lease.close()
+
+    let stale = VaultSession.new(new_config.clone())
+    let old_code = try {
+        stale.unlock("old password")?
+        "ok"
+    } catch {
+        tdrive.core.Error.WrongPassword => "invalid_encryption_password",
+        _ => "other",
+    }
+    assert old_code == "invalid_encryption_password"
+
+    let fresh = VaultSession.new(new_config)
+    fresh.unlock("new password")?
+    assert fresh.state is .Unlocked
+    assert fresh.verify_key(master)
+}
+
+test "change password rejects weak new passwords and a wrong current password" {
+    let session = VaultSession.new(sample_config("old password")?)
+    let weak = try {
+        session.change_password(
+            "old password",
+            "short",
+            b"fedcba9876543210",
+            fast_params(),
+            b"ABCDEFGHIJKLMNOPQRSTUVWX",
+            b"abcdefghijklmnopqrstuvwx",
+        )?
+        "ok"
+    } catch {
+        tdrive.core.Error.InvalidInput(message) => message.clone(),
+        _ => "other",
+    }
+    assert weak.contains("8 characters")
+
+    let wrong = try {
+        session.change_password(
+            "wrong current",
+            "new password",
+            b"fedcba9876543210",
+            fast_params(),
+            b"ABCDEFGHIJKLMNOPQRSTUVWX",
+            b"abcdefghijklmnopqrstuvwx",
+        )?
+        "ok"
+    } catch {
+        tdrive.core.Error.WrongPassword => "invalid_encryption_password",
+        _ => "other",
+    }
+    assert wrong == "invalid_encryption_password"
+}

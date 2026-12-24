@@ -1,0 +1,103 @@
+//! Telegram client failure model.
+//!
+//! Shared domain failures stay in `tdrive.core.Error`. Telegram adds three
+//! transport-level outcomes callers must distinguish: a server-directed
+//! flood wait, an uncertain send receipt, and a transient reconnectable
+//! transport failure. An expired file reference is an explicit failure because
+//! re-resolving the document is the only safe recovery.
+
+namespace tdrive.tg_client
+
+@derive(Eq)
+pub enum TgError {
+    Core(tdrive.core.Error)
+    FloodWait { wait_ms: u64 }
+    OutcomeUnknown { operation: str }
+    Transient { detail: str }
+    FileReferenceExpired
+    PasswordRequired { hint: str }
+}
+
+pub fn TgError.code(e: TgError) -> str {
+    match e {
+        .Core(inner) => inner.code()
+        .FloodWait { .. } => "flood_wait"
+        .OutcomeUnknown { .. } => "uncertain_outcome"
+        .Transient { .. } => "backend_unavailable"
+        .FileReferenceExpired => "file_reference_expired"
+        .PasswordRequired { .. } => "password_required"
+    }
+}
+
+pub fn TgError.message(e: TgError) -> str {
+    match e {
+        .Core(inner) => inner.message()
+        .FloodWait { wait_ms } => "Telegram asked to wait ${wait_ms} ms"
+        .OutcomeUnknown { operation } => "the outcome of $operation is uncertain"
+        .Transient { detail } => detail.clone()
+        .FileReferenceExpired => "the Telegram file reference expired"
+        .PasswordRequired { hint } => if hint.is_empty() { "a two-factor password is required" } else { "two-factor password required: $hint" }
+    }
+}
+
+pub fn TgError.retryable(e: TgError) -> bool {
+    match e {
+        .Core(inner) => inner.retryable()
+        .FloodWait { .. } => true
+        .OutcomeUnknown { .. } => true
+        .Transient { .. } => true
+        .FileReferenceExpired => true
+        .PasswordRequired { .. } => false
+    }
+}
+
+pub fn TgError.is_flood_wait(e: TgError) -> bool {
+    match e {
+        .FloodWait { .. } => true
+        _ => false
+    }
+}
+
+pub fn TgError.flood_wait_ms(e: TgError) -> Option<u64> {
+    match e {
+        .FloodWait { wait_ms } => .Some(wait_ms)
+        _ => .None
+    }
+}
+
+pub fn TgError.from_core(e: tdrive.core.Error) -> TgError {
+    .Core(e.clone())
+}
+
+pub fn not_found() -> TgError {
+    .Core(.NotFound)
+}
+
+pub fn protocol(detail: str) -> TgError {
+    .Core(.Protocol(detail.clone()))
+}
+
+pub fn invalid_input(detail: str) -> TgError {
+    .Core(.InvalidInput(detail.clone()))
+}
+
+pub fn uncertain(operation: str) -> TgError {
+    .OutcomeUnknown { operation: operation.clone() }
+}
+
+pub fn flood_wait(wait_ms: u64) -> TgError {
+    .FloodWait { wait_ms: wait_ms }
+}
+
+test "telegram error codes map onto the core contract" {
+    assert TgError.code(.Core(.NotFound)) == "not_found"
+    assert TgError.code(.FloodWait { wait_ms: 2000 }) == "flood_wait"
+    assert TgError.code(.OutcomeUnknown { operation: "send" }) == "uncertain_outcome"
+    assert TgError.code(.Transient { detail: "reset" }) == "backend_unavailable"
+    assert TgError.code(.FileReferenceExpired) == "file_reference_expired"
+    assert TgError.retryable(.FloodWait { wait_ms: 1 })
+    assert TgError.retryable(.OutcomeUnknown { operation: "send" })
+    assert !TgError.retryable(.Core(.InvalidInput("bad")))
+    assert TgError.flood_wait_ms(.FloodWait { wait_ms: 42 }) is .Some(42)
+    assert TgError.flood_wait_ms(.Core(.Timeout)) is .None
+}

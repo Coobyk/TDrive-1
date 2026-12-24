@@ -1,0 +1,163 @@
+//! File body operations: upload parts, ranged downloads, media resends,
+//! control operations and deletion.
+
+namespace tdrive.tg_client
+
+pub fn op_upload_part(
+    peer: Peer,
+    random_id: i64,
+    upload_uuid: str,
+    part_index: u32,
+    part_count: u32,
+    offset: u64,
+    total_size: u64,
+    name: str,
+    caption: str,
+    bytes: Vec<u8>,
+) -> UploadReceipt needs { Transport } fails { TgError } {
+    let expected_size = bytes.len()
+    let request = request_upload_part(
+        peer, random_id, upload_uuid, part_index, part_count, offset, total_size, name, caption, bytes,
+    )?
+    let response = Transport.call(request)?
+    parse_upload_receipt(response, expected_size)?
+}
+
+/// Uploads one part with a random ID derived from the durable operation ID.
+pub fn op_upload_part_idempotent(
+    operation_id: str,
+    step: str,
+    peer: Peer,
+    upload_uuid: str,
+    part_index: u32,
+    part_count: u32,
+    offset: u64,
+    total_size: u64,
+    name: str,
+    caption: str,
+    bytes: Vec<u8>,
+) -> UploadReceipt needs { Transport } fails { TgError } {
+    let random_id = stable_random_id(operation_id, step)?
+    op_upload_part(
+        peer, random_id, upload_uuid, part_index, part_count, offset, total_size, name, caption, bytes,
+    )?
+}
+
+pub fn op_download_part(document: DocumentRef, offset: u64, want: u64) -> DownloadChunk needs { Transport } fails { TgError } {
+    let selection = range_request(offset, want, document.size)?
+    let response = Transport.call(request_download_part(document, offset, want)?)?
+    parse_download_chunk(response, selection.want)?
+}
+
+pub fn op_resend_media(
+    peer: Peer,
+    random_id: i64,
+    document: DocumentRef,
+    caption: str,
+) -> SendReceipt needs { Transport } fails { TgError } {
+    let request = request_resend_media(peer, random_id, document, caption)?
+    let response = Transport.call(request)?
+    parse_send_receipt(response, "resend media")?
+}
+
+pub fn op_send_control(
+    peer: Peer,
+    random_id: i64,
+    text: str,
+    silent: bool,
+) -> SendReceipt needs { Transport } fails { TgError } {
+    let request = request_send_control(peer, random_id, text, silent)?
+    let response = Transport.call(request)?
+    parse_send_receipt(response, "send control")?
+}
+
+/// Sends a control operation with a stable idempotency key. Retrying the same
+/// `(operation_id, step)` reuses the original random ID.
+pub fn op_send_control_idempotent(
+    operation_id: str,
+    step: str,
+    peer: Peer,
+    text: str,
+    silent: bool,
+) -> SendReceipt needs { Transport } fails { TgError } {
+    let random_id = stable_random_id(operation_id, step)?
+    op_send_control(peer, random_id, text, silent)?
+}
+
+pub fn op_delete_messages(peer: Peer, msg_ids: Vec<i64>) -> DeleteOutcome needs { Transport } fails { TgError } {
+    let request = request_delete_messages(peer, msg_ids)?
+    let requested = match request {
+        .DeleteMessages { msg_ids, .. } => msg_ids.clone(),
+        _ => []
+    }
+    let response = Transport.call(request)?
+    parse_delete_outcome(requested, response)?
+}
+
+test "upload part becomes an uncertain outcome without a message id" {
+    let peer = Peer.channel(10, 20)
+    let request = request_upload_part(peer, 7, "upload-1", 0, 1, 0, 4, "x.bin", "TDX1|x", b"data")?
+    let response = Response.UploadedPart { msg_id: 0, size: 4, document_id: 1, access_hash: 2 }
+    let unknown: bool = try {
+        let _ = parse_upload_receipt(response, 4)?
+        false
+    } catch {
+        TgError.OutcomeUnknown { .. } => true
+        _ => false
+    }
+    assert unknown
+    match request {
+        .UploadPart { random_id, part_index, .. } => {
+            assert random_id == 7
+            assert part_index == 0
+        }
+        _ => assert false,
+    }
+}
+
+test "download parser marks a short tail read as eof" {
+    let chunk = parse_download_chunk(.DownloadedPart { bytes: b"abc", eof: false }, 5)?
+    assert chunk.bytes.len() == 3
+    assert chunk.eof
+    let full = parse_download_chunk(.DownloadedPart { bytes: b"abcde", eof: false }, 5)?
+    assert !full.eof
+}
+
+test "control send and deletion run through the fixed transport" {
+    let peer = Peer.channel(10, 20)
+    provide { Transport.Fixed(Response.ControlSent { msg_id: 99 }) } {
+        let receipt = op_send_control_idempotent("op-1", "mkdir", peer, "TDX1|t=mkdir", true)?
+        assert receipt.msg_id == 99
+    }
+    provide { Transport.Fixed(Response.Deleted { msg_ids: [11, 13] }) } {
+        let outcome = op_delete_messages(peer, [11, 12, 13])?
+        assert outcome.deleted.len() == 2
+        assert outcome.already_missing.len() == 1
+        assert outcome.already_missing[0] == 12
+    }
+}
+
+test "resend media validates the document before sending" {
+    let peer = Peer.channel(10, 20)
+    let photo = DocumentRef {
+        peer: peer, msg_id: 1, size: 4, document_id: 2, access_hash: 3,
+        file_reference: b"r", photo_size_type: "x",
+    }
+    let rejected: bool = try {
+        let _ = request_resend_media(peer, 1, photo, "TDX1|t=part")?
+        false
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert rejected
+
+    let document = DocumentRef {
+        peer: peer, msg_id: 1, size: 4, document_id: 2, access_hash: 3,
+        file_reference: b"r",
+    }
+    provide { Transport.Fixed(Response.MediaResent { msg_id: 77 }) } {
+        let receipt = op_resend_media(peer, 1, document, "TDX1|t=part")?
+        assert receipt.msg_id == 77
+    }
+}

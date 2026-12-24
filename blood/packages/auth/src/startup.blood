@@ -1,0 +1,220 @@
+//! Backend startup readiness and deferred login-success delivery.
+//!
+//! The graphical shell can receive login-success before the shared engine is
+//! published. Those events are queued, account-scoped, and resumed only after
+//! publication. Startup failure or cancellation drops them instead of leaking
+//! authenticated work into a later account.
+
+namespace tdrive.auth
+
+@derive(Copy, Eq)
+pub enum StartupPhase {
+    Starting
+    Ready
+    Failed
+    Cancelled
+}
+
+pub struct StartupEvent {
+    pub kind: str = ""
+    pub account_id: i64 = 0
+    pub at: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum WaitOutcome {
+    Pending
+    Proceed
+    Failed
+    Cancelled
+}
+
+pub struct BackendStartup {
+    pub phase: StartupPhase = .Starting
+    pub failure: str = ""
+    pub active_account_id: i64 = 0
+    pub queued_login_success: Vec<StartupEvent> = []
+    pub resumed_login_success: Vec<StartupEvent> = []
+    pub dropped_events: u32 = 0
+    pub pending_waiters: Vec<u64> = []
+    pub released_waiters: u32 = 0
+    pub failed_waiters: u32 = 0
+    pub cancelled_waiters: u32 = 0
+}
+
+pub fn new_startup() -> BackendStartup {
+    BackendStartup {}
+}
+
+pub fn is_backend_ready(startup: BackendStartup) -> bool {
+    startup.phase == .Ready
+}
+
+pub fn set_active_account(mut startup: BackendStartup, account_id: i64) {
+    if startup.active_account_id == account_id {
+        return
+    }
+    let kept: Vec<StartupEvent> = []
+    for event in startup.queued_login_success {
+        if event.account_id == account_id && account_id > 0 {
+            kept.push(event.clone())
+        } else {
+            startup.dropped_events += 1
+        }
+    }
+    startup.queued_login_success.clear()
+    for event in kept {
+        startup.queued_login_success.push(event.clone())
+    }
+    startup.active_account_id = account_id
+}
+
+pub fn emit_login_success(mut startup: BackendStartup, account_id: i64, at: i64) -> str {
+    let allowed = startup.active_account_id == 0 || startup.active_account_id == account_id
+    if !allowed || startup.phase == .Failed || startup.phase == .Cancelled {
+        startup.dropped_events += 1
+        return "dropped"
+    }
+    let event = StartupEvent { kind: "login-success", account_id, at }
+    if startup.phase == .Starting {
+        startup.queued_login_success.push(event)
+        return "queued"
+    }
+    startup.resumed_login_success.push(event)
+    "resumed"
+}
+
+pub fn publish_startup(mut startup: BackendStartup) -> Result<Vec<StartupEvent>, AuthError> {
+    if startup.phase != .Starting {
+        return .Err(AuthError.InvalidState("startup already finished"))
+    }
+    startup.phase = .Ready
+    startup.failure = ""
+    let queued = std.mem.take(mut startup.queued_login_success)
+    let ready: Vec<StartupEvent> = []
+    for event in queued {
+        let allowed = startup.active_account_id == 0 || event.account_id == startup.active_account_id
+        if allowed {
+            ready.push(event.clone())
+            startup.resumed_login_success.push(event.clone())
+        } else {
+            startup.dropped_events += 1
+        }
+    }
+    startup.released_waiters += startup.pending_waiters.len().to_u32()
+    startup.pending_waiters.clear()
+    .Ok(ready)
+}
+
+pub fn fail_startup(mut startup: BackendStartup, reason: str) -> u32 {
+    if startup.phase != .Starting {
+        return 0
+    }
+    startup.phase = .Failed
+    startup.failure = reason.clone()
+    let dropped = startup.queued_login_success.len().to_u32()
+    startup.dropped_events += dropped
+    startup.queued_login_success.clear()
+    startup.failed_waiters += startup.pending_waiters.len().to_u32()
+    startup.pending_waiters.clear()
+    dropped
+}
+
+pub fn cancel_startup(mut startup: BackendStartup) -> u32 {
+    if startup.phase != .Starting {
+        return 0
+    }
+    startup.phase = .Cancelled
+    let dropped = startup.queued_login_success.len().to_u32()
+    startup.dropped_events += dropped
+    startup.queued_login_success.clear()
+    startup.cancelled_waiters += startup.pending_waiters.len().to_u32()
+    startup.pending_waiters.clear()
+    dropped
+}
+
+pub fn begin_wait(mut startup: BackendStartup, waiter_id: u64) -> WaitOutcome {
+    match startup.phase {
+        .Starting => {
+            startup.pending_waiters.push(waiter_id)
+            .Pending
+        }
+        .Ready => .Proceed
+        .Failed => .Failed
+        .Cancelled => .Cancelled
+    }
+}
+
+pub fn current_wait_outcome(startup: BackendStartup) -> WaitOutcome {
+    match startup.phase {
+        .Starting => .Pending
+        .Ready => .Proceed
+        .Failed => .Failed
+        .Cancelled => .Cancelled
+    }
+}
+
+test "login success is queued and resumes only after publication" {
+    let startup = new_startup()
+    assert emit_login_success(mut startup, 7, 10) == "queued"
+    assert emit_login_success(mut startup, 7, 11) == "queued"
+    assert startup.queued_login_success.len() == 2
+    assert startup.resumed_login_success.len() == 0
+    let resumed = publish_startup(mut startup)?
+    assert resumed.len() == 2
+    assert resumed[0].at == 10
+    assert resumed[1].at == 11
+    assert startup.phase is .Ready
+    assert startup.resumed_login_success.len() == 2
+    assert emit_login_success(mut startup, 7, 12) == "resumed"
+    assert startup.resumed_login_success.len() == 3
+}
+
+test "startup cancellation drops queued work and releases waiters" {
+    let startup = new_startup()
+    assert begin_wait(mut startup, 1) is .Pending
+    assert begin_wait(mut startup, 2) is .Pending
+    assert emit_login_success(mut startup, 7, 10) == "queued"
+    let dropped = cancel_startup(mut startup)
+    assert dropped == 1
+    assert startup.phase is .Cancelled
+    assert startup.cancelled_waiters == 2
+    assert startup.queued_login_success.len() == 0
+    assert emit_login_success(mut startup, 7, 11) == "dropped"
+    assert startup.dropped_events == 2
+    assert begin_wait(mut startup, 3) is .Cancelled
+    assert publish_startup(mut startup) is .Err(.InvalidState(_))
+}
+
+test "startup failure propagates to waiters and drops queued login" {
+    let startup = new_startup()
+    assert begin_wait(mut startup, 4) is .Pending
+    assert emit_login_success(mut startup, 9, 1) == "queued"
+    let dropped = fail_startup(mut startup, "database locked")
+    assert dropped == 1
+    assert startup.phase is .Failed
+    assert startup.failure == "database locked"
+    assert startup.failed_waiters == 1
+    assert current_wait_outcome(startup) is .Failed
+    assert begin_wait(mut startup, 5) is .Failed
+    assert emit_login_success(mut startup, 9, 2) == "dropped"
+}
+
+test "queued login events are scoped to the active account" {
+    let startup = new_startup()
+    set_active_account(mut startup, 7)
+    assert emit_login_success(mut startup, 8, 1) == "dropped"
+    assert emit_login_success(mut startup, 7, 2) == "queued"
+    assert startup.queued_login_success.len() == 1
+    set_active_account(mut startup, 9)
+    assert startup.queued_login_success.len() == 0
+    assert startup.dropped_events == 2
+    assert emit_login_success(mut startup, 9, 3) == "queued"
+    let resumed = publish_startup(mut startup)?
+    assert resumed.len() == 1
+    assert resumed[0].account_id == 9
+    set_active_account(mut startup, 10)
+    let _ = publish_startup(mut startup)
+    assert startup.resumed_login_success.len() == 1
+    assert emit_login_success(mut startup, 10, 4) == "resumed"
+}

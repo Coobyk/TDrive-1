@@ -1,0 +1,462 @@
+//! WebDAV path safety, percent-encoding and user-facing message sanitizing.
+//!
+//! All paths crossing this boundary are drive-relative: they start with `/`
+//! and are percent-decoded, NUL-free and free of traversal components before
+//! reaching a backend. Escaped separators (`%2f`, `%5c`) are rejected so a
+//! client cannot smuggle a segment past the router.
+
+namespace tdrive.mount_dav
+
+const HEX_DIGITS_LOWER: str = "0123456789abcdef"
+const HEX_DIGITS_UPPER: str = "0123456789ABCDEF"
+const SENSITIVE_FALLBACK: str = "Mount operation failed; retry or check the app logs"
+
+priv fn is_hex(character: u8) -> bool {
+    (character >= '0' && character <= '9') ||
+    (character >= 'a' && character <= 'f') ||
+    (character >= 'A' && character <= 'F')
+}
+
+priv fn hex_value(character: u8) -> Option<u8> {
+    if character >= '0' && character <= '9' {
+        return .Some(character - '0')
+    }
+    if character >= 'a' && character <= 'f' {
+        return .Some(character - 'a' + 10)
+    }
+    if character >= 'A' && character <= 'F' {
+        return .Some(character - 'A' + 10)
+    }
+    .None
+}
+
+/// True when an escaped path contains an encoded slash or backslash.
+pub fn has_encoded_separator(escaped: str) -> bool {
+    let index: u64 = 0
+    while index + 2 < escaped.len() {
+        if escaped.byte(index) == '%' {
+            let first = escaped.byte(index + 1)
+            let second = escaped.byte(index + 2)
+            if first == '2' && (second == 'f' || second == 'F') {
+                return true
+            }
+            if first == '5' && (second == 'c' || second == 'C') {
+                return true
+            }
+            index += 3
+        } else {
+            index += 1
+        }
+    }
+    false
+}
+
+/// Copies a substring as an owned string.
+pub fn text_slice(text: str, from: u64, to: u64) -> str {
+    text[from..to].clone()
+}
+
+/// Copies the tail of a string as an owned string.
+pub fn text_tail(text: str, from: u64) -> str {
+    text[from..].clone()
+}
+
+/// Percent-decodes a UTF-8 path. NUL bytes and malformed escapes are rejected.
+pub fn percent_decode(input: str) -> str fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    let index: u64 = 0
+    while index < input.len() {
+        let character = input.byte(index)
+        if character == '%' {
+            if index + 2 >= input.len() {
+                fail tdrive.core.Error.InvalidInput("truncated percent escape")
+            }
+            let .Some(high) = hex_value(input.byte(index + 1)) else {
+                fail tdrive.core.Error.InvalidInput("invalid percent escape")
+            }
+            let .Some(low) = hex_value(input.byte(index + 2)) else {
+                fail tdrive.core.Error.InvalidInput("invalid percent escape")
+            }
+            let decoded = high * 16 + low
+            if decoded == 0 {
+                fail tdrive.core.Error.InvalidInput("NUL is not allowed")
+            }
+            out.push_byte(decoded)
+            index += 3
+        } else {
+            if character == 0 {
+                fail tdrive.core.Error.InvalidInput("NUL is not allowed")
+            }
+            out.push_byte(character)
+            index += 1
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
+        _ => fail tdrive.core.Error.InvalidInput("path is not valid UTF-8")
+    }
+}
+
+/// Parses an escaped drive-relative path into the canonical absolute form.
+///
+/// Traversal components, backslashes, double slashes and NUL are rejected with
+/// `InvalidInput`; a relative path (missing leading `/`) is rejected as an
+/// absolute escape attempt.
+pub fn parse_relative_path(raw: str) -> str fails { tdrive.core.Error } {
+    if raw.is_empty() {
+        return "/"
+    }
+    if !raw.starts_with("/") {
+        fail tdrive.core.Error.InvalidInput("path must be absolute")
+    }
+    if has_encoded_separator(raw) {
+        fail tdrive.core.Error.InvalidInput("encoded path separators are not allowed")
+    }
+    if raw.contains("\\") {
+        fail tdrive.core.Error.InvalidInput("backslash is not allowed")
+    }
+    let decoded = percent_decode(raw)?
+    if !decoded.starts_with("/") {
+        fail tdrive.core.Error.InvalidInput("path must be absolute")
+    }
+    if decoded.contains("\\") {
+        fail tdrive.core.Error.InvalidInput("backslash is not allowed")
+    }
+    if decoded.starts_with("//") {
+        fail tdrive.core.Error.InvalidInput("empty path component")
+    }
+    let parts = decoded.split("/")
+    let kept: Vec<str> = []
+    let index: u64 = 0
+    while index < parts.len() {
+        let part = parts[index]
+        if part.is_empty() {
+            // Empty segments are collapsed; a leading `//` was rejected above.
+        } else if part == ".." {
+            fail tdrive.core.Error.InvalidInput("traversal component is not allowed")
+        } else if part != "." {
+            kept.push(part.clone())
+        }
+        index += 1
+    }
+    let joined = std.text.join(kept, "/")
+    tdrive.core.normalize_path("/$joined")
+}
+
+/// Strips a configured capability prefix and parses the remaining path.
+pub fn strip_capability(escaped_path: str, capability_path: str) -> str fails { tdrive.core.Error } {
+    if capability_path.is_empty() {
+        return parse_relative_path(escaped_path)?
+    }
+    if escaped_path == capability_path {
+        return parse_relative_path("/")?
+    }
+    if escaped_path.starts_with("$capability_path/") {
+        let remainder = escaped_path[capability_path.len()..]
+        return parse_relative_path(remainder)?
+    }
+    fail tdrive.core.Error.NotFound
+}
+
+/// Validates a WebDAV `Destination` header and returns its drive-relative path.
+pub fn parse_destination(value: str, authority: str, capability_path: str) -> str fails { tdrive.core.Error } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        fail tdrive.core.Error.InvalidInput("missing destination")
+    }
+    if trimmed.contains("#") || trimmed.contains("?") {
+        fail tdrive.core.Error.InvalidInput("destination must not include a query or fragment")
+    }
+    let path_part: str = "/".clone()
+    if trimmed.starts_with("http://") {
+        let rest = text_tail(trimmed, 7)
+        let slash: u64 = rest.len()
+        let index: u64 = 0
+        while index < rest.len() {
+            if rest.byte(index) == '/' {
+                slash = index
+                break
+            }
+            index += 1
+        }
+        let host = text_slice(rest, 0, slash)
+        if host.is_empty() || host.contains("@") {
+            fail tdrive.core.Error.InvalidInput("invalid destination authority")
+        }
+        if !authority.is_empty() && host != authority {
+            fail tdrive.core.Error.Protocol("destination authority mismatch")
+        }
+        if slash >= rest.len() {
+            path_part = "/"
+        } else {
+            path_part = text_tail(rest, slash)
+        }
+    } else if trimmed.starts_with("//") {
+        fail tdrive.core.Error.InvalidInput("network-path destination is not allowed")
+    } else if trimmed.starts_with("/") {
+        path_part = trimmed
+    } else {
+        fail tdrive.core.Error.InvalidInput("destination must be an absolute path or URL")
+    }
+    if has_encoded_separator(path_part) {
+        fail tdrive.core.Error.InvalidInput("encoded path separators are not allowed")
+    }
+    let relative_raw: str = "/".clone()
+    if capability_path.is_empty() {
+        relative_raw = path_part.clone()
+    } else if path_part == capability_path {
+        relative_raw = "/".clone()
+    } else if path_part.starts_with("$capability_path/") {
+        relative_raw = text_tail(path_part, capability_path.len())
+    } else {
+        fail tdrive.core.Error.Forbidden("destination is outside the mount root")
+    }
+    let clean = parse_relative_path(relative_raw)?
+    if clean == "/" {
+        fail tdrive.core.Error.Forbidden("destination cannot be the mount root")
+    }
+    clean
+}
+
+priv fn is_unreserved(byte: u8) -> bool {
+    (byte >= 'A' && byte <= 'Z') ||
+    (byte >= 'a' && byte <= 'z') ||
+    (byte >= '0' && byte <= '9') ||
+    byte == '-' || byte == '.' || byte == '_' || byte == '~'
+}
+
+/// Percent-encodes a path for use in an XML `href` or `Location` header.
+pub fn percent_encode_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(path)
+    for byte in bytes {
+        if is_unreserved(byte) || byte == '/' {
+            out.push_byte(byte)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_DIGITS_UPPER.byte(((byte >> 4) & 0x0f).to_u64()))
+            out.push_byte(HEX_DIGITS_UPPER.byte((byte & 0x0f).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds the encoded `href` for one entry under a capability prefix.
+pub fn href_for(capability_path: str, path: str, is_dir: bool) -> str {
+    let combined: str = "".clone()
+    if capability_path.is_empty() {
+        combined = path.clone()
+    } else if path == "/" {
+        combined = "$capability_path/"
+    } else {
+        combined = "$capability_path$path"
+    }
+    if is_dir && !combined.ends_with("/") {
+        combined.push("/")
+    }
+    percent_encode_path(combined)
+}
+
+/// Escapes text for XML element and attribute content.
+pub fn xml_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(text)
+    for byte in bytes {
+        if byte == '&' {
+            out.push_str("&amp;")
+        } else if byte == '<' {
+            out.push_str("&lt;")
+        } else if byte == '>' {
+            out.push_str("&gt;")
+        } else if byte == '"' {
+            out.push_str("&quot;")
+        } else if byte == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn contains_ascii_ignore_case(haystack: str, needle: str) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    let start: u64 = 0
+    while start <= limit {
+        let matched: bool = loop (offset: u64 = 0, ok: bool = true) {
+            if !ok {
+                break false
+            }
+            if offset == needle.len() {
+                break true
+            }
+            if ascii_lower(haystack.byte(start + offset)) != ascii_lower(needle.byte(offset)) {
+                break false
+            }
+            continue(offset + 1, true)
+        }
+        if matched {
+            return true
+        }
+        start += 1
+    }
+    false
+}
+
+/// Reports whether text may reveal a private mount endpoint, credential or token.
+pub fn contains_sensitive(value: str) -> bool {
+    contains_ascii_ignore_case(value, "tdrive-") ||
+    contains_ascii_ignore_case(value, "http://") ||
+    contains_ascii_ignore_case(value, "https://") ||
+    contains_ascii_ignore_case(value, "dav://") ||
+    contains_ascii_ignore_case(value, "localhost") ||
+    contains_ascii_ignore_case(value, "127.0.0.1") ||
+    contains_ascii_ignore_case(value, "authorization") ||
+    contains_ascii_ignore_case(value, "bearer ") ||
+    contains_ascii_ignore_case(value, "basic ") ||
+    contains_ascii_ignore_case(value, "opaquelocktoken:")
+}
+
+/// Normalizes user-facing mount text and replaces capability-bearing details.
+pub fn sanitize_message(message: str) -> str {
+    let cleaned = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(message)
+    for byte in bytes {
+        if byte < 0x20 || byte == 0x7f {
+            cleaned.push_byte(' ')
+        } else {
+            cleaned.push_byte(byte)
+        }
+    }
+    let text = cleaned.to_str() ?? ""
+    let fields = text.split(" ")
+    let words: Vec<str> = []
+    for field in fields {
+        let word = field.trim()
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    let joined = std.text.join(words, " ")
+    if contains_sensitive(joined) {
+        return SENSITIVE_FALLBACK.clone()
+    }
+    if joined.len() > 240 {
+        let boundary = joined.floor_char_boundary(240)
+        return text_slice(joined, 0, boundary)
+    }
+    joined
+}
+
+test "percent decoding accepts UTF-8 and rejects escapes" {
+    assert percent_decode("/a%20b/caf%C3%A9")? == "/a b/café"
+    let encoded = has_encoded_separator("/a%2Fb")
+    assert encoded
+    assert has_encoded_separator("/a%5cb")
+    assert !has_encoded_separator("/a%20b")
+    let nul: bool = try {
+        let _ = percent_decode("/a%00b")?
+        false
+    } catch {
+        _ => true
+    }
+    assert nul
+    let bad: bool = try {
+        let _ = percent_decode("/a%zz")?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad
+}
+
+test "relative paths reject traversal and normalize separators" {
+    assert parse_relative_path("/")? == "/"
+    assert parse_relative_path("/Photos//2024/")? == "/Photos/2024"
+    assert parse_relative_path("/a/./b")? == "/a/b"
+    let traversal: bool = try {
+        let _ = parse_relative_path("/a/../b")?
+        false
+    } catch {
+        _ => true
+    }
+    assert traversal
+    let escaped_separator: bool = try {
+        let _ = parse_relative_path("/a%2Fb")?
+        false
+    } catch {
+        _ => true
+    }
+    assert escaped_separator
+    let backslash: bool = try {
+        let _ = parse_relative_path("/a\\b")?
+        false
+    } catch {
+        _ => true
+    }
+    assert backslash
+    let relative: bool = try {
+        let _ = parse_relative_path("a/b")?
+        false
+    } catch {
+        _ => true
+    }
+    assert relative
+}
+
+test "capability paths are stripped and destinations stay inside root" {
+    assert strip_capability("/cap/files/a", "/cap")? == "/files/a"
+    assert strip_capability("/cap", "/cap")? == "/"
+    let outside: bool = try {
+        let _ = strip_capability("/other/a", "/cap")?
+        false
+    } catch {
+        _ => true
+    }
+    assert outside
+    assert parse_destination("http://127.0.0.1:1/cap/x", "127.0.0.1:1", "/cap")? == "/x"
+    assert parse_destination("/cap/y", "", "/cap")? == "/y"
+    let root: bool = try {
+        let _ = parse_destination("/cap", "", "/cap")?
+        false
+    } catch {
+        _ => true
+    }
+    assert root
+    let outside_dest: bool = try {
+        let _ = parse_destination("http://other/cap/x", "127.0.0.1:1", "/cap")?
+        false
+    } catch {
+        _ => true
+    }
+    assert outside_dest
+    let escape: bool = try {
+        let _ = parse_destination("/cap/%2e%2e/x", "", "/cap")?
+        false
+    } catch {
+        _ => true
+    }
+    assert escape
+}
+
+test "href encoding and XML escaping are deterministic" {
+    assert percent_encode_path("/a b/c&d") == "/a%20b/c%26d"
+    assert href_for("/cap", "/", true) == "/cap/"
+    assert href_for("/cap", "/dir", true) == "/cap/dir/"
+    assert href_for("", "/file.txt", false) == "/file.txt"
+    assert xml_escape("a & <b> \"q\" 's'") == "a &amp; &lt;b&gt; &quot;q&quot; &apos;s&apos;"
+}
+
+test "sensitive message redaction" {
+    assert contains_sensitive("Authorization: Bearer abc")
+    assert contains_sensitive("http://localhost:1234/cap")
+    assert contains_sensitive("opaquelocktoken:abc")
+    assert sanitize_message("Bearer secret-token") == "Mount operation failed; retry or check the app logs"
+    assert sanitize_message("plain\tfailure") == "plain failure"
+    assert !contains_sensitive("disk full")
+}

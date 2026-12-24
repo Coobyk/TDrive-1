@@ -1,0 +1,8 @@
+//! File and recursive folder downloads for TDrive.
+//!
+//! The package is split into pure planning, chunked transfer, conflict policy,
+//! folder job reporting and transactional publication. See `src/api.md`.
+
+namespace tdrive.downloads
+
+pub fn package_ready() -> bool { true }

@@ -1,0 +1,327 @@
+//! Gallery item classification, month keys, timeline ordering and cursors.
+
+namespace tdrive.gallery
+
+/// File metadata accepted from the projection or sync layer when building a
+/// gallery entry. `kind == .Other` falls back to MIME and extension detection.
+pub struct GalleryMeta {
+    pub file_id: str = ""
+    pub msg_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub folder_id: str = ""
+    pub name: str = ""
+    pub mime: str = ""
+    pub kind: tdrive.core.MediaKind = .Other
+    pub size: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub duration_ms: u64 = 0
+    pub taken_at: i64 = 0
+    pub upload_time: i64 = 0
+    pub encrypted: bool = false
+    pub watched: f64 = 0.0
+    pub content_hash: str = ""
+}
+
+/// A decoded keyset cursor key. Ordering is newest-first.
+pub struct GalleryCursor {
+    pub upload_time: i64 = 0
+    pub msg_id: i64 = 0
+    pub file_id: str = ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn file_extension_lower(name: str) -> str {
+    let trimmed = name.trim()
+    let last_sep: u64 = 0
+    let sep_found = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == '/' || c == '\\' {
+            last_sep = i + 1
+            sep_found = true
+        }
+        i += 1
+    }
+    let base: view str = if sep_found { trimmed[last_sep..trimmed.len()] } else { trimmed }
+    let dot: u64 = 0
+    let dot_found = false
+    let j: u64 = 0
+    while j < base.len() {
+        if base.byte(j) == '.' {
+            dot = j
+            dot_found = true
+        }
+        j += 1
+    }
+    if !dot_found || dot == 0 || dot + 1 >= base.len() {
+        return ""
+    }
+    ascii_lower(base[dot + 1..base.len()])
+}
+
+/// True when `needle` occurs in `haystack`, ignoring ASCII case.
+pub fn contains_ignore_case(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    let hay = ascii_lower(haystack)
+    let pin = ascii_lower(needle)
+    hay.contains(pin)
+}
+
+/// Maps a MIME type and file name to the broad gallery bucket.
+pub fn classify_media(mime: str, name: str) -> tdrive.core.MediaKind {
+    let normalized = ascii_lower(mime.trim())
+    if normalized.starts_with("image/") {
+        return .Image
+    }
+    if normalized.starts_with("video/") {
+        return .Video
+    }
+    if normalized.starts_with("audio/") {
+        return .Audio
+    }
+    if normalized.starts_with("text/") || normalized == "application/pdf" || normalized == "application/json" || normalized.starts_with("application/vnd.openxmlformats") || normalized.starts_with("application/msword") {
+        return .Document
+    }
+    let ext = file_extension_lower(name)
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "gif" || ext == "webp" || ext == "bmp" || ext == "heic" || ext == "heif" || ext == "svg" || ext == "avif" || ext == "tiff" || ext == "tif" {
+        return .Image
+    }
+    if ext == "mp4" || ext == "m4v" || ext == "mov" || ext == "qt" || ext == "webm" || ext == "mkv" || ext == "avi" || ext == "ts" || ext == "m2ts" || ext == "flv" || ext == "wmv" || ext == "ogv" {
+        return .Video
+    }
+    if ext == "mp3" || ext == "m4a" || ext == "aac" || ext == "wav" || ext == "flac" || ext == "oga" || ext == "ogg" || ext == "opus" {
+        return .Audio
+    }
+    if ext == "pdf" || ext == "txt" || ext == "md" || ext == "doc" || ext == "docx" || ext == "rtf" || ext == "odt" {
+        return .Document
+    }
+    .Other
+}
+
+/// Builds the canonical gallery item. Missing capture time falls back to the
+/// upload time so month buckets, ordering and anchors share one clock.
+pub fn build_gallery_item(meta: GalleryMeta) -> tdrive.core.GalleryItem {
+    let kind = if meta.kind is .Other { classify_media(meta.mime, meta.name) } else { meta.kind }
+    let taken = if meta.taken_at > 0 { meta.taken_at } else { meta.upload_time }
+    tdrive.core.GalleryItem {
+        file_id: meta.file_id.clone()
+        msg_id: meta.msg_id
+        name: meta.name.clone()
+        mime: meta.mime.clone()
+        kind: kind
+        size: meta.size
+        width: meta.width
+        height: meta.height
+        duration_ms: meta.duration_ms
+        taken_at: taken
+        upload_time: meta.upload_time
+        encrypted: meta.encrypted
+        watched: meta.watched
+    }
+}
+
+/// Deterministic newest-first ordering: upload time, then message id, then the
+/// stable file id as the final tie-breaker.
+pub fn timeline_compare(a: tdrive.core.GalleryItem, b: tdrive.core.GalleryItem) -> Ordering {
+    if a.upload_time > b.upload_time {
+        return .Less
+    }
+    if a.upload_time < b.upload_time {
+        return .Greater
+    }
+    if a.msg_id > b.msg_id {
+        return .Less
+    }
+    if a.msg_id < b.msg_id {
+        return .Greater
+    }
+    std.text.cmp(a.file_id, b.file_id)
+}
+
+pub fn timeline_before(a: tdrive.core.GalleryItem, b: tdrive.core.GalleryItem) -> bool {
+    timeline_compare(a, b) is .Less
+}
+
+/// Cursor key matching the item's position in the timeline.
+pub fn GalleryItem.cursor(item: tdrive.core.GalleryItem) -> GalleryCursor {
+    GalleryCursor {
+        upload_time: item.upload_time
+        msg_id: item.msg_id
+        file_id: item.file_id.clone()
+    }
+}
+
+/// Opaque cursor text: `upload_time:msg_id:file_id`.
+pub fn encode_gallery_cursor(item: tdrive.core.GalleryItem) -> str {
+    let time = item.upload_time
+    let msg = item.msg_id
+    "$time:$msg:${item.file_id}"
+}
+
+priv fn colon_at(s: str, start: u64) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == ':' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses a cursor produced by `encode_gallery_cursor`.
+pub fn decode_gallery_cursor(text: str) -> Option<GalleryCursor> {
+    if text.len() > 512 {
+        return .None
+    }
+    let .Some(first) = colon_at(text, 0) else {
+        return .None
+    }
+    let .Some(second) = colon_at(text, first + 1) else {
+        return .None
+    }
+    if first == 0 || second == first + 1 || second + 1 >= text.len() {
+        return .None
+    }
+    let time_text = text[0..first]
+    let msg_text = text[first + 1..second]
+    let file_text = text[second + 1..text.len()]
+    if file_text.is_empty() {
+        return .None
+    }
+    let upload_time = std.num.parse_i64(time_text) catch {
+        _ => return .None
+    }
+    let msg_id = std.num.parse_i64(msg_text) catch {
+        _ => return .None
+    }
+    .Some(GalleryCursor { upload_time: upload_time, msg_id: msg_id, file_id: file_text.clone() })
+}
+
+/// Compares an item against a cursor key in the same newest-first order.
+pub fn cursor_compare(item: tdrive.core.GalleryItem, cursor: GalleryCursor) -> Ordering {
+    if item.upload_time > cursor.upload_time {
+        return .Less
+    }
+    if item.upload_time < cursor.upload_time {
+        return .Greater
+    }
+    if item.msg_id > cursor.msg_id {
+        return .Less
+    }
+    if item.msg_id < cursor.msg_id {
+        return .Greater
+    }
+    std.text.cmp(item.file_id, cursor.file_id)
+}
+
+/// `YYYY-MM` bucket for a unix timestamp, or `unknown` for epoch zero.
+pub fn month_key(timestamp: i64) -> str {
+    if timestamp <= 0 {
+        return "unknown"
+    }
+    let days = timestamp / 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    let _ = day
+    let month_text = if month < 10 { "0${std.text.show(month)}" } else { std.text.show(month) }
+    "${std.text.show(year)}-$month_text"
+}
+
+/// Month bucket for a gallery item, using the captured-time fallback.
+pub fn item_month(item: tdrive.core.GalleryItem) -> str {
+    let clock = if item.taken_at > 0 { item.taken_at } else { item.upload_time }
+    month_key(clock)
+}
+
+test "media classification prefers mime then extension" {
+    assert classify_media("image/jpeg", "x.bin") is .Image
+    assert classify_media("video/mp4", "x") is .Video
+    assert classify_media("audio/ogg", "x") is .Audio
+    assert classify_media("application/pdf", "x") is .Document
+    assert classify_media("", "photo.HEIC") is .Image
+    assert classify_media("", "clip.mov") is .Video
+    assert classify_media("", "song.flac") is .Audio
+    assert classify_media("", "readme.txt") is .Document
+    assert classify_media("", "blob.bin") is .Other
+}
+
+test "item building falls back to upload time" {
+    let meta = GalleryMeta {
+        file_id: "f:1"
+        msg_id: 10
+        name: "photo.jpg"
+        upload_time: 1_700_000_000
+    }
+    let item = build_gallery_item(meta)
+    assert item.taken_at == 1_700_000_000
+    assert item.kind is .Image
+    assert item.upload_time == 1_700_000_000
+    let explicit = build_gallery_item(GalleryMeta {
+        file_id: "f:2"
+        msg_id: 11
+        name: "photo.jpg"
+        taken_at: 1_600_000_000
+        upload_time: 1_700_000_000
+    })
+    assert explicit.taken_at == 1_600_000_000
+}
+
+test "timeline order is stable on ties" {
+    let a = tdrive.core.GalleryItem { file_id: "f:a", msg_id: 5, upload_time: 100 }
+    let b = tdrive.core.GalleryItem { file_id: "f:b", msg_id: 5, upload_time: 100 }
+    let newer = tdrive.core.GalleryItem { file_id: "f:z", msg_id: 6, upload_time: 100 }
+    assert timeline_before(newer, a)
+    assert timeline_before(a, b)
+    assert !timeline_before(b, a)
+}
+
+test "cursors round trip and validate" {
+    let item = tdrive.core.GalleryItem { file_id: "f:42", msg_id: 7, upload_time: 1_700_000_000 }
+    let cursor = encode_gallery_cursor(item)
+    let decoded = decode_gallery_cursor(cursor)
+    let .Some(c) = decoded else {
+        assert false
+        return
+    }
+    assert c.upload_time == 1_700_000_000
+    assert c.msg_id == 7
+    assert c.file_id == "f:42"
+    assert decode_gallery_cursor("nonsense") is .None
+    assert decode_gallery_cursor("1:2:") is .None
+    assert decode_gallery_cursor("x:2:f:1") is .None
+}
+
+test "month keys format civil dates" {
+    assert month_key(0) == "unknown"
+    assert month_key(1_700_000_000) == "2023-11"
+    assert month_key(1_735_689_600) == "2025-01"
+    let item = tdrive.core.GalleryItem { file_id: "f:1", taken_at: 0, upload_time: 1_700_000_000 }
+    assert item_month(item) == "2023-11"
+}

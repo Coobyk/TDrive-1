@@ -1,0 +1,144 @@
+//! Transport boundary for upload sends.
+//!
+//! The upload planner and state machine never touch Telegram directly: they
+//! call this small trait, so tests script sends, flood waits, uncertain
+//! acceptance and projection failures without a network.
+
+namespace tdrive.uploads
+
+@derive(Copy, Eq)
+pub enum SendOutcome {
+    /// Telegram accepted the send and returned this message id.
+    Accepted(i64)
+    /// The send may have reached Telegram but no receipt came back.
+    Uncertain
+    /// The send failed; the wait-ms slot carries the server-directed cooldown
+    /// for `.FloodWait`.
+    Failed(FailureKind, u64)
+}
+
+pub struct DocumentSend {
+    pub upload_uuid: str
+    pub name: str
+    pub stored_size: u64
+    pub plain_size: u64
+    pub encrypted: bool
+    pub random_id: i64
+}
+
+pub struct PartSend {
+    pub upload_uuid: str
+    pub index: u32
+    pub count: u32
+    pub offset: u64
+    pub length: u64
+    pub random_id: i64
+}
+
+pub struct ManifestSend {
+    pub upload_uuid: str
+    pub name: str
+    pub stored_size: u64
+    pub plain_size: u64
+    pub encrypted: bool
+    pub part_count: u32
+    pub random_id: i64
+}
+
+@derive(Copy, Eq)
+pub enum ReceiptKind {
+    Document
+    Part
+    Manifest
+}
+
+pub struct Receipt {
+    pub upload_uuid: str
+    pub kind: ReceiptKind
+    pub msg_id: i64
+    pub part_index: u32
+}
+
+/// The transport contract required by `execute_upload` and `resume_upload`.
+///
+/// `project` models the local projection receipt: returning `false` means the
+/// remote file exists but its local index entry is still pending.
+/// `discard_parts` is only called when a multipart upload failed before the
+/// manifest send was attempted.
+pub trait Transport {
+    fn send_document(mut x: r#Self, request: DocumentSend) -> SendOutcome
+    fn send_part(mut x: r#Self, request: PartSend) -> SendOutcome
+    fn send_manifest(mut x: r#Self, request: ManifestSend) -> SendOutcome
+    fn project(mut x: r#Self, receipt: Receipt) -> bool
+    fn discard_parts(mut x: r#Self, upload_uuid: str, msg_ids: [i64]) -> bool
+}
+
+/// In-memory transport that records every call and replays scripted outcomes.
+/// Tests use it to pin send order, random ids and retry behaviour.
+pub struct ScriptedTransport {
+    pub document_outcomes: Vec<SendOutcome> = []
+    pub part_outcomes: Vec<SendOutcome> = []
+    pub manifest_outcomes: Vec<SendOutcome> = []
+    pub project_ok: bool = true
+    pub discard_ok: bool = true
+    pub document_sends: u32 = 0
+    pub part_sends: u32 = 0
+    pub manifest_sends: u32 = 0
+    pub discard_calls: u32 = 0
+    pub sent_part_indices: Vec<u32> = []
+    pub sent_part_random_ids: Vec<i64> = []
+    pub document_random_ids: Vec<i64> = []
+    pub manifest_random_ids: Vec<i64> = []
+    pub next_msg_id: i64 = 100
+    pub document_cursor: u32 = 0
+    pub part_cursor: u32 = 0
+    pub manifest_cursor: u32 = 0
+}
+
+pub fn ScriptedTransport.new() -> ScriptedTransport {
+    ScriptedTransport {}
+}
+
+priv fn next_outcome(outcomes: [SendOutcome], cursor: u32, default_msg: i64) -> SendOutcome {
+    if cursor.to_u64() < outcomes.len() {
+        outcomes[cursor.to_u64()]
+    } else {
+        .Accepted(default_msg)
+    }
+}
+
+impl Transport for ScriptedTransport {
+    fn send_document(mut t: ScriptedTransport, request: DocumentSend) -> SendOutcome {
+        t.document_sends += 1
+        t.document_random_ids.push(request.random_id)
+        let outcome = next_outcome(t.document_outcomes, t.document_cursor, t.next_msg_id)
+        t.document_cursor += 1
+        outcome
+    }
+
+    fn send_part(mut t: ScriptedTransport, request: PartSend) -> SendOutcome {
+        t.part_sends += 1
+        t.sent_part_indices.push(request.index)
+        t.sent_part_random_ids.push(request.random_id)
+        let outcome = next_outcome(t.part_outcomes, t.part_cursor, t.next_msg_id + request.index.to_i64())
+        t.part_cursor += 1
+        outcome
+    }
+
+    fn send_manifest(mut t: ScriptedTransport, request: ManifestSend) -> SendOutcome {
+        t.manifest_sends += 1
+        t.manifest_random_ids.push(request.random_id)
+        let outcome = next_outcome(t.manifest_outcomes, t.manifest_cursor, t.next_msg_id + 50)
+        t.manifest_cursor += 1
+        outcome
+    }
+
+    fn project(mut t: ScriptedTransport, receipt: Receipt) -> bool {
+        t.project_ok
+    }
+
+    fn discard_parts(mut t: ScriptedTransport, upload_uuid: str, msg_ids: [i64]) -> bool {
+        t.discard_calls += 1
+        t.discard_ok
+    }
+}

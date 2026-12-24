@@ -1,0 +1,262 @@
+//! HTTP range semantics for media byte streams.
+//!
+//! The local media server accepts `bytes=` requests, coalesces adjacent or
+//! overlapping ranges, and builds `200`, `206`, `416` and multi-range
+//! `multipart/byteranges` responses over a caller-supplied byte source.
+
+namespace tdrive.media
+
+@derive(Copy, Eq)
+pub enum RangeOutcome {
+    Full
+    Partial
+    Multiple
+    Unsatisfiable
+}
+
+pub struct RangePlan {
+    pub outcome: RangeOutcome = .Full
+    pub ranges: Vec<tdrive.core.ByteRange> = []
+    pub total: u64 = 0
+    pub content_range: str = ""
+}
+
+pub struct RangeResponse {
+    pub status: u16 = 200
+    pub accept_ranges: str = "bytes"
+    pub content_type: str = "application/octet-stream"
+    pub content_range: str = ""
+    pub content_length: u64 = 0
+    pub body: Vec<u8> = []
+}
+
+pub fn unsatisfiable_content_range(total: u64) -> str {
+    "bytes */$total"
+}
+
+pub fn full_plan(total: u64) -> RangePlan {
+    let ranges: Vec<tdrive.core.ByteRange> = []
+    if total > 0 {
+        ranges.push(tdrive.core.ByteRange { start: 0, end: total })
+    }
+    RangePlan { outcome: .Full, ranges: ranges, total: total, content_range: "" }
+}
+
+priv fn unsatisfiable_plan(total: u64) -> RangePlan {
+    RangePlan {
+        outcome: .Unsatisfiable
+        total: total
+        content_range: unsatisfiable_content_range(total)
+    }
+}
+
+/// Parses one or more `bytes=` ranges, rejects anything else, and coalesces
+/// overlapping or adjacent ranges. Invalid input becomes `Unsatisfiable` so the
+/// HTTP layer answers `416` with `Content-Range: bytes */<total>`.
+pub fn parse_ranges(header: str, total: u64) -> RangePlan {
+    let trimmed = header.trim()
+    if trimmed.is_empty() {
+        return full_plan(total)
+    }
+    if total == 0 || !trimmed.starts_with("bytes=") {
+        return unsatisfiable_plan(total)
+    }
+    let spec = trimmed[6..trimmed.len()].clone()
+    let parts = spec.split(",")
+    let parsed: Vec<tdrive.core.ByteRange> = []
+    for part in parts {
+        let piece = part.trim()
+        if piece.is_empty() {
+            return unsatisfiable_plan(total)
+        }
+        let raw = "bytes=$piece"
+        let range = tdrive.core.parse_range(raw, total) catch {
+            tdrive.core.Error.InvalidInput(_) => return unsatisfiable_plan(total)
+            tdrive.core.Error.NotSupported => return unsatisfiable_plan(total)
+            _ => return unsatisfiable_plan(total)
+        }
+        parsed.push(range)
+    }
+    if parsed.len() == 0 {
+        return unsatisfiable_plan(total)
+    }
+    parsed.sort_by { a, b => a.start.cmp(b.start) }
+    let merged: Vec<tdrive.core.ByteRange> = []
+    for range in parsed {
+        if merged.len() > 0 {
+            let last_idx = merged.len() - 1
+            let last = merged[last_idx]
+            if range.start <= last.end {
+                let end = if range.end > last.end { range.end } else { last.end }
+                merged[last_idx] = tdrive.core.ByteRange { start: last.start, end: end }
+                continue
+            }
+        }
+        merged.push(range)
+    }
+    if merged.len() == 1 {
+        let only = merged[0]
+        RangePlan {
+            outcome: .Partial
+            ranges: merged
+            total: total
+            content_range: tdrive.core.range_header(only, total)
+        }
+    } else {
+        RangePlan { outcome: .Multiple, ranges: merged, total: total, content_range: "" }
+    }
+}
+
+/// Copies one range out of a caller-supplied source buffer, clipping at the end.
+pub fn slice_for(source: [u8], range: tdrive.core.ByteRange) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if range.end <= range.start || range.start >= source.len() {
+        return out
+    }
+    let end = if range.end > source.len() { source.len() } else { range.end }
+    let i: u64 = range.start
+    while i < end {
+        out.push(source[i])
+        i += 1
+    }
+    out
+}
+
+/// Copies every planned range into one body buffer.
+pub fn slice_body(source: [u8], plan: RangePlan) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if plan.outcome is .Unsatisfiable {
+        return out
+    }
+    for range in plan.ranges {
+        let piece = slice_for(source, range)
+        out.push_bytes(piece)
+    }
+    out
+}
+
+priv fn multipart_body(source: [u8], plan: RangePlan, content_type: str, boundary: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for range in plan.ranges {
+        let head = "--$boundary\r\nContent-Type: $content_type\r\nContent-Range: ${tdrive.core.range_header(range, plan.total)}\r\n\r\n"
+        out.push_bytes(std.bytes.of_str(head))
+        out.push_bytes(slice_for(source, range))
+        out.push_bytes(std.bytes.of_str("\r\n"))
+    }
+    out.push_bytes(std.bytes.of_str("--$boundary--\r\n"))
+    out
+}
+
+/// Builds the HTTP status, headers and body for a `Range` header against a
+/// caller-supplied source buffer. `HEAD` responses retain `Content-Length` but
+/// carry an empty body.
+pub fn build_slice_response(source: [u8], header: str, is_head: bool, content_type: str, boundary: str) -> RangeResponse {
+    let total = source.len()
+    let plan = parse_ranges(header, total)
+    match plan.outcome {
+        .Unsatisfiable => RangeResponse {
+            status: 416
+            content_type: content_type.clone()
+            content_range: plan.content_range
+            content_length: 0
+            body: []
+        }
+        .Full => {
+            let length = total
+            let body = if is_head { [] } else { slice_for(source, tdrive.core.ByteRange { start: 0, end: total }) }
+            RangeResponse {
+                status: 200
+                content_type: content_type.clone()
+                content_range: ""
+                content_length: length
+                body: body
+            }
+        }
+        .Partial => {
+            let range = plan.ranges[0]
+            let full_body = slice_for(source, range)
+            let length = full_body.len()
+            let body = if is_head { [] } else { full_body }
+            RangeResponse {
+                status: 206
+                content_type: content_type.clone()
+                content_range: plan.content_range
+                content_length: length
+                body: body
+            }
+        }
+        .Multiple => {
+            let full_body = multipart_body(source, plan, content_type, boundary)
+            let length = full_body.len()
+            let body = if is_head { [] } else { full_body }
+            RangeResponse {
+                status: 206
+                content_type: "multipart/byteranges; boundary=$boundary"
+                content_range: ""
+                content_length: length
+                body: body
+            }
+        }
+    }
+}
+
+test "single ranges produce partial content" {
+    let source: Vec<u8> = [10u8, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    let head = build_slice_response(source, "bytes=2-5", false, "video/mp4", "b")
+    assert head.status == 206
+    assert head.content_range == "bytes 2-5/10"
+    assert head.content_length == 4
+    assert head.accept_ranges == "bytes"
+    assert head.body.len() == 4
+    assert head.body[0] == 12 && head.body[3] == 15
+}
+
+test "invalid ranges answer 416 with the total size" {
+    let source: Vec<u8> = [1u8, 2, 3, 4]
+    let bad = build_slice_response(source, "bytes=10-20", false, "video/mp4", "b")
+    assert bad.status == 416
+    assert bad.content_range == "bytes */4"
+    assert bad.content_length == 0
+    assert bad.body.len() == 0
+    let plan = parse_ranges("items=0-1", 4)
+    assert plan.outcome is .Unsatisfiable
+    assert plan.content_range == "bytes */4"
+}
+
+test "head keeps length and omits the body" {
+    let source: Vec<u8> = [1u8, 2, 3, 4, 5]
+    let head = build_slice_response(source, "bytes=1-3", true, "audio/mpeg", "b")
+    assert head.status == 206
+    assert head.content_length == 3
+    assert head.body.len() == 0
+    let whole = build_slice_response(source, "", true, "audio/mpeg", "b")
+    assert whole.status == 200
+    assert whole.content_length == 5
+    assert whole.body.len() == 0
+}
+
+test "adjacent and overlapping ranges coalesce" {
+    let plan = parse_ranges("bytes=0-9,10-19", 100)
+    assert plan.outcome is .Partial
+    assert plan.ranges.len() == 1
+    assert plan.ranges[0].start == 0 && plan.ranges[0].end == 20
+    assert plan.content_range == "bytes 0-19/100"
+    let overlap = parse_ranges("bytes=20-29,0-9,10-19", 100)
+    assert overlap.outcome is .Partial
+    assert overlap.ranges.len() == 1
+    assert overlap.ranges[0].end == 30
+}
+
+test "disjoint ranges become a safe multipart response" {
+    let source: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let plan = parse_ranges("bytes=0-1,5-6", 10)
+    assert plan.outcome is .Multiple
+    assert plan.ranges.len() == 2
+    let response = build_slice_response(source, "bytes=0-1,5-6", false, "text/plain", "BOUND")
+    assert response.status == 206
+    assert response.content_type == "multipart/byteranges; boundary=BOUND"
+    let text = std.text.from_utf8_lossy(response.body)
+    assert text.contains("Content-Range: bytes 0-1/10")
+    assert text.contains("Content-Range: bytes 5-6/10")
+    assert text.contains("--BOUND--")
+}

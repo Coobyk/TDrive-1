@@ -1,0 +1,437 @@
+//! Personal-drive setup, candidate ranking and per-drive encryption policy.
+//!
+//! Discovery is read-only. Ranking puts a default-titled `TDrive` channel
+//! first, then channels with activity, then the oldest channel. Only the first
+//! candidate is recommended, and only when its title is the default one.
+//! Encryption policy is keyed to the personal drive and never follows the
+//! browsed drive, so opening a shared drive never changes upload encryption.
+
+namespace tdrive.shared
+
+pub const PERSONAL_STATUS_READY: str = "ready"
+pub const PERSONAL_STATUS_SELECTION_REQUIRED: str = "selection_required"
+pub const PERSONAL_STATUS_CREATING: str = "creating"
+pub const DEFAULT_PERSONAL_TITLE: str = "TDrive"
+pub const UNTITLED_PERSONAL_TITLE: str = "Untitled channel"
+
+@derive(Copy, Eq)
+pub enum PersonalDriveError {
+    InvalidSelection
+    CandidateMissing
+    NotPersonal
+    InvalidState
+}
+
+pub fn PersonalDriveError.code(e: PersonalDriveError) -> str {
+    match e {
+        .InvalidSelection => "personal_drive_invalid_selection"
+        .CandidateMissing => "personal_drive_candidate_missing"
+        .NotPersonal => "not_personal_drive"
+        .InvalidState => "personal_drive_invalid_state",
+    }
+}
+
+pub struct OwnedChannel {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub created_at: i64 = 0
+    pub has_activity: bool = false
+}
+
+pub struct DriveCandidate {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub created_at: i64 = 0
+    pub has_activity: bool = false
+    pub recommended: bool = false
+    pub activity_hint: str = ""
+}
+
+pub struct PersonalDriveSetup {
+    pub status: str = PERSONAL_STATUS_SELECTION_REQUIRED
+    pub active_drive_id: i64 = 0
+    pub configured_drive_id: i64 = 0
+    pub active_title: str = ""
+    pub pending_created_id: i64 = 0
+    pub pending_title: str = ""
+    pub candidates: Vec<DriveCandidate> = []
+    pub last_error: str = ""
+}
+
+priv fn lower_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b - 'A' + 'a')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn display_title(title: str) -> str {
+    let trimmed = title.trim()
+    if trimmed.is_empty() {
+        return UNTITLED_PERSONAL_TITLE.clone()
+    }
+    trimmed
+}
+
+priv fn is_default_title(title: str) -> bool {
+    lower_text(title.trim()) == "tdrive"
+}
+
+priv fn compare_channels(a: view OwnedChannel, b: view OwnedChannel) -> std.Ordering {
+    let a_default = is_default_title(a.title)
+    let b_default = is_default_title(b.title)
+    if a_default != b_default {
+        if a_default {
+            return .Less
+        }
+        return .Greater
+    }
+    if a.has_activity != b.has_activity {
+        if a.has_activity {
+            return .Less
+        }
+        return .Greater
+    }
+    if a.created_at != b.created_at {
+        if a.created_at < b.created_at {
+            return .Less
+        }
+        return .Greater
+    }
+    let a_title = lower_text(a.title)
+    let b_title = lower_text(b.title)
+    if a_title != b_title {
+        if a_title < b_title {
+            return .Less
+        }
+        return .Greater
+    }
+    if a.id < b.id {
+        return .Less
+    }
+    if a.id > b.id {
+        return .Greater
+    }
+    .Equal
+}
+
+pub fn rank_personal_channels(owned: Vec<OwnedChannel>) -> Vec<DriveCandidate> {
+    let seen: Vec<i64> = []
+    let unique: Vec<OwnedChannel> = []
+    for channel in owned {
+        if channel.id <= 0 {
+            continue
+        }
+        if seen.contains(channel.id) {
+            continue
+        }
+        seen.push(channel.id)
+        unique.push(OwnedChannel {
+            id: channel.id,
+            title: channel.title.trim(),
+            created_at: channel.created_at,
+            has_activity: channel.has_activity,
+        })
+    }
+    unique.sort_by { a, b => compare_channels(a, b) }
+    let result: Vec<DriveCandidate> = []
+    let index: u64 = 0
+    while index < unique.len() {
+        let channel = unique[index]
+        let recommended = index == 0 && is_default_title(channel.title)
+        let hint = if channel.has_activity { "has_activity" } else { "empty" }
+        result.push(DriveCandidate {
+            id: channel.id,
+            title: display_title(channel.title),
+            created_at: channel.created_at,
+            has_activity: channel.has_activity,
+            recommended,
+            activity_hint: hint,
+        })
+        index += 1
+    }
+    result
+}
+
+pub fn prepare_personal_drive(configured_drive_id: i64) -> Result<PersonalDriveSetup, PersonalDriveError> {
+    if configured_drive_id < 0 {
+        return .Err(.InvalidSelection)
+    }
+    if configured_drive_id > 0 {
+        return .Ok(PersonalDriveSetup {
+            status: PERSONAL_STATUS_READY.clone(),
+            active_drive_id: configured_drive_id,
+            configured_drive_id,
+        })
+    }
+    .Ok(PersonalDriveSetup {})
+}
+
+pub fn discover_personal_candidates(
+    mut setup: PersonalDriveSetup,
+    owned: Vec<OwnedChannel>,
+) -> Vec<DriveCandidate> {
+    let candidates = rank_personal_channels(owned)
+    setup.candidates.clear()
+    for candidate in candidates {
+        setup.candidates.push(candidate.clone())
+    }
+    candidates
+}
+
+pub fn select_existing_drive(
+    mut setup: PersonalDriveSetup,
+    drive_id: i64,
+    owned: Vec<OwnedChannel>,
+) -> Result<PersonalDriveSetup, PersonalDriveError> {
+    if drive_id <= 0 {
+        return .Err(.InvalidSelection)
+    }
+    if setup.configured_drive_id != 0 {
+        setup.active_drive_id = setup.configured_drive_id
+        setup.status = PERSONAL_STATUS_READY.clone()
+        return .Ok(setup.clone())
+    }
+    let matched = false
+    let selected_title: str = ""
+    for channel in owned {
+        if channel.id == drive_id {
+            matched = true
+            selected_title = display_title(channel.title)
+            break
+        }
+    }
+    if !matched {
+        setup.last_error = "candidate_missing"
+        return .Err(.CandidateMissing)
+    }
+    setup.configured_drive_id = drive_id
+    setup.active_drive_id = drive_id
+    setup.active_title = selected_title
+    setup.status = PERSONAL_STATUS_READY.clone()
+    setup.last_error = ""
+    .Ok(setup.clone())
+}
+
+pub fn begin_create_drive(
+    mut setup: PersonalDriveSetup,
+    new_drive_id: i64,
+    title: str,
+) -> Result<PersonalDriveSetup, PersonalDriveError> {
+    if setup.configured_drive_id != 0 {
+        setup.active_drive_id = setup.configured_drive_id
+        setup.status = PERSONAL_STATUS_READY.clone()
+        return .Ok(setup.clone())
+    }
+    if setup.pending_created_id != 0 {
+        return .Ok(setup.clone())
+    }
+    if new_drive_id <= 0 {
+        return .Err(.InvalidSelection)
+    }
+    setup.pending_created_id = new_drive_id
+    setup.pending_title = display_title(title)
+    setup.status = PERSONAL_STATUS_CREATING.clone()
+    .Ok(setup.clone())
+}
+
+pub fn commit_created_drive(mut setup: PersonalDriveSetup) -> Result<PersonalDriveSetup, PersonalDriveError> {
+    if setup.pending_created_id <= 0 {
+        return .Err(.InvalidState)
+    }
+    setup.configured_drive_id = setup.pending_created_id
+    setup.active_drive_id = setup.pending_created_id
+    setup.active_title = setup.pending_title.clone()
+    setup.pending_created_id = 0
+    setup.pending_title = ""
+    setup.status = PERSONAL_STATUS_READY.clone()
+    setup.last_error = ""
+    .Ok(setup.clone())
+}
+
+pub fn create_personal_drive(
+    mut setup: PersonalDriveSetup,
+    new_drive_id: i64,
+    title: str,
+) -> Result<PersonalDriveSetup, PersonalDriveError> {
+    if setup.configured_drive_id != 0 {
+        setup.active_drive_id = setup.configured_drive_id
+        setup.status = PERSONAL_STATUS_READY.clone()
+        return .Ok(setup.clone())
+    }
+    setup = begin_create_drive(mut setup, new_drive_id, title)?
+    commit_created_drive(mut setup)
+}
+
+/// Builds the registered `Drive` row for the active personal drive. Shared
+/// drives always clear the personal-backfill flag.
+pub fn make_personal_drive_row(
+    drive_id: i64,
+    title: str,
+    created_at: i64,
+    now: i64,
+) -> tdrive.core.Drive {
+    tdrive.core.Drive {
+        id: drive_id,
+        title: display_title(title),
+        kind: .Personal,
+        joined_at: created_at,
+        last_viewed_msg: 0,
+        initial_sync_done: false,
+        personal_backfill_done: false,
+        needs_projection_rebuild: false,
+        pts: 0,
+    }
+}
+
+/// Marks the configured drive active after its local recovery succeeds.
+pub fn activate_personal_drive(
+    mut setup: PersonalDriveSetup,
+    drive: tdrive.core.Drive,
+) -> Result<PersonalDriveSetup, PersonalDriveError> {
+    if drive.id <= 0 {
+        return .Err(.InvalidSelection)
+    }
+    if !(drive.kind is .Personal) {
+        setup.last_error = "not_personal"
+        return .Err(.NotPersonal)
+    }
+    setup.active_drive_id = drive.id
+    setup.configured_drive_id = drive.id
+    setup.active_title = display_title(drive.title)
+    setup.status = PERSONAL_STATUS_READY.clone()
+    setup.last_error = ""
+    .Ok(setup.clone())
+}
+
+/// Encryption is bound to the personal drive only. Browsing a shared drive
+/// leaves the personal encryption policy intact but does not encrypt it.
+pub struct EncryptionPolicy {
+    pub personal_drive_id: i64 = 0
+    pub enabled: bool = false
+    pub vault_unlocked: bool = false
+    pub browsed_drive_id: i64 = 0
+}
+
+pub fn encryption_applies(policy: EncryptionPolicy) -> bool {
+    policy.enabled && policy.personal_drive_id > 0 && policy.browsed_drive_id == policy.personal_drive_id
+}
+
+pub fn should_encrypt_upload(policy: EncryptionPolicy) -> bool {
+    policy.vault_unlocked && encryption_applies(policy)
+}
+
+pub fn set_browsed_drive(policy: EncryptionPolicy, drive_id: i64) -> EncryptionPolicy {
+    EncryptionPolicy {
+        personal_drive_id: policy.personal_drive_id,
+        enabled: policy.enabled,
+        vault_unlocked: policy.vault_unlocked,
+        browsed_drive_id: drive_id,
+    }
+}
+
+test "personal drive ranking prefers default title, activity and age" {
+    let owned: Vec<OwnedChannel> = [
+        OwnedChannel { id: 1, title: "TDrive", created_at: 300, has_activity: false },
+        OwnedChannel { id: 2, title: "archive", created_at: 100, has_activity: true },
+        OwnedChannel { id: 3, title: "  tdrive  ", created_at: 200, has_activity: true },
+        OwnedChannel { id: 0, title: "ignored", created_at: 1 },
+        OwnedChannel { id: 2, title: "archive duplicate", created_at: 50 },
+        OwnedChannel { id: 4, title: "TDrive", created_at: 250 },
+    ]
+    let ranked = rank_personal_channels(owned)
+    assert ranked.len() == 4
+    assert ranked[0].id == 3
+    assert ranked[0].recommended
+    assert ranked[0].activity_hint == "has_activity"
+    assert ranked[1].id == 4
+    assert !ranked[1].recommended
+    assert ranked[2].id == 1
+    assert ranked[3].id == 2
+}
+
+test "no personal candidate is recommended without the default title" {
+    let owned: Vec<OwnedChannel> = [
+        OwnedChannel { id: 7, title: "Archive", created_at: 1, has_activity: true },
+        OwnedChannel { id: 8, title: "Photos", created_at: 2 },
+    ]
+    let ranked = rank_personal_channels(owned)
+    assert ranked[0].id == 7
+    assert !ranked[0].recommended
+    assert !ranked[1].recommended
+}
+
+test "compose personal drive reports whether selection is required" {
+    let selection = prepare_personal_drive(0)?
+    assert selection.status == PERSONAL_STATUS_SELECTION_REQUIRED
+    let ready = prepare_personal_drive(100)?
+    assert ready.status == PERSONAL_STATUS_READY
+    assert ready.active_drive_id == 100
+    assert prepare_personal_drive(-1) is .Err(.InvalidSelection)
+}
+
+test "selecting, creating and activating a personal drive" {
+    let setup = prepare_personal_drive(0)?
+    let owned: Vec<OwnedChannel> = [
+        OwnedChannel { id: 5, title: "TDrive", created_at: 10 },
+        OwnedChannel { id: 6, title: "Archive", created_at: 2 },
+    ]
+    let discovered = discover_personal_candidates(mut setup, owned)
+    assert discovered[0].recommended
+    let selected = select_existing_drive(mut setup, 6, owned)?
+    assert selected.active_drive_id == 6
+    assert selected.configured_drive_id == 6
+    assert selected.active_title == "Archive"
+    let fresh = prepare_personal_drive(0)?
+    assert select_existing_drive(mut fresh, 0, owned) is .Err(.InvalidSelection)
+    assert select_existing_drive(mut fresh, 999, owned) is .Err(.CandidateMissing)
+
+    let creating = prepare_personal_drive(0)?
+    let began = begin_create_drive(mut creating, 900, "  My TDrive  ")?
+    assert began.status == PERSONAL_STATUS_CREATING
+    let committed = commit_created_drive(mut began)?
+    assert committed.active_drive_id == 900
+    assert committed.active_title == "My TDrive"
+    let created = create_personal_drive(mut fresh, 901, "  ")?
+    assert created.active_title == UNTITLED_PERSONAL_TITLE
+
+    let shared_row = tdrive.core.Drive { id: 77, title: "Shared", kind: .Shared }
+    assert activate_personal_drive(mut fresh, shared_row) is .Err(.NotPersonal)
+    let row = make_personal_drive_row(902, "  TDrive  ", 55, 100)
+    assert row.kind is .Personal
+    assert row.title == "TDrive"
+    assert row.joined_at == 55
+}
+
+test "encryption policy is fixed to the personal drive, not the browsed drive" {
+    let policy = EncryptionPolicy {
+        personal_drive_id: 900,
+        enabled: true,
+        vault_unlocked: true,
+        browsed_drive_id: 900,
+    }
+    assert encryption_applies(policy)
+    assert should_encrypt_upload(policy)
+    let browsing_shared = set_browsed_drive(policy, 5)
+    assert browsing_shared.personal_drive_id == 900
+    assert !encryption_applies(browsing_shared)
+    assert !should_encrypt_upload(browsing_shared)
+    let locked = EncryptionPolicy {
+        personal_drive_id: 900,
+        enabled: true,
+        vault_unlocked: false,
+        browsed_drive_id: 900,
+    }
+    assert encryption_applies(locked)
+    assert !should_encrypt_upload(locked)
+    let disabled = EncryptionPolicy { personal_drive_id: 900, browsed_drive_id: 900 }
+    assert !encryption_applies(disabled)
+}

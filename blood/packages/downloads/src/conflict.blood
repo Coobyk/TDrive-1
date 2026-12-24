@@ -1,0 +1,155 @@
+//! Destination conflict policies for file and folder downloads.
+//!
+//! Policies are applied against a snapshot of destination names and never
+//! touch the filesystem, so the caller can show the resolved destination before
+//! publishing. Comparisons are ASCII case-insensitive, matching the download
+//! path collision rule.
+
+namespace tdrive.downloads
+
+@derive(Copy, Eq)
+pub enum FolderConflict {
+    Skip
+    Overwrite
+    Rename
+}
+
+@derive(Eq)
+pub enum ConflictAction {
+    Proceed
+    Skip
+    Overwrite
+    RenameTo(str)
+}
+
+priv fn has_name(names: [str], candidate: str) -> bool {
+    let key = ascii_lower(candidate)
+    for name in names {
+        if ascii_lower(name) == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_extension(name: str) -> (str, str) {
+    let dot: u64 = 0
+    let i: u64 = name.len()
+    while i > 0 {
+        if name.byte(i - 1) == '.' {
+            dot = i - 1
+            break
+        }
+        i -= 1
+    }
+    if dot == 0 {
+        (name.clone(), "")
+    } else {
+        (name[0..dot].clone(), name[dot..name.len()].clone())
+    }
+}
+
+/// Pick the first unused sibling name by appending ` (n)` before the
+/// extension. Returns an empty string only when the counter is exhausted.
+priv fn unique_name(base: str, taken: [str]) -> str {
+    if !has_name(taken, base) {
+        return base.clone()
+    }
+    let (stem, ext) = split_extension(base)
+    let n: u64 = 1
+    while n < 100_000 {
+        let candidate = "$stem ($n)$ext"
+        if !has_name(taken, candidate) {
+            return candidate
+        }
+        n += 1
+    }
+    ""
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            return path[0..i - 1].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+priv fn base_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            return path[i..path.len()].clone()
+        }
+        i -= 1
+    }
+    path.clone()
+}
+
+/// Resolve a whole-folder destination conflict against the existing child
+/// names of the chosen parent directory.
+pub fn resolve_root_conflict(root_name: str, existing: [str], policy: FolderConflict) -> ConflictAction {
+    if !has_name(existing, root_name) {
+        return .Proceed
+    }
+    match policy {
+        .Skip => .Skip
+        .Overwrite => .Overwrite
+        .Rename => {
+            let renamed = unique_name(root_name, existing)
+            if renamed.is_empty() {
+                .Skip
+            } else {
+                .RenameTo(renamed)
+            }
+        }
+    }
+}
+
+/// Resolve one file entry. `exists` reports whether the destination already
+/// has that file; `siblings` lists names already used in its parent folder for
+/// rename resolution.
+pub fn resolve_file_conflict(relative_path: str, exists: bool, policy: FolderConflict, siblings: [str]) -> ConflictAction {
+    if !exists {
+        return .Proceed
+    }
+    match policy {
+        .Skip => .Skip
+        .Overwrite => .Overwrite
+        .Rename => {
+            let base = base_of(relative_path)
+            let renamed = unique_name(base, siblings)
+            if renamed.is_empty() {
+                return .Skip
+            }
+            let parent = parent_dir_of(relative_path)
+            if parent.is_empty() {
+                .RenameTo(renamed)
+            } else {
+                .RenameTo("$parent/$renamed")
+            }
+        }
+    }
+}
+
+test "root conflicts follow skip overwrite and rename policies" {
+    let existing: Vec<str> = ["Project", "Project (1)"]
+    assert resolve_root_conflict("Project", existing, .Skip) is .Skip
+    assert resolve_root_conflict("Project", existing, .Overwrite) is .Overwrite
+    assert resolve_root_conflict("Project", existing, .Rename) is .RenameTo("Project (2)")
+    assert resolve_root_conflict("Other", existing, .Skip) is .Proceed
+    assert resolve_root_conflict("project", existing, .Skip) is .Skip
+}
+
+test "file conflicts rename beside the existing sibling" {
+    let siblings: Vec<str> = ["report.txt"]
+    assert resolve_file_conflict("docs/report.txt", false, .Skip, siblings) is .Proceed
+    assert resolve_file_conflict("docs/report.txt", true, .Skip, siblings) is .Skip
+    assert resolve_file_conflict("docs/report.txt", true, .Overwrite, siblings) is .Overwrite
+    assert resolve_file_conflict("docs/report.txt", true, .Rename, siblings) is .RenameTo("docs/report (1).txt")
+    let no_ext: Vec<str> = ["readme"]
+    assert resolve_file_conflict("readme", true, .Rename, no_ext) is .RenameTo("readme (1)")
+}

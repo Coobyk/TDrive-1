@@ -1,0 +1,93 @@
+//! Application-wide limits and size arithmetic.
+//!
+//! These values are the centralized replacement for the Go file service's
+//! limits.go. Splitting decisions always use stored bytes (plaintext plus
+//! encryption overhead).
+
+namespace tdrive.core
+
+/// 1900 MiB per stored Telegram document part.
+pub const PART_MAX_BYTES: u64 = 1_992_294_400
+
+/// 40 GiB logical file ceiling.
+pub const MAX_FILE_BYTES: u64 = 42_949_672_960
+
+/// Defensive maximum number of parts in one logical file.
+pub const MAX_PARTS: u32 = 32
+
+/// Plaintext chunk size used by v1 encrypted streams.
+pub const CHUNK_BYTES: u64 = 1_048_576
+
+/// Authentication tag appended to every encrypted chunk.
+pub const CHUNK_TAG_BYTES: u64 = 16
+
+/// Header bytes stored before the first encrypted chunk.
+pub const STREAM_HEADER_BYTES: u64 = 64
+
+/// Size of the random per-file salt.
+pub const FILE_SALT_BYTES: u64 = 16
+
+/// Size of the wrapped master-key ciphertext and tag.
+pub const VAULT_KEY_BYTES: u64 = 32
+pub const VAULT_TAG_BYTES: u64 = 16
+pub const VAULT_NONCE_BYTES: u64 = 24
+
+/// Bytes a plaintext of `plain` bytes occupies after v1 stream encryption.
+pub fn encrypted_stored_size(plain: u64) -> u64 {
+    let full_chunks = plain / CHUNK_BYTES
+    let remainder = plain % CHUNK_BYTES
+    let chunks = if remainder > 0 { full_chunks + 1 } else { full_chunks }
+    STREAM_HEADER_BYTES + plain + chunks * CHUNK_TAG_BYTES
+}
+
+/// The number of parts needed for a stored size. A zero-byte file still needs
+/// one message for the manifest/header; valid stored sizes are never zero for
+/// uploaded encrypted files, but this keeps the planner total.
+pub fn part_count(stored_size: u64) -> u32 {
+    if stored_size == 0 {
+        return 1
+    }
+    let parts = (stored_size + PART_MAX_BYTES - 1) / PART_MAX_BYTES
+    if parts > MAX_PARTS.to_u64() {
+        MAX_PARTS
+    } else {
+        parts.to_u32()
+    }
+}
+
+pub fn fits_single_part(stored_size: u64) -> bool {
+    stored_size <= PART_MAX_BYTES
+}
+
+pub fn exceeds_file_limit(stored_size: u64) -> bool {
+    stored_size > MAX_FILE_BYTES || part_count(stored_size) > MAX_PARTS
+}
+
+/// Byte offset of a plaintext range inside the encrypted stored stream.
+/// Chunk tags and the stream header precede the ciphertext for the chunk.
+pub fn stored_offset(plain_offset: u64) -> u64 {
+    let chunk = plain_offset / CHUNK_BYTES
+    STREAM_HEADER_BYTES + plain_offset + chunk * CHUNK_TAG_BYTES
+}
+
+test "limits split at 1900 MiB" {
+    assert fits_single_part(PART_MAX_BYTES)
+    assert !fits_single_part(PART_MAX_BYTES + 1)
+    assert part_count(0) == 1
+    assert part_count(PART_MAX_BYTES) == 1
+    assert part_count(PART_MAX_BYTES + 1) == 2
+    assert !exceeds_file_limit(MAX_FILE_BYTES)
+    assert exceeds_file_limit(MAX_FILE_BYTES + 1)
+}
+
+test "encrypted size adds header and per-chunk tags" {
+    assert encrypted_stored_size(0) == STREAM_HEADER_BYTES
+    assert encrypted_stored_size(1) == STREAM_HEADER_BYTES + 1 + CHUNK_TAG_BYTES
+    assert encrypted_stored_size(CHUNK_BYTES) == STREAM_HEADER_BYTES + CHUNK_BYTES + CHUNK_TAG_BYTES
+    assert encrypted_stored_size(CHUNK_BYTES + 1) == STREAM_HEADER_BYTES + CHUNK_BYTES + 1 + 2 * CHUNK_TAG_BYTES
+}
+
+test "stored offsets account for header and chunk tags" {
+    assert stored_offset(0) == STREAM_HEADER_BYTES
+    assert stored_offset(CHUNK_BYTES) == STREAM_HEADER_BYTES + CHUNK_BYTES + CHUNK_TAG_BYTES
+}

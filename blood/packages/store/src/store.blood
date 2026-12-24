@@ -1,0 +1,2025 @@
+//! Durable local state for TDrive's namespace and sync bookkeeping.
+//!
+//! `Store` keeps every table in in-memory maps, indexes children by parent and
+//! raw-message claims by message id, and records every mutation in an ordered
+//! journal. Snapshots and journals serialize to JSON through `records.blood`.
+
+namespace tdrive.store
+
+/// Maximum number of entries returned by a bounded listing or page.
+pub const MAX_PAGE_SIZE: u64 = 500
+
+@derive(Eq, Hash)
+priv struct FolderKey {
+    drive_id: i64
+    id: str
+}
+
+@derive(Eq, Hash)
+priv struct FileKey {
+    drive_id: i64
+    id: str
+}
+
+@derive(Eq, Hash)
+priv struct DirentKey {
+    drive_id: i64
+    object_id: str
+}
+
+@derive(Eq, Hash)
+priv struct RevisionKey {
+    drive_id: i64
+    file_id: str
+    revision: i64
+}
+
+@derive(Eq, Hash)
+priv struct PartKey {
+    drive_id: i64
+    upload_uuid: str
+    part_index: u32
+}
+
+@derive(Eq, Hash)
+priv struct TombKey {
+    drive_id: i64
+    object_id: str
+}
+
+@derive(Eq, Hash)
+priv struct RenditionKey {
+    drive_id: i64
+    file_id: str
+    kind: str
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ReplayKey {
+    channel_id: i64
+    msg_id: i64
+}
+
+@derive(Eq, Hash)
+priv struct OutcomeKey {
+    channel_id: i64
+    op_id: str
+}
+
+@derive(Eq, Hash)
+priv struct BackupKey {
+    drive_id: i64
+    id: str
+}
+
+@derive(Eq, Hash)
+priv struct ParentKey {
+    drive_id: i64
+    parent_id: str
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MsgKey {
+    channel_id: i64
+    msg_id: i64
+}
+
+/// The reason an indexed Telegram message cannot be treated as a raw, loose
+/// attachment. Checks are scoped to one drive.
+@derive(Eq)
+pub enum RawClaim {
+    File(str)
+    Revision(str)
+    Part(str)
+    Rendition(str)
+    Tombstone(str)
+}
+
+/// Result of offering an observed operation to the first-seen log.
+@derive(Copy, Eq)
+pub enum ReplayResult {
+    New
+    AlreadySeen
+    Tampered
+}
+
+/// Evidence that a previously observed message header was edited.
+pub struct TamperEvidence {
+    pub channel_id: i64 = 0
+    pub msg_id: i64 = 0
+    pub old_hash: str = ""
+    pub new_hash: str = ""
+    pub detected_at: i64 = 0
+}
+
+/// Keyset position in a parent's sorted children list.
+pub struct Cursor {
+    pub name: str = ""
+    pub object_id: str = ""
+}
+
+pub struct ChildrenPage {
+    pub entries: Vec<tdrive.core.Dirent> = []
+    pub next_cursor: Option<Cursor> = .None
+    pub has_more: bool = false
+}
+
+pub struct ResolvedPath {
+    pub object_id: str = ""
+    pub is_folder: bool = false
+}
+
+pub struct ReplayPage {
+    pub entries: Vec<tdrive.core.ReplayEntry> = []
+    pub next_after: Option<i64> = .None
+    pub has_more: bool = false
+}
+
+/// All persisted state plus the append-only mutation journal.
+pub struct Store {
+    channels: Map<i64, tdrive.core.Drive> = Map.new(),
+    folders: Map<FolderKey, tdrive.core.Folder> = Map.new(),
+    files: Map<FileKey, tdrive.core.FileEntry> = Map.new(),
+    dirents: Map<DirentKey, tdrive.core.Dirent> = Map.new(),
+    revisions: Map<RevisionKey, tdrive.core.FileRevision> = Map.new(),
+    parts: Map<PartKey, tdrive.core.FilePart> = Map.new(),
+    tombstones: Map<TombKey, tdrive.core.Tombstone> = Map.new(),
+    renditions: Map<RenditionKey, tdrive.core.Rendition> = Map.new(),
+    replay: Map<ReplayKey, tdrive.core.ReplayEntry> = Map.new(),
+    tamper: Map<ReplayKey, TamperEvidence> = Map.new(),
+    outcomes: Map<OutcomeKey, tdrive.core.OpOutcome> = Map.new(),
+    pending_joins: Map<str, tdrive.core.PendingJoin> = Map.new(),
+    transfers: Map<str, TransferJob> = Map.new(),
+    backups: Map<BackupKey, tdrive.core.BackupItem> = Map.new(),
+    kv: Map<str, str> = Map.new(),
+    claims: Map<MsgKey, Vec<RawClaim>> = Map.new(),
+    parents: Map<ParentKey, Vec<str>> = Map.new(),
+    journal: Vec<JournalEntry> = [],
+    next_seq: u64 = 1,
+    recording: bool = true,
+}
+
+/// An explicit copy-on-begin transaction over a store. `commit` keeps the
+/// working copy; `rollback` returns the original state.
+pub struct Transaction {
+    pub working: Store
+    pub base: Store
+}
+
+pub fn Store.new() -> Store {
+    Store {}
+}
+
+pub fn Store.begin(s: Store) -> Transaction {
+    Transaction { working: s.clone(), base: s.clone() }
+}
+
+pub fn Transaction.commit(move tx: Transaction) -> Store {
+    let Transaction { working, base: _ } = tx
+    working
+}
+
+pub fn Transaction.rollback(move tx: Transaction) -> Store {
+    let Transaction { working: _, base } = tx
+    base
+}
+
+/// Applies a batch of journal operations atomically. The live store changes
+/// only when every operation succeeds; a failing operation leaves the store
+/// untouched and propagates its error.
+pub fn Store.write(mut s: Store, move ops: Vec<JournalOp>) -> bool fails { tdrive.core.Error } {
+    let working = s.clone()
+    for op in move ops {
+        let _ = apply_op(mut working, op.clone())?
+        record(mut working, op)
+    }
+    s = working
+    true
+}
+
+pub fn Store.transaction(mut s: Store, move ops: Vec<JournalOp>) -> bool fails { tdrive.core.Error } {
+    let applied = write(mut s, move ops)?
+    applied
+}
+
+// ---------------------------------------------------------------------------
+// Ordering and naming helpers
+// ---------------------------------------------------------------------------
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn name_key(name: str) -> str {
+    ascii_lower(name.trim())
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.len() > 240 {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        if c < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+           c == '"' || c == '<' || c == '>' || c == '|' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn require_drive(s: Store, drive_id: i64) -> () fails { tdrive.core.Error } {
+    if !s.channels.contains(drive_id) {
+        fail tdrive.core.Error.NotFound
+    }
+}
+
+priv fn require_parent(parent_id: str) -> () fails { tdrive.core.Error } {
+    if !parent_id.is_empty() && !tdrive.core.is_folder_id(parent_id) {
+        fail tdrive.core.Error.InvalidInput("parent must be a folder id")
+    }
+}
+
+priv fn require_name(name: str) -> () fails { tdrive.core.Error } {
+    if !valid_name(name) {
+        fail tdrive.core.Error.InvalidInput("invalid name")
+    }
+}
+
+priv fn require_dirent_identity(d: tdrive.core.Dirent) -> () fails { tdrive.core.Error } {
+    if !tdrive.core.is_file_id(d.object_id) && !tdrive.core.is_folder_id(d.object_id) {
+        fail tdrive.core.Error.InvalidInput("object id must start with f: or d:")
+    }
+    require_parent(d.parent_id)?
+    require_name(d.name)?
+    if d.parent_id == d.object_id {
+        fail tdrive.core.Error.InvalidInput("an object cannot be its own parent")
+    }
+}
+
+priv fn cap_limit(limit: u64) -> u64 {
+    if limit > MAX_PAGE_SIZE { MAX_PAGE_SIZE } else { limit }
+}
+
+// ---------------------------------------------------------------------------
+// Index maintenance
+// ---------------------------------------------------------------------------
+
+priv fn dirent_order(s: Store, drive_id: i64, a_id: str, b_id: str) -> Ordering {
+    let a = s.dirents.lookup(DirentKey { drive_id: drive_id, object_id: a_id.clone() }) ?? tdrive.core.Dirent {}
+    let b = s.dirents.lookup(DirentKey { drive_id: drive_id, object_id: b_id.clone() }) ?? tdrive.core.Dirent {}
+    let by_name = cmp_str(a.name, b.name)
+    if by_name is .Equal {
+        cmp_str(a.object_id, b.object_id)
+    } else {
+        by_name
+    }
+}
+
+priv fn parent_add(mut s: Store, drive_id: i64, parent_id: str, object_id: str) {
+    let list_key = ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }
+    let ids: Vec<str> = s.parents.lookup(ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }) ?? []
+    if !ids.contains(object_id.clone()) {
+        ids.push(object_id.clone())
+        s.parents.insert(list_key, ids)
+    }
+}
+
+priv fn parent_remove(mut s: Store, drive_id: i64, parent_id: str, object_id: str) {
+    let list_key = ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }
+    if s.parents.lookup(ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }) is .Some(ids) {
+        let kept: Vec<str> = []
+        for id in move ids {
+            if id != object_id {
+                kept.push(id.clone())
+            }
+        }
+        if kept.is_empty() {
+            let _ = s.parents.remove(ParentKey { drive_id: drive_id, parent_id: parent_id.clone() })
+        } else {
+            s.parents.insert(list_key, kept)
+        }
+    }
+}
+
+priv fn sort_parent(mut s: Store, drive_id: i64, parent_id: str) {
+    if s.parents.lookup(ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }) is .Some(ids) {
+        let sorted = ids
+        sorted.sort_by { a, b => dirent_order(s, drive_id, a, b) }
+        s.parents.insert(ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }, sorted)
+    }
+}
+
+priv fn claim_add(mut s: Store, channel_id: i64, msg_id: i64, claim: RawClaim) {
+    let list: Vec<RawClaim> = s.claims.lookup(MsgKey { channel_id: channel_id, msg_id: msg_id }) ?? []
+    if !list.contains(claim.clone()) {
+        list.push(claim.clone())
+    }
+    s.claims.insert(MsgKey { channel_id: channel_id, msg_id: msg_id }, list)
+}
+
+priv fn claim_remove(mut s: Store, channel_id: i64, msg_id: i64, claim: RawClaim) {
+    if s.claims.lookup(MsgKey { channel_id: channel_id, msg_id: msg_id }) is .Some(list) {
+        let kept: Vec<RawClaim> = []
+        for item in move list {
+            if item != claim {
+                kept.push(item.clone())
+            }
+        }
+        if kept.is_empty() {
+            let _ = s.claims.remove(MsgKey { channel_id: channel_id, msg_id: msg_id })
+        } else {
+            s.claims.insert(MsgKey { channel_id: channel_id, msg_id: msg_id }, kept)
+        }
+    }
+}
+
+priv fn reindex_all(mut s: Store) {
+    s.claims = Map.new()
+    s.parents = Map.new()
+    let files = s.files.values()
+    for f in move files {
+        if f.content is .Message(msg_id) {
+            claim_add(mut s, f.drive_id, msg_id, RawClaim.File(f.id.clone()))
+        }
+    }
+    let revisions = s.revisions.values()
+    for r in move revisions {
+        if r.content_msg_id > 0 {
+            claim_add(mut s, r.drive_id, r.content_msg_id, RawClaim.Revision(r.file_id.clone()))
+        }
+    }
+    let parts = s.parts.values()
+    for p in move parts {
+        if p.msg_id > 0 {
+            claim_add(mut s, p.drive_id, p.msg_id, RawClaim.Part(p.upload_uuid.clone()))
+        }
+    }
+    let renditions = s.renditions.values()
+    for r in move renditions {
+        if r.msg_id > 0 {
+            claim_add(mut s, r.drive_id, r.msg_id, RawClaim.Rendition(r.file_id.clone()))
+        }
+    }
+    let tombstones = s.tombstones.values()
+    for t in move tombstones {
+        if t.message_id > 0 {
+            claim_add(mut s, t.drive_id, t.message_id, RawClaim.Tombstone(t.object_id.clone()))
+        }
+    }
+    let dirents = s.dirents.values()
+    for d in move dirents {
+        parent_add(mut s, d.drive_id, d.parent_id.clone(), d.object_id.clone())
+    }
+    let parent_keys = s.parents.keys()
+    for key in move parent_keys {
+        sort_parent(mut s, key.drive_id, key.parent_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level table appliers (no journal recording)
+// ---------------------------------------------------------------------------
+
+priv fn apply_dirent(mut s: Store, d: tdrive.core.Dirent) -> () fails { tdrive.core.Error } {
+    require_drive(s, d.drive_id)?
+    require_dirent_identity(d)?
+    let drive_id = d.drive_id
+    let parent_id = d.parent_id.clone()
+    let object_id = d.object_id.clone()
+
+    if s.parents.lookup(ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }) is .Some(ids) {
+        for other_id in move ids {
+            if other_id != object_id {
+                if s.dirents.lookup(DirentKey { drive_id: drive_id, object_id: other_id }) is .Some(other) {
+                    if name_key(other.name) == name_key(d.name) {
+                        fail tdrive.core.Error.Conflict("sibling name already exists")
+                    }
+                }
+            }
+        }
+    }
+
+    let key = DirentKey { drive_id: drive_id, object_id: object_id.clone() }
+    if s.dirents.lookup(DirentKey { drive_id: drive_id, object_id: object_id.clone() }) is .Some(old) {
+        if old.parent_id != parent_id {
+            parent_remove(mut s, drive_id, old.parent_id, object_id.clone())
+        }
+    }
+    s.dirents.insert(key, d.clone())
+    parent_add(mut s, drive_id, parent_id.clone(), object_id)
+    sort_parent(mut s, drive_id, parent_id)
+}
+
+priv fn apply_remove_dirent(mut s: Store, drive_id: i64, object_id: str) {
+    if s.dirents.lookup(DirentKey { drive_id: drive_id, object_id: object_id.clone() }) is .Some(old) {
+        let _ = s.dirents.remove(DirentKey { drive_id: drive_id, object_id: object_id.clone() })
+        let parent_id = old.parent_id
+        parent_remove(mut s, drive_id, parent_id.clone(), object_id.clone())
+        sort_parent(mut s, drive_id, parent_id)
+    }
+}
+
+priv fn apply_folder(mut s: Store, f: tdrive.core.Folder) -> () fails { tdrive.core.Error } {
+    require_drive(s, f.drive_id)?
+    if !tdrive.core.is_folder_id(f.id) {
+        fail tdrive.core.Error.InvalidInput("folder id must start with d:")
+    }
+    require_parent(f.parent_id)?
+    require_name(f.name)?
+    let drive_id = f.drive_id
+    let folder_id = f.id.clone()
+    let key = FolderKey { drive_id: drive_id, id: folder_id.clone() }
+    if f.tombstoned {
+        s.folders.insert(key, f.clone())
+        apply_remove_dirent(mut s, drive_id, folder_id)
+    } else {
+        let dirent = tdrive.core.Dirent {
+            drive_id: drive_id,
+            parent_id: f.parent_id.clone(),
+            object_id: folder_id,
+            name: f.name.clone(),
+            is_folder: true,
+            revision: f.revision,
+        }
+        apply_dirent(mut s, dirent)?
+        s.folders.insert(key, f.clone())
+    }
+}
+
+priv fn apply_file(mut s: Store, f: tdrive.core.FileEntry) -> () fails { tdrive.core.Error } {
+    require_drive(s, f.drive_id)?
+    if !tdrive.core.is_file_id(f.id) {
+        fail tdrive.core.Error.InvalidInput("file id must start with f:")
+    }
+    require_parent(f.parent_id)?
+    require_name(f.name)?
+    let drive_id = f.drive_id
+    let file_id = f.id.clone()
+    if f.deleted_at > 0 {
+        apply_remove_dirent(mut s, drive_id, file_id.clone())
+    } else {
+        let dirent = tdrive.core.Dirent {
+            drive_id: drive_id,
+            parent_id: f.parent_id.clone(),
+            object_id: file_id.clone(),
+            name: f.name.clone(),
+            is_folder: false,
+            revision: f.revision,
+        }
+        apply_dirent(mut s, dirent)?
+    }
+    if s.files.lookup(FileKey { drive_id: drive_id, id: file_id.clone() }) is .Some(old) {
+        if old.content is .Message(old_msg_id) {
+            claim_remove(mut s, drive_id, old_msg_id, RawClaim.File(file_id.clone()))
+        }
+    }
+    if f.content is .Message(msg_id) {
+        claim_add(mut s, drive_id, msg_id, RawClaim.File(file_id.clone()))
+    }
+    s.files.insert(FileKey { drive_id: drive_id, id: file_id }, f.clone())
+}
+
+priv fn apply_remove_file(mut s: Store, drive_id: i64, file_id: str) {
+    if s.files.lookup(FileKey { drive_id: drive_id, id: file_id.clone() }) is .Some(old) {
+        if old.content is .Message(msg_id) {
+            claim_remove(mut s, drive_id, msg_id, RawClaim.File(file_id.clone()))
+        }
+        let _ = s.files.remove(FileKey { drive_id: drive_id, id: file_id.clone() })
+    }
+    apply_remove_dirent(mut s, drive_id, file_id)
+}
+
+priv fn apply_remove_folder(mut s: Store, drive_id: i64, folder_id: str) {
+    let _ = s.folders.remove(FolderKey { drive_id: drive_id, id: folder_id.clone() })
+    apply_remove_dirent(mut s, drive_id, folder_id)
+}
+
+priv fn apply_revision(mut s: Store, r: tdrive.core.FileRevision) -> () fails { tdrive.core.Error } {
+    require_drive(s, r.drive_id)?
+    if !tdrive.core.is_file_id(r.file_id) {
+        fail tdrive.core.Error.InvalidInput("revision file id must start with f:")
+    }
+    if r.revision <= 0 {
+        fail tdrive.core.Error.InvalidInput("revision must be positive")
+    }
+    let key = RevisionKey { drive_id: r.drive_id, file_id: r.file_id.clone(), revision: r.revision }
+    if s.revisions.lookup(RevisionKey { drive_id: r.drive_id, file_id: r.file_id.clone(), revision: r.revision }) is .Some(old) {
+        if old.content_msg_id > 0 {
+            claim_remove(mut s, r.drive_id, old.content_msg_id, RawClaim.Revision(r.file_id.clone()))
+        }
+    }
+    if r.content_msg_id > 0 {
+        claim_add(mut s, r.drive_id, r.content_msg_id, RawClaim.Revision(r.file_id.clone()))
+    }
+    s.revisions.insert(key, r.clone())
+}
+
+priv fn apply_remove_revision(mut s: Store, drive_id: i64, file_id: str, revision: i64) {
+    let key = RevisionKey { drive_id: drive_id, file_id: file_id.clone(), revision: revision }
+    if s.revisions.lookup(RevisionKey { drive_id: drive_id, file_id: file_id.clone(), revision: revision }) is .Some(old) {
+        if old.content_msg_id > 0 {
+            claim_remove(mut s, drive_id, old.content_msg_id, RawClaim.Revision(file_id.clone()))
+        }
+        let _ = s.revisions.remove(key)
+    }
+}
+
+priv fn apply_part(mut s: Store, p: tdrive.core.FilePart) -> () fails { tdrive.core.Error } {
+    require_drive(s, p.drive_id)?
+    if p.upload_uuid.is_empty() {
+        fail tdrive.core.Error.InvalidInput("upload uuid required")
+    }
+    if p.part_count == 0 || p.part_index >= p.part_count {
+        fail tdrive.core.Error.InvalidInput("part index out of range")
+    }
+    let key = PartKey { drive_id: p.drive_id, upload_uuid: p.upload_uuid.clone(), part_index: p.part_index }
+    if s.parts.lookup(PartKey { drive_id: p.drive_id, upload_uuid: p.upload_uuid.clone(), part_index: p.part_index }) is .Some(old) {
+        if old.msg_id > 0 {
+            claim_remove(mut s, p.drive_id, old.msg_id, RawClaim.Part(p.upload_uuid.clone()))
+        }
+    }
+    if p.msg_id > 0 {
+        claim_add(mut s, p.drive_id, p.msg_id, RawClaim.Part(p.upload_uuid.clone()))
+    }
+    s.parts.insert(key, p.clone())
+}
+
+priv fn apply_tombstone(mut s: Store, t: tdrive.core.Tombstone) -> () fails { tdrive.core.Error } {
+    require_drive(s, t.drive_id)?
+    if !tdrive.core.is_file_id(t.object_id) && !tdrive.core.is_folder_id(t.object_id) {
+        fail tdrive.core.Error.InvalidInput("tombstone object id must start with f: or d:")
+    }
+    let key = TombKey { drive_id: t.drive_id, object_id: t.object_id.clone() }
+    if s.tombstones.lookup(TombKey { drive_id: t.drive_id, object_id: t.object_id.clone() }) is .Some(old) {
+        if old.message_id > 0 {
+            claim_remove(mut s, t.drive_id, old.message_id, RawClaim.Tombstone(t.object_id.clone()))
+        }
+    }
+    if t.message_id > 0 {
+        claim_add(mut s, t.drive_id, t.message_id, RawClaim.Tombstone(t.object_id.clone()))
+    }
+    s.tombstones.insert(key, t.clone())
+}
+
+priv fn apply_remove_tombstone(mut s: Store, drive_id: i64, object_id: str) {
+    let key = TombKey { drive_id: drive_id, object_id: object_id.clone() }
+    if s.tombstones.lookup(TombKey { drive_id: drive_id, object_id: object_id.clone() }) is .Some(old) {
+        if old.message_id > 0 {
+            claim_remove(mut s, drive_id, old.message_id, RawClaim.Tombstone(object_id.clone()))
+        }
+        let _ = s.tombstones.remove(key)
+    }
+}
+
+priv fn apply_rendition(mut s: Store, r: tdrive.core.Rendition) -> () fails { tdrive.core.Error } {
+    require_drive(s, r.drive_id)?
+    if !tdrive.core.is_file_id(r.file_id) {
+        fail tdrive.core.Error.InvalidInput("rendition file id must start with f:")
+    }
+    if r.kind.is_empty() {
+        fail tdrive.core.Error.InvalidInput("rendition kind required")
+    }
+    let key = RenditionKey { drive_id: r.drive_id, file_id: r.file_id.clone(), kind: r.kind.clone() }
+    if s.renditions.lookup(RenditionKey { drive_id: r.drive_id, file_id: r.file_id.clone(), kind: r.kind.clone() }) is .Some(old) {
+        if old.msg_id > 0 {
+            claim_remove(mut s, r.drive_id, old.msg_id, RawClaim.Rendition(r.file_id.clone()))
+        }
+    }
+    if r.msg_id > 0 {
+        claim_add(mut s, r.drive_id, r.msg_id, RawClaim.Rendition(r.file_id.clone()))
+    }
+    s.renditions.insert(key, r.clone())
+}
+
+priv fn apply_put_replay(mut s: Store, move r: ReplayRecord) -> bool fails { tdrive.core.Error } {
+    if r.channel_id == 0 || r.msg_id <= 0 {
+        fail tdrive.core.Error.InvalidInput("replay identity required")
+    }
+    let key = ReplayKey { channel_id: r.channel_id, msg_id: r.msg_id }
+    if s.replay.contains(ReplayKey { channel_id: r.channel_id, msg_id: r.msg_id }) {
+        return false
+    }
+    s.replay.insert(key, record_to_replay(move r))
+    true
+}
+
+priv fn apply_record_tamper(mut s: Store, move r: TamperRecord) -> () fails { tdrive.core.Error } {
+    if r.channel_id == 0 || r.msg_id <= 0 {
+        fail tdrive.core.Error.InvalidInput("tamper identity required")
+    }
+    s.tamper.insert(ReplayKey { channel_id: r.channel_id, msg_id: r.msg_id }, TamperEvidence {
+        channel_id: r.channel_id,
+        msg_id: r.msg_id,
+        old_hash: r.old_hash,
+        new_hash: r.new_hash,
+        detected_at: r.detected_at,
+    })
+}
+
+priv fn apply_outcome(mut s: Store, move r: OutcomeRecord) -> bool fails { tdrive.core.Error } {
+    if r.channel_id == 0 || r.op_id.is_empty() {
+        fail tdrive.core.Error.InvalidInput("outcome identity required")
+    }
+    let key = OutcomeKey { channel_id: r.channel_id, op_id: r.op_id.clone() }
+    if s.outcomes.contains(OutcomeKey { channel_id: r.channel_id, op_id: r.op_id.clone() }) {
+        return false
+    }
+    s.outcomes.insert(key, record_to_outcome(move r))
+    true
+}
+
+priv fn apply_join(mut s: Store, move r: JoinRecord) -> () fails { tdrive.core.Error } {
+    if r.invite_hash.is_empty() {
+        fail tdrive.core.Error.InvalidInput("join invite hash required")
+    }
+    let key = r.invite_hash.clone()
+    s.pending_joins.insert(key, record_to_join(move r))
+}
+
+priv fn apply_transfer(mut s: Store, move r: TransferJobRecord) -> () fails { tdrive.core.Error } {
+    if r.drive_id == 0 || r.id.is_empty() {
+        fail tdrive.core.Error.InvalidInput("transfer identity required")
+    }
+    require_drive(s, r.drive_id)?
+    let key = r.id.clone()
+    s.transfers.insert(key, record_to_transfer(move r))
+}
+
+priv fn apply_backup(mut s: Store, move r: BackupRecord) -> () fails { tdrive.core.Error } {
+    if r.drive_id == 0 || r.id.is_empty() {
+        fail tdrive.core.Error.InvalidInput("backup identity required")
+    }
+    require_drive(s, r.drive_id)?
+    let key = BackupKey { drive_id: r.drive_id, id: r.id.clone() }
+    let (_, item) = record_to_backup(move r)
+    s.backups.insert(key, item)
+}
+
+priv fn apply_kv_set(mut s: Store, move r: KvRecord) {
+    s.kv.insert(r.key, r.value)
+}
+
+priv fn remove_drive_internal(mut s: Store, drive_id: i64) {
+    let _ = s.channels.remove(drive_id)
+    s.folders.retain { k, _ => k.drive_id != drive_id }
+    s.files.retain { k, _ => k.drive_id != drive_id }
+    s.dirents.retain { k, _ => k.drive_id != drive_id }
+    s.revisions.retain { k, _ => k.drive_id != drive_id }
+    s.parts.retain { k, _ => k.drive_id != drive_id }
+    s.tombstones.retain { k, _ => k.drive_id != drive_id }
+    s.renditions.retain { k, _ => k.drive_id != drive_id }
+    s.replay.retain { k, _ => k.channel_id != drive_id }
+    s.tamper.retain { k, _ => k.channel_id != drive_id }
+    s.outcomes.retain { k, _ => k.channel_id != drive_id }
+    s.transfers.retain { _, v => v.drive_id != drive_id }
+    s.backups.retain { k, _ => k.drive_id != drive_id }
+    reindex_all(mut s)
+}
+
+/// Applies one journal operation to the in-memory state. Used by every mutator
+/// and by journal replay, so live writes and replay share one code path.
+pub fn apply_op(mut s: Store, move op: JournalOp) -> bool fails { tdrive.core.Error } {
+    match move op {
+        .PutDrive(rec) => {
+            let d = record_to_drive(move rec)
+            if d.id == 0 {
+                fail tdrive.core.Error.InvalidInput("drive id required")
+            }
+            s.channels.insert(d.id, d)
+            true
+        }
+        .RemoveDrive(drive_id) => {
+            remove_drive_internal(mut s, drive_id)
+            true
+        }
+        .PutFolder(rec) => {
+            apply_folder(mut s, record_to_folder(move rec))?
+            true
+        }
+        .RemoveFolder { drive_id, folder_id } => {
+            apply_remove_folder(mut s, drive_id, folder_id)
+            true
+        }
+        .PutFile(rec) => {
+            apply_file(mut s, record_to_file(move rec)?)?
+            true
+        }
+        .RemoveFile { drive_id, file_id } => {
+            apply_remove_file(mut s, drive_id, file_id)
+            true
+        }
+        .PutDirent(rec) => {
+            apply_dirent(mut s, record_to_dirent(move rec))?
+            true
+        }
+        .RemoveDirent { drive_id, object_id } => {
+            apply_remove_dirent(mut s, drive_id, object_id)
+            true
+        }
+        .PutRevision(rec) => {
+            apply_revision(mut s, record_to_revision(move rec))?
+            true
+        }
+        .RemoveRevision { drive_id, file_id, revision } => {
+            apply_remove_revision(mut s, drive_id, file_id, revision)
+            true
+        }
+        .PutPart(rec) => {
+            apply_part(mut s, record_to_part(move rec))?
+            true
+        }
+        .PutTombstone(rec) => {
+            apply_tombstone(mut s, record_to_tombstone(move rec))?
+            true
+        }
+        .RemoveTombstone { drive_id, object_id } => {
+            apply_remove_tombstone(mut s, drive_id, object_id)
+            true
+        }
+        .PutRendition(rec) => {
+            apply_rendition(mut s, record_to_rendition(move rec))?
+            true
+        }
+        .PutReplay(rec) => apply_put_replay(mut s, move rec)?,
+        .RecordTamper(rec) => {
+            apply_record_tamper(mut s, move rec)?
+            true
+        }
+        .RecordOutcome(rec) => apply_outcome(mut s, move rec)?,
+        .PutJoin(rec) => {
+            apply_join(mut s, move rec)?
+            true
+        }
+        .PutTransfer(rec) => {
+            apply_transfer(mut s, move rec)?
+            true
+        }
+        .PutBackup(rec) => {
+            apply_backup(mut s, move rec)?
+            true
+        }
+        .KvSet(rec) => {
+            apply_kv_set(mut s, move rec)
+            true
+        }
+        .KvDelete(key) => {
+            let existed = s.kv.contains(key.clone())
+            if existed {
+                let _ = s.kv.remove(key)
+            }
+            existed
+        }
+    }
+}
+
+priv fn record(mut s: Store, op: JournalOp) {
+    if s.recording {
+        let seq = s.next_seq
+        s.next_seq = seq + 1
+        s.journal.push(JournalEntry { seq: seq, op: op.clone() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drives (channels) and watermarks
+// ---------------------------------------------------------------------------
+
+pub fn Store.put_drive(mut s: Store, d: tdrive.core.Drive) fails { tdrive.core.Error } {
+    let op = JournalOp.PutDrive(drive_to_record(d))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.drive(s: Store, drive_id: i64) -> Option<tdrive.core.Drive> {
+    s.channels.lookup(drive_id)
+}
+
+pub fn Store.drives(s: Store) -> Vec<tdrive.core.Drive> {
+    let out = s.channels.values()
+    out.sort_by { a, b => drive_order(a, b) }
+    out
+}
+
+priv fn drive_order(a: tdrive.core.Drive, b: tdrive.core.Drive) -> Ordering {
+    let a_rank: u8 = match a.kind { .Personal => 0, .Shared => 1 }
+    let b_rank: u8 = match b.kind { .Personal => 0, .Shared => 1 }
+    if a_rank != b_rank {
+        return if a_rank < b_rank { .Less } else { .Greater }
+    }
+    let by_join = cmp_i64(a.joined_at, b.joined_at)
+    if by_join is .Equal {
+        cmp_i64(a.id, b.id)
+    } else {
+        by_join
+    }
+}
+
+pub fn Store.delete_drive(mut s: Store, drive_id: i64) fails { tdrive.core.Error } {
+    if !s.channels.contains(drive_id) {
+        fail tdrive.core.Error.NotFound
+    }
+    let op = JournalOp.RemoveDrive(drive_id)
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+/// Advances the contiguous scanned-history watermark monotonically.
+pub fn Store.advance_watermark(mut s: Store, drive_id: i64, msg_id: i64) -> bool fails { tdrive.core.Error } {
+    require_drive(s, drive_id)?
+    let current = s.channels.lookup(drive_id) ?? tdrive.core.Drive {}
+    if msg_id <= current.last_synced_msg {
+        return false
+    }
+    let updated = tdrive.core.Drive { last_synced_msg: msg_id, ..current }
+    s.put_drive(updated)?
+    true
+}
+
+/// Sets the channel-difference cursor.
+pub fn Store.set_pts(mut s: Store, drive_id: i64, pts: i64) -> bool fails { tdrive.core.Error } {
+    require_drive(s, drive_id)?
+    let current = s.channels.lookup(drive_id) ?? tdrive.core.Drive {}
+    if current.pts == pts {
+        return false
+    }
+    let updated = tdrive.core.Drive { pts: pts, ..current }
+    s.put_drive(updated)?
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Namespace tables
+// ---------------------------------------------------------------------------
+
+pub fn Store.put_folder(mut s: Store, f: tdrive.core.Folder) fails { tdrive.core.Error } {
+    let op = JournalOp.PutFolder(folder_to_record(f))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.folder(s: Store, drive_id: i64, folder_id: str) -> Option<tdrive.core.Folder> {
+    s.folders.lookup(FolderKey { drive_id: drive_id, id: folder_id.clone() })
+}
+
+pub fn Store.remove_folder(mut s: Store, drive_id: i64, folder_id: str) fails { tdrive.core.Error } {
+    require_drive(s, drive_id)?
+    let op = JournalOp.RemoveFolder { drive_id: drive_id, folder_id: folder_id.clone() }
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.put_file(mut s: Store, f: tdrive.core.FileEntry) fails { tdrive.core.Error } {
+    let op = JournalOp.PutFile(file_to_record(f))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.file(s: Store, drive_id: i64, file_id: str) -> Option<tdrive.core.FileEntry> {
+    s.files.lookup(FileKey { drive_id: drive_id, id: file_id.clone() })
+}
+
+pub fn Store.remove_file(mut s: Store, drive_id: i64, file_id: str) fails { tdrive.core.Error } {
+    require_drive(s, drive_id)?
+    let op = JournalOp.RemoveFile { drive_id: drive_id, file_id: file_id.clone() }
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.put_dirent(mut s: Store, d: tdrive.core.Dirent) fails { tdrive.core.Error } {
+    let op = JournalOp.PutDirent(dirent_to_record(d))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.dirent(s: Store, drive_id: i64, object_id: str) -> Option<tdrive.core.Dirent> {
+    s.dirents.lookup(DirentKey { drive_id: drive_id, object_id: object_id.clone() })
+}
+
+pub fn Store.remove_dirent(mut s: Store, drive_id: i64, object_id: str) fails { tdrive.core.Error } {
+    require_drive(s, drive_id)?
+    let op = JournalOp.RemoveDirent { drive_id: drive_id, object_id: object_id.clone() }
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+priv fn after_cursor(d: tdrive.core.Dirent, after: Option<Cursor>) -> bool {
+    if after is .Some(cursor) {
+        if d.name < cursor.name {
+            return true
+        }
+        if d.name == cursor.name && d.object_id <= cursor.object_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns live children of `parent_id` sorted by `(name, object_id)`. The
+/// cursor is exclusive, so inserting an entry after the cursor never shifts
+/// or duplicates already-paged rows.
+pub fn Store.children(s: Store, drive_id: i64, parent_id: str, after: Option<Cursor>, limit: u64) -> ChildrenPage {
+    let capped = cap_limit(limit)
+    if capped == 0 {
+        return ChildrenPage {}
+    }
+    if !parent_id.is_empty() && !tdrive.core.is_folder_id(parent_id) {
+        return ChildrenPage {}
+    }
+    let ids = s.parents.lookup(ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }) ?? []
+    let out: Vec<tdrive.core.Dirent> = []
+    let has_more = false
+    let last_name = ""
+    let last_object_id = ""
+    for object_id in move ids {
+        let .Some(d) = s.dirents.lookup(DirentKey { drive_id: drive_id, object_id: object_id }) else {
+            continue
+        }
+        if after_cursor(d, after) {
+            continue
+        }
+        if out.len() >= capped {
+            has_more = true
+            break
+        }
+        last_name = d.name.clone()
+        last_object_id = d.object_id.clone()
+        out.push(d)
+    }
+    let next_cursor: Option<Cursor> = if has_more {
+        Option.Some(Cursor { name: last_name, object_id: last_object_id })
+    } else {
+        Option.None
+    }
+    ChildrenPage { entries: out, next_cursor: next_cursor, has_more: has_more }
+}
+
+priv fn child_by_name(s: Store, drive_id: i64, parent_id: str, name: str) -> Option<tdrive.core.Dirent> {
+    let needle = name_key(name)
+    if needle.is_empty() {
+        return Option.None
+    }
+    if s.parents.lookup(ParentKey { drive_id: drive_id, parent_id: parent_id.clone() }) is .Some(ids) {
+        for object_id in move ids {
+            if s.dirents.lookup(DirentKey { drive_id: drive_id, object_id: object_id }) is .Some(d) {
+                if name_key(d.name) == needle {
+                    return Option.Some(d)
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Resolves a normalized absolute path against the live namespace.
+pub fn Store.resolve_path(s: Store, drive_id: i64, path: str) -> Option<ResolvedPath> {
+    let normalized = tdrive.core.normalize_path(path)
+    if normalized == "/" {
+        return Option.Some(ResolvedPath { object_id: "", is_folder: true })
+    }
+    let kept: Vec<str> = []
+    for segment in normalized.split("/") {
+        if !segment.is_empty() {
+            kept.push(segment.clone())
+        }
+    }
+    let parent = ""
+    let resolved: Option<ResolvedPath> = Option.None
+    let index: u64 = 0
+    while index < kept.len() {
+        let segment = kept[index].clone()
+        let found = child_by_name(s, drive_id, parent, segment)
+        let .Some(d) = found else {
+            return Option.None
+        }
+        let is_last = index + 1 == kept.len()
+        if !is_last && !d.is_folder {
+            return Option.None
+        }
+        parent = d.object_id.clone()
+        resolved = Option.Some(ResolvedPath { object_id: d.object_id, is_folder: d.is_folder })
+        index += 1
+    }
+    resolved
+}
+
+/// Bounded, case-insensitive substring search over live names.
+pub fn Store.search(s: Store, drive_id: i64, query: str, limit: u64) -> Vec<tdrive.core.Dirent> {
+    let capped = cap_limit(limit)
+    let needle = ascii_lower(query.trim())
+    if capped == 0 || needle.is_empty() {
+        return []
+    }
+    let matched: Vec<tdrive.core.Dirent> = []
+    let vals = s.dirents.values()
+    for d in move vals {
+        if d.drive_id == drive_id && ascii_lower(d.name).contains(needle) {
+            matched.push(d)
+        }
+    }
+    matched.sort_by { a, b => dirent_pair_order(a, b) }
+    if matched.len() > capped {
+        matched.truncate(capped)
+    }
+    matched
+}
+
+priv fn dirent_pair_order(a: tdrive.core.Dirent, b: tdrive.core.Dirent) -> Ordering {
+    let by_name = cmp_str(a.name, b.name)
+    if by_name is .Equal {
+        cmp_str(a.object_id, b.object_id)
+    } else {
+        by_name
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Revisions, parts, tombstones, renditions
+// ---------------------------------------------------------------------------
+
+pub fn Store.put_revision(mut s: Store, r: tdrive.core.FileRevision) fails { tdrive.core.Error } {
+    let op = JournalOp.PutRevision(revision_to_record(r))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.revision(s: Store, drive_id: i64, file_id: str, revision: i64) -> Option<tdrive.core.FileRevision> {
+    s.revisions.lookup(RevisionKey { drive_id: drive_id, file_id: file_id.clone(), revision: revision })
+}
+
+pub fn Store.remove_revision(mut s: Store, drive_id: i64, file_id: str, revision: i64) fails { tdrive.core.Error } {
+    require_drive(s, drive_id)?
+    let op = JournalOp.RemoveRevision { drive_id: drive_id, file_id: file_id.clone(), revision: revision }
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+/// Bounded revision history, oldest first.
+pub fn Store.revisions(s: Store, drive_id: i64, file_id: str, limit: u64) -> Vec<tdrive.core.FileRevision> {
+    let capped = cap_limit(limit)
+    if capped == 0 {
+        return []
+    }
+    let matched: Vec<tdrive.core.FileRevision> = []
+    let vals = s.revisions.values()
+    for r in move vals {
+        if r.drive_id == drive_id && r.file_id == file_id {
+            matched.push(r)
+        }
+    }
+    matched.sort_by { a, b => cmp_i64(a.revision, b.revision) }
+    if matched.len() > capped {
+        matched.truncate(capped)
+    }
+    matched
+}
+
+pub fn Store.put_part(mut s: Store, p: tdrive.core.FilePart) fails { tdrive.core.Error } {
+    let op = JournalOp.PutPart(part_to_record(p))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.part(s: Store, drive_id: i64, upload_uuid: str, part_index: u32) -> Option<tdrive.core.FilePart> {
+    s.parts.lookup(PartKey { drive_id: drive_id, upload_uuid: upload_uuid.clone(), part_index: part_index })
+}
+
+/// All parts for one upload, ordered by part index.
+pub fn Store.parts_for_upload(s: Store, drive_id: i64, upload_uuid: str) -> Vec<tdrive.core.FilePart> {
+    let matched: Vec<tdrive.core.FilePart> = []
+    let vals = s.parts.values()
+    for p in move vals {
+        if p.drive_id == drive_id && p.upload_uuid == upload_uuid {
+            matched.push(p)
+        }
+    }
+    matched.sort_by { a, b => cmp_u32(a.part_index, b.part_index) }
+    if matched.len() > MAX_PAGE_SIZE {
+        matched.truncate(MAX_PAGE_SIZE)
+    }
+    matched
+}
+
+pub fn Store.put_tombstone(mut s: Store, t: tdrive.core.Tombstone) fails { tdrive.core.Error } {
+    let op = JournalOp.PutTombstone(tombstone_to_record(t))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.tombstone(s: Store, drive_id: i64, object_id: str) -> Option<tdrive.core.Tombstone> {
+    s.tombstones.lookup(TombKey { drive_id: drive_id, object_id: object_id.clone() })
+}
+
+pub fn Store.remove_tombstone(mut s: Store, drive_id: i64, object_id: str) fails { tdrive.core.Error } {
+    require_drive(s, drive_id)?
+    let op = JournalOp.RemoveTombstone { drive_id: drive_id, object_id: object_id.clone() }
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+/// Tombstones whose retention window (`purge_after`) has not yet elapsed,
+/// newest deletion first, bounded by `limit`.
+pub fn Store.unpurged_trash(s: Store, drive_id: i64, now: i64, limit: u64) -> Vec<tdrive.core.Tombstone> {
+    let capped = cap_limit(limit)
+    if capped == 0 {
+        return []
+    }
+    let matched: Vec<tdrive.core.Tombstone> = []
+    let vals = s.tombstones.values()
+    for t in move vals {
+        if t.drive_id == drive_id && t.purge_after > now {
+            matched.push(t)
+        }
+    }
+    matched.sort_by { a, b => trash_order(a, b) }
+    if matched.len() > capped {
+        matched.truncate(capped)
+    }
+    matched
+}
+
+priv fn trash_order(a: tdrive.core.Tombstone, b: tdrive.core.Tombstone) -> Ordering {
+    if a.deleted_at != b.deleted_at {
+        return if a.deleted_at > b.deleted_at { .Less } else { .Greater }
+    }
+    cmp_str(a.object_id, b.object_id)
+}
+
+pub fn Store.put_rendition(mut s: Store, r: tdrive.core.Rendition) fails { tdrive.core.Error } {
+    let op = JournalOp.PutRendition(rendition_to_record(r))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.rendition(s: Store, drive_id: i64, file_id: str, kind: str) -> Option<tdrive.core.Rendition> {
+    s.renditions.lookup(RenditionKey { drive_id: drive_id, file_id: file_id.clone(), kind: kind.clone() })
+}
+
+pub fn Store.file_renditions(s: Store, drive_id: i64, file_id: str) -> Vec<tdrive.core.Rendition> {
+    let matched: Vec<tdrive.core.Rendition> = []
+    let vals = s.renditions.values()
+    for r in move vals {
+        if r.drive_id == drive_id && r.file_id == file_id {
+            matched.push(r)
+        }
+    }
+    matched.sort_by { a, b => cmp_str(a.kind, b.kind) }
+    if matched.len() > MAX_PAGE_SIZE {
+        matched.truncate(MAX_PAGE_SIZE)
+    }
+    matched
+}
+
+// ---------------------------------------------------------------------------
+// First-seen replay evidence
+// ---------------------------------------------------------------------------
+
+/// Records an observation of `(channel_id, msg_id)`. Re-observing with the
+/// same raw hash is a no-op; a different hash records tamper evidence without
+/// replacing the first observed operation.
+pub fn Store.observe_replay(mut s: Store, entry: tdrive.core.ReplayEntry) -> ReplayResult fails { tdrive.core.Error } {
+    if entry.channel_id == 0 || entry.msg_id <= 0 {
+        fail tdrive.core.Error.InvalidInput("replay identity required")
+    }
+    if s.replay.lookup(ReplayKey { channel_id: entry.channel_id, msg_id: entry.msg_id }) is .Some(existing) {
+        if existing.raw_hash == entry.raw_hash {
+            return ReplayResult.AlreadySeen
+        }
+        let tamper = TamperRecord {
+            channel_id: entry.channel_id,
+            msg_id: entry.msg_id,
+            old_hash: existing.raw_hash.clone(),
+            new_hash: entry.raw_hash.clone(),
+            detected_at: entry.timestamp,
+        }
+        let op = JournalOp.RecordTamper(tamper)
+        let _ = apply_op(mut s, op.clone())?
+        record(mut s, op)
+        return ReplayResult.Tampered
+    }
+    let op = JournalOp.PutReplay(replay_to_record(entry))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+    ReplayResult.New
+}
+
+pub fn Store.replay_entry(s: Store, channel_id: i64, msg_id: i64) -> Option<tdrive.core.ReplayEntry> {
+    s.replay.lookup(ReplayKey { channel_id: channel_id, msg_id: msg_id })
+}
+
+/// Complete replay evidence for one channel in ascending message order.
+pub fn Store.replay_entries(s: Store, channel_id: i64) -> Vec<tdrive.core.ReplayEntry> {
+    let matched: Vec<tdrive.core.ReplayEntry> = []
+    let vals = s.replay.values()
+    for e in move vals {
+        if e.channel_id == channel_id {
+            matched.push(e)
+        }
+    }
+    matched.sort_by { a, b => cmp_i64(a.msg_id, b.msg_id) }
+    matched
+}
+
+/// Keyset pagination over a channel's replay log (ascending message id).
+pub fn Store.replay_page(s: Store, channel_id: i64, after_msg_id: i64, limit: u64) -> ReplayPage {
+    let capped = cap_limit(limit)
+    if capped == 0 {
+        return ReplayPage {}
+    }
+    let matched: Vec<tdrive.core.ReplayEntry> = []
+    let vals = s.replay.values()
+    for e in move vals {
+        if e.channel_id == channel_id && e.msg_id > after_msg_id {
+            matched.push(e)
+        }
+    }
+    matched.sort_by { a, b => cmp_i64(a.msg_id, b.msg_id) }
+    let out: Vec<tdrive.core.ReplayEntry> = []
+    let has_more = false
+    let last_msg_id: i64 = 0
+    for e in move matched {
+        if out.len() >= capped {
+            has_more = true
+            break
+        }
+        last_msg_id = e.msg_id
+        out.push(e)
+    }
+    let next_after: Option<i64> = if has_more { Option.Some(last_msg_id) } else { Option.None }
+    ReplayPage { entries: out, next_after: next_after, has_more: has_more }
+}
+
+pub fn Store.tamper_evidence(s: Store, channel_id: i64, msg_id: i64) -> Option<TamperEvidence> {
+    s.tamper.lookup(ReplayKey { channel_id: channel_id, msg_id: msg_id })
+}
+
+pub fn Store.tamper_events(s: Store) -> Vec<TamperEvidence> {
+    let out = s.tamper.values()
+    out.sort_by { a, b => tamper_order(a, b) }
+    out
+}
+
+priv fn tamper_order(a: TamperEvidence, b: TamperEvidence) -> Ordering {
+    let by_channel = cmp_i64(a.channel_id, b.channel_id)
+    if by_channel is .Equal {
+        cmp_i64(a.msg_id, b.msg_id)
+    } else {
+        by_channel
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operation outcomes
+// ---------------------------------------------------------------------------
+
+/// Records the first outcome for `(channel_id, op_id)`. Repeated publications
+/// under different message ids resolve to the original outcome.
+pub fn Store.record_outcome(mut s: Store, o: tdrive.core.OpOutcome) -> bool fails { tdrive.core.Error } {
+    if o.channel_id == 0 || o.op_id.is_empty() {
+        fail tdrive.core.Error.InvalidInput("outcome identity required")
+    }
+    if s.outcomes.contains(OutcomeKey { channel_id: o.channel_id, op_id: o.op_id.clone() }) {
+        return false
+    }
+    let op = JournalOp.RecordOutcome(outcome_to_record(o))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+    true
+}
+
+pub fn Store.outcome(s: Store, channel_id: i64, op_id: str) -> Option<tdrive.core.OpOutcome> {
+    s.outcomes.lookup(OutcomeKey { channel_id: channel_id, op_id: op_id.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Pending joins, transfers, backups and KV state
+// ---------------------------------------------------------------------------
+
+pub fn Store.put_join(mut s: Store, j: tdrive.core.PendingJoin) fails { tdrive.core.Error } {
+    let op = JournalOp.PutJoin(join_to_record(j))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.pending_join(s: Store, invite_hash: str) -> Option<tdrive.core.PendingJoin> {
+    s.pending_joins.lookup(invite_hash.clone())
+}
+
+pub fn Store.pending_joins(s: Store) -> Vec<tdrive.core.PendingJoin> {
+    let out = s.pending_joins.values()
+    out.sort_by { a, b => join_order(a, b) }
+    if out.len() > MAX_PAGE_SIZE {
+        out.truncate(MAX_PAGE_SIZE)
+    }
+    out
+}
+
+priv fn join_order(a: tdrive.core.PendingJoin, b: tdrive.core.PendingJoin) -> Ordering {
+    let by_request = cmp_i64(a.requested_at, b.requested_at)
+    if by_request is .Equal {
+        cmp_str(a.invite_hash, b.invite_hash)
+    } else {
+        by_request
+    }
+}
+
+pub fn Store.put_transfer(mut s: Store, job: TransferJob) fails { tdrive.core.Error } {
+    let op = JournalOp.PutTransfer(transfer_to_record(job))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.transfer(s: Store, job_id: str) -> Option<TransferJob> {
+    s.transfers.lookup(job_id.clone())
+}
+
+pub fn Store.transfers(s: Store, drive_id: i64) -> Vec<TransferJob> {
+    let matched: Vec<TransferJob> = []
+    let vals = s.transfers.values()
+    for job in move vals {
+        if job.drive_id == drive_id {
+            matched.push(job)
+        }
+    }
+    matched.sort_by { a, b => transfer_order(a, b) }
+    if matched.len() > MAX_PAGE_SIZE {
+        matched.truncate(MAX_PAGE_SIZE)
+    }
+    matched
+}
+
+priv fn transfer_order(a: TransferJob, b: TransferJob) -> Ordering {
+    let by_created = cmp_i64(a.created_at, b.created_at)
+    if by_created is .Equal {
+        cmp_str(a.progress.id, b.progress.id)
+    } else {
+        by_created
+    }
+}
+
+pub fn Store.put_backup(mut s: Store, drive_id: i64, item: tdrive.core.BackupItem) fails { tdrive.core.Error } {
+    let op = JournalOp.PutBackup(backup_to_record(drive_id, item))
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.backup(s: Store, drive_id: i64, backup_id: str) -> Option<tdrive.core.BackupItem> {
+    s.backups.lookup(BackupKey { drive_id: drive_id, id: backup_id.clone() })
+}
+
+pub fn Store.backups(s: Store, drive_id: i64) -> Vec<tdrive.core.BackupItem> {
+    let scoped: Vec<tdrive.core.BackupItem> = []
+    let entries = s.backups.keys()
+    for key in move entries {
+        if key.drive_id == drive_id {
+            if s.backups.lookup(BackupKey { drive_id: key.drive_id, id: key.id.clone() }) is .Some(item) {
+                scoped.push(item)
+            }
+        }
+    }
+    scoped.sort_by { a, b => cmp_str(a.id, b.id) }
+    if scoped.len() > MAX_PAGE_SIZE {
+        scoped.truncate(MAX_PAGE_SIZE)
+    }
+    scoped
+}
+
+pub fn Store.kv_set(mut s: Store, key: str, value: str) fails { tdrive.core.Error } {
+    let op = JournalOp.KvSet(KvRecord { key: key.clone(), value: value.clone() })
+    let _ = apply_op(mut s, op.clone())?
+    record(mut s, op)
+}
+
+pub fn Store.kv_get(s: Store, key: str) -> Option<str> {
+    s.kv.lookup(key.clone())
+}
+
+pub fn Store.kv_remove(mut s: Store, key: str) -> bool {
+    if s.kv.contains(key.clone()) {
+        let _ = s.kv.remove(key.clone())
+        record(mut s, JournalOp.KvDelete(key.clone()))
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Store.kv_entries(s: Store) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let keys = s.kv.keys()
+    for key in move keys {
+        if s.kv.lookup(key.clone()) is .Some(value) {
+            out.push((key, value))
+        }
+    }
+    out.sort_by { a, b => cmp_str(a.0, b.0) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Raw-message ownership checks
+// ---------------------------------------------------------------------------
+
+/// Returns the first indexed owner of a raw Telegram message in this drive, or
+/// `.None` when the message may still be a loose, unmanaged attachment.
+pub fn Store.message_claim(s: Store, drive_id: i64, msg_id: i64) -> Option<RawClaim> {
+    if s.claims.lookup(MsgKey { channel_id: drive_id, msg_id: msg_id }) is .Some(list) {
+        if list.len() > 0 {
+            return Option.Some(list[0].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Store.is_message_claimed(s: Store, drive_id: i64, msg_id: i64) -> bool {
+    s.claims.contains(MsgKey { channel_id: drive_id, msg_id: msg_id })
+}
+
+pub fn Store.file_uploader(s: Store, drive_id: i64, file_id: str) -> Option<i64> {
+    if s.files.lookup(FileKey { drive_id: drive_id, id: file_id.clone() }) is .Some(f) {
+        Option.Some(f.uploader_id)
+    } else {
+        Option.None
+    }
+}
+
+pub fn Store.file_owned_by(s: Store, drive_id: i64, file_id: str, actor_id: i64) -> bool {
+    s.file_uploader(drive_id, file_id) is .Some(owner) && owner == actor_id
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
+
+pub fn Store.snapshot(s: Store) -> Snapshot {
+    let drives: Vec<DriveRecord> = []
+    for d in move s.channels.values() {
+        drives.push(drive_to_record(d))
+    }
+    drives.sort_by { a, b => cmp_i64(a.id, b.id) }
+
+    let folders: Vec<FolderRecord> = []
+    for f in move s.folders.values() {
+        folders.push(folder_to_record(f))
+    }
+    folders.sort_by { a, b => cmp_str(a.id, b.id) }
+
+    let files: Vec<FileRecord> = []
+    for f in move s.files.values() {
+        files.push(file_to_record(f))
+    }
+    files.sort_by { a, b => cmp_str(a.id, b.id) }
+
+    let dirents: Vec<DirentRecord> = []
+    for d in move s.dirents.values() {
+        dirents.push(dirent_to_record(d))
+    }
+    dirents.sort_by { a, b => dirent_record_order(a, b) }
+
+    let revisions: Vec<RevisionRecord> = []
+    for r in move s.revisions.values() {
+        revisions.push(revision_to_record(r))
+    }
+    revisions.sort_by { a, b => revision_record_order(a, b) }
+
+    let parts: Vec<PartRecord> = []
+    for p in move s.parts.values() {
+        parts.push(part_to_record(p))
+    }
+    parts.sort_by { a, b => part_record_order(a, b) }
+
+    let tombstones: Vec<TombstoneRecord> = []
+    for t in move s.tombstones.values() {
+        tombstones.push(tombstone_to_record(t))
+    }
+    tombstones.sort_by { a, b => cmp_str(a.object_id, b.object_id) }
+
+    let renditions: Vec<RenditionRecord> = []
+    for r in move s.renditions.values() {
+        renditions.push(rendition_to_record(r))
+    }
+    renditions.sort_by { a, b => rendition_record_order(a, b) }
+
+    let replay: Vec<ReplayRecord> = []
+    for e in move s.replay.values() {
+        replay.push(replay_to_record(e))
+    }
+    replay.sort_by { a, b => replay_record_order(a, b) }
+
+    let tamper: Vec<TamperRecord> = []
+    for t in move s.tamper.values() {
+        tamper.push(TamperRecord {
+            channel_id: t.channel_id,
+            msg_id: t.msg_id,
+            old_hash: t.old_hash.clone(),
+            new_hash: t.new_hash.clone(),
+            detected_at: t.detected_at,
+        })
+    }
+    tamper.sort_by { a, b => replay_record_order(ReplayRecord { channel_id: a.channel_id, msg_id: a.msg_id }, ReplayRecord { channel_id: b.channel_id, msg_id: b.msg_id }) }
+
+    let outcomes: Vec<OutcomeRecord> = []
+    for o in move s.outcomes.values() {
+        outcomes.push(outcome_to_record(o))
+    }
+    outcomes.sort_by { a, b => outcome_record_order(a, b) }
+
+    let pending_joins: Vec<JoinRecord> = []
+    for j in move s.pending_joins.values() {
+        pending_joins.push(join_to_record(j))
+    }
+    pending_joins.sort_by { a, b => cmp_str(a.invite_hash, b.invite_hash) }
+
+    let transfers: Vec<TransferJobRecord> = []
+    for job in move s.transfers.values() {
+        transfers.push(transfer_to_record(job))
+    }
+    transfers.sort_by { a, b => cmp_str(a.id, b.id) }
+
+    let backups: Vec<BackupRecord> = []
+    for key in move s.backups.keys() {
+        if s.backups.lookup(BackupKey { drive_id: key.drive_id, id: key.id.clone() }) is .Some(item) {
+            backups.push(backup_to_record(key.drive_id, item))
+        }
+    }
+    backups.sort_by { a, b => backup_record_order(a, b) }
+
+    let kv: Vec<KvRecord> = []
+    for key in move s.kv.keys() {
+        if s.kv.lookup(key.clone()) is .Some(value) {
+            kv.push(KvRecord { key: key, value: value })
+        }
+    }
+    kv.sort_by { a, b => cmp_str(a.key, b.key) }
+
+    Snapshot {
+        version: SNAPSHOT_VERSION,
+        drives: drives,
+        folders: folders,
+        files: files,
+        dirents: dirents,
+        revisions: revisions,
+        parts: parts,
+        tombstones: tombstones,
+        renditions: renditions,
+        replay: replay,
+        tamper: tamper,
+        outcomes: outcomes,
+        pending_joins: pending_joins,
+        transfers: transfers,
+        backups: backups,
+        kv: kv,
+    }
+}
+
+priv fn dirent_record_order(a: DirentRecord, b: DirentRecord) -> Ordering {
+    let by_parent = cmp_str(a.parent_id, b.parent_id)
+    if by_parent is .Equal {
+        let by_name = cmp_str(a.name, b.name)
+        if by_name is .Equal {
+            cmp_str(a.object_id, b.object_id)
+        } else {
+            by_name
+        }
+    } else {
+        by_parent
+    }
+}
+
+priv fn revision_record_order(a: RevisionRecord, b: RevisionRecord) -> Ordering {
+    let by_file = cmp_str(a.file_id, b.file_id)
+    if by_file is .Equal {
+        cmp_i64(a.revision, b.revision)
+    } else {
+        by_file
+    }
+}
+
+priv fn part_record_order(a: PartRecord, b: PartRecord) -> Ordering {
+    let by_uuid = cmp_str(a.upload_uuid, b.upload_uuid)
+    if by_uuid is .Equal {
+        cmp_u32(a.part_index, b.part_index)
+    } else {
+        by_uuid
+    }
+}
+
+priv fn rendition_record_order(a: RenditionRecord, b: RenditionRecord) -> Ordering {
+    let by_file = cmp_str(a.file_id, b.file_id)
+    if by_file is .Equal {
+        cmp_str(a.kind, b.kind)
+    } else {
+        by_file
+    }
+}
+
+priv fn replay_record_order(a: ReplayRecord, b: ReplayRecord) -> Ordering {
+    let by_channel = cmp_i64(a.channel_id, b.channel_id)
+    if by_channel is .Equal {
+        cmp_i64(a.msg_id, b.msg_id)
+    } else {
+        by_channel
+    }
+}
+
+priv fn outcome_record_order(a: OutcomeRecord, b: OutcomeRecord) -> Ordering {
+    let by_channel = cmp_i64(a.channel_id, b.channel_id)
+    if by_channel is .Equal {
+        cmp_str(a.op_id, b.op_id)
+    } else {
+        by_channel
+    }
+}
+
+priv fn backup_record_order(a: BackupRecord, b: BackupRecord) -> Ordering {
+    let by_drive = cmp_i64(a.drive_id, b.drive_id)
+    if by_drive is .Equal {
+        cmp_str(a.id, b.id)
+    } else {
+        by_drive
+    }
+}
+
+/// Rebuilds a store from a snapshot, validating the snapshot version and the
+/// structural invariants of each record.
+pub fn Store.from_snapshot(move snap: Snapshot) -> Store fails { tdrive.core.Error } {
+    if snap.version != SNAPSHOT_VERSION {
+        fail tdrive.core.Error.InvalidInput("unsupported store snapshot version")
+    }
+    let s = Store.new()
+    s.recording = false
+    for rec in move snap.drives {
+        let d = record_to_drive(move rec)
+        if d.id == 0 {
+            fail tdrive.core.Error.InvalidInput("drive id required")
+        }
+        s.channels.insert(d.id, d)
+    }
+    for rec in move snap.folders {
+        apply_folder(mut s, record_to_folder(move rec))?
+    }
+    for rec in move snap.files {
+        apply_file(mut s, record_to_file(move rec)?)?
+    }
+    for rec in move snap.dirents {
+        apply_dirent(mut s, record_to_dirent(move rec))?
+    }
+    for rec in move snap.revisions {
+        apply_revision(mut s, record_to_revision(move rec))?
+    }
+    for rec in move snap.parts {
+        apply_part(mut s, record_to_part(move rec))?
+    }
+    for rec in move snap.tombstones {
+        apply_tombstone(mut s, record_to_tombstone(move rec))?
+    }
+    for rec in move snap.renditions {
+        apply_rendition(mut s, record_to_rendition(move rec))?
+    }
+    for rec in move snap.replay {
+        let _ = apply_put_replay(mut s, move rec)?
+    }
+    for rec in move snap.tamper {
+        apply_record_tamper(mut s, move rec)?
+    }
+    for rec in move snap.outcomes {
+        let _ = apply_outcome(mut s, move rec)?
+    }
+    for rec in move snap.pending_joins {
+        apply_join(mut s, move rec)?
+    }
+    for rec in move snap.transfers {
+        apply_transfer(mut s, move rec)?
+    }
+    for rec in move snap.backups {
+        apply_backup(mut s, move rec)?
+    }
+    for rec in move snap.kv {
+        apply_kv_set(mut s, move rec)
+    }
+    reindex_all(mut s)
+    s.recording = true
+    s.next_seq = 1
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Journal
+// ---------------------------------------------------------------------------
+
+pub fn Store.journal_entries(s: Store) -> Vec<JournalEntry> {
+    s.journal.clone()
+}
+
+/// Replays journal entries in ascending sequence order. The replayed entries
+/// replace the store's journal, so a snapshot plus its journal can be loaded
+/// and saved again without losing history.
+pub fn Store.replay_journal(mut s: Store, move entries: Vec<JournalEntry>) -> u64 fails { tdrive.core.Error } {
+    let sorted = entries
+    sorted.sort_by { a, b => cmp_u64(a.seq, b.seq) }
+    let prev: u64 = 0
+    let i: u64 = 0
+    while i < sorted.len() {
+        if sorted[i].seq == 0 || sorted[i].seq <= prev {
+            fail tdrive.core.Error.InvalidInput("journal sequence must be strictly increasing")
+        }
+        prev = sorted[i].seq
+        i += 1
+    }
+    let working = s.clone()
+    working.recording = false
+    let applied: u64 = 0
+    let j: u64 = 0
+    while j < sorted.len() {
+        let _ = apply_op(mut working, sorted[j].op.clone())?
+        applied += 1
+        j += 1
+    }
+    working.recording = s.recording
+    working.journal = sorted
+    if prev >= working.next_seq {
+        working.next_seq = prev + 1
+    }
+    s = working
+    applied
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "drives keep monotonic watermarks and flags" {
+    let s = Store.new()
+    s.put_drive(tdrive.core.Drive { id: 10, title: "My Drive", kind: .Personal, joined_at: 5 })?
+    assert s.drive(10) is .Some(d) && d.last_synced_msg == 0
+    assert s.advance_watermark(10, 50)?
+    assert !s.advance_watermark(10, 30)?
+    assert s.drive(10) is .Some(d) && d.last_synced_msg == 50
+    assert s.set_pts(10, 12)?
+    assert !s.set_pts(10, 12)?
+    let current = s.drive(10) ?? tdrive.core.Drive {}
+    let updated = tdrive.core.Drive {
+        initial_sync_done: true,
+        personal_backfill_done: true,
+        needs_projection_rebuild: true,
+        ..current
+    }
+    s.put_drive(updated)?
+    assert s.drive(10) is .Some(d) && d.initial_sync_done && d.personal_backfill_done && d.needs_projection_rebuild && d.pts == 12
+}
+
+test "children are sorted and cursor pages survive inserts" {
+    let s = Store.new()
+    s.put_drive(tdrive.core.Drive { id: 1, kind: .Personal })?
+    s.put_folder(tdrive.core.Folder { id: "d:d", drive_id: 1, name: "d" })?
+    s.put_folder(tdrive.core.Folder { id: "d:b", drive_id: 1, name: "b" })?
+    s.put_folder(tdrive.core.Folder { id: "d:a", drive_id: 1, name: "a" })?
+    let first = s.children(1, "", Option.None, 2)
+    assert first.entries.len() == 2
+    assert first.entries[0].name == "a" && first.entries[1].name == "b"
+    assert first.has_more
+    assert first.next_cursor is .Some(cursor) && cursor.name == "b"
+    let cur = first.next_cursor ?? Cursor {}
+    s.put_folder(tdrive.core.Folder { id: "d:c", drive_id: 1, name: "c" })?
+    s.put_folder(tdrive.core.Folder { id: "d:aa", drive_id: 1, name: "aa" })?
+    let second = s.children(1, "", Option.Some(cur), 10)
+    assert second.entries.len() == 2
+    assert second.entries[0].name == "c" && second.entries[1].name == "d"
+    assert !second.has_more
+    assert s.children(1, "", Option.None, 0).entries.len() == 0
+}
+
+test "path resolution and substring search" {
+    let s = Store.new()
+    s.put_drive(tdrive.core.Drive { id: 1, kind: .Personal })?
+    s.put_folder(tdrive.core.Folder { id: "d:1", drive_id: 1, name: "Docs" })?
+    s.put_folder(tdrive.core.Folder { id: "d:2", drive_id: 1, name: "Photos" })?
+    s.put_folder(tdrive.core.Folder { id: "d:3", drive_id: 1, name: "2024", parent_id: "d:2" })?
+    s.put_file(tdrive.core.FileEntry { id: "f:1", drive_id: 1, name: "note.txt", parent_id: "d:1" })?
+    s.put_file(tdrive.core.FileEntry { id: "f:2", drive_id: 1, name: "pic.png", parent_id: "d:3" })?
+    assert s.resolve_path(1, "/") is .Some(r) && r.object_id == "" && r.is_folder
+    assert s.resolve_path(1, "/docs") is .Some(r) && r.object_id == "d:1" && r.is_folder
+    assert s.resolve_path(1, "/Photos/2024/PIC.PNG") is .Some(r) && r.object_id == "f:2" && !r.is_folder
+    assert s.resolve_path(1, "/Docs/nope") is .None
+    assert s.resolve_path(1, "/Docs/note.txt/extra") is .None
+    let hinted = s.search(1, "pho", 10)
+    assert hinted.len() == 1 && hinted[0].object_id == "d:2"
+    assert s.search(1, "PIC", 10).len() == 1
+    assert s.search(1, "o", 1).len() == 1
+    assert s.search(1, "", 10).len() == 0
+}
+
+test "revision history, parts and unpurged trash" {
+    let s = Store.new()
+    s.put_drive(tdrive.core.Drive { id: 1, kind: .Personal })?
+    s.put_file(tdrive.core.FileEntry { id: "f:1", drive_id: 1, name: "a.bin" })?
+    s.put_revision(tdrive.core.FileRevision { drive_id: 1, file_id: "f:1", revision: 3 })?
+    s.put_revision(tdrive.core.FileRevision { drive_id: 1, file_id: "f:1", revision: 1 })?
+    s.put_revision(tdrive.core.FileRevision { drive_id: 1, file_id: "f:1", revision: 2 })?
+    let hist = s.revisions(1, "f:1", 2)
+    assert hist.len() == 2 && hist[0].revision == 1 && hist[1].revision == 2
+    assert s.revisions(1, "f:1", 10).len() == 3
+    assert s.revision(1, "f:1", 3) is .Some(r) && r.revision == 3
+    s.put_part(tdrive.core.FilePart { drive_id: 1, upload_uuid: "u", part_index: 2, part_count: 3, msg_id: 12 })?
+    s.put_part(tdrive.core.FilePart { drive_id: 1, upload_uuid: "u", part_index: 0, part_count: 3, msg_id: 10 })?
+    s.put_part(tdrive.core.FilePart { drive_id: 1, upload_uuid: "u", part_index: 1, part_count: 3, msg_id: 11 })?
+    let parts = s.parts_for_upload(1, "u")
+    assert parts.len() == 3 && parts[0].part_index == 0 && parts[2].part_index == 2
+    s.put_tombstone(tdrive.core.Tombstone { drive_id: 1, object_id: "f:8", deleted_at: 10, purge_after: 60 })?
+    s.put_tombstone(tdrive.core.Tombstone { drive_id: 1, object_id: "f:9", deleted_at: 30, purge_after: 40 })?
+    let live = s.unpurged_trash(1, 55, 10)
+    assert live.len() == 1 && live[0].object_id == "f:8"
+    assert s.unpurged_trash(1, 70, 10).len() == 0
+}
+
+test "raw message claims and uploader ownership" {
+    let s = Store.new()
+    s.put_drive(tdrive.core.Drive { id: 1, kind: .Personal })?
+    s.put_file(tdrive.core.FileEntry {
+        id: "f:1",
+        drive_id: 1,
+        name: "a.bin",
+        uploader_id: 7,
+        content: .Message(100),
+    })?
+    s.put_revision(tdrive.core.FileRevision { drive_id: 1, file_id: "f:1", revision: 1, content_msg_id: 101 })?
+    s.put_part(tdrive.core.FilePart { drive_id: 1, upload_uuid: "u", part_index: 0, part_count: 1, msg_id: 102 })?
+    s.put_tombstone(tdrive.core.Tombstone { drive_id: 1, object_id: "f:8", message_id: 103 })?
+    s.put_rendition(tdrive.core.Rendition { drive_id: 1, file_id: "f:1", kind: "thumb", msg_id: 104 })?
+    assert s.message_claim(1, 100) is .Some(RawClaim.File("f:1"))
+    assert s.message_claim(1, 101) is .Some(RawClaim.Revision("f:1"))
+    assert s.message_claim(1, 102) is .Some(RawClaim.Part("u"))
+    assert s.message_claim(1, 103) is .Some(RawClaim.Tombstone("f:8"))
+    assert s.message_claim(1, 104) is .Some(RawClaim.Rendition("f:1"))
+    assert s.message_claim(1, 999) is .None
+    assert !s.is_message_claimed(1, 999)
+    assert s.file_owned_by(1, "f:1", 7)
+    assert !s.file_owned_by(1, "f:1", 8)
+    assert s.file_uploader(1, "f:1") is .Some(7)
+    s.put_file(tdrive.core.FileEntry { id: "f:1", drive_id: 1, name: "a.bin", content: .Message(200) })?
+    assert s.message_claim(1, 100) is .None
+    assert s.message_claim(1, 200) is .Some(RawClaim.File("f:1"))
+}
+
+test "first-seen replay is idempotent and records tamper evidence" {
+    let s = Store.new()
+    let first = tdrive.core.ReplayEntry {
+        channel_id: 5,
+        msg_id: 10,
+        raw_hash: "h1",
+        op_id: "op1",
+        op_type: "fcommit",
+        actor_id: 9,
+        timestamp: 100,
+        accepted: true,
+    }
+    let first_result = s.observe_replay(first.clone())?
+    assert first_result is .New
+    let repeated_result = s.observe_replay(first.clone())?
+    assert repeated_result is .AlreadySeen
+    assert s.journal_entries().len() == 1
+    let edited = tdrive.core.ReplayEntry {
+        channel_id: 5,
+        msg_id: 10,
+        raw_hash: "h2",
+        op_id: "op2",
+        op_type: "rename",
+        actor_id: 9,
+        timestamp: 150,
+        accepted: false,
+        rejection: "edited",
+    }
+    let tampered_result = s.observe_replay(edited)?
+    assert tampered_result is .Tampered
+    assert s.journal_entries().len() == 2
+    assert s.replay_entry(5, 10) is .Some(e) && e.raw_hash == "h1" && e.op_id == "op1"
+    assert s.tamper_evidence(5, 10) is .Some(t) &&
+        t.old_hash == "h1" && t.new_hash == "h2" && t.detected_at == 150
+    assert s.tamper_events().len() == 1
+}
+
+test "replay entries can be replayed in message order with keyset pages" {
+    let s = Store.new()
+    let _ = s.observe_replay(tdrive.core.ReplayEntry { channel_id: 5, msg_id: 10, raw_hash: "a" })?
+    let _ = s.observe_replay(tdrive.core.ReplayEntry { channel_id: 5, msg_id: 5, raw_hash: "b" })?
+    let _ = s.observe_replay(tdrive.core.ReplayEntry { channel_id: 5, msg_id: 7, raw_hash: "c" })?
+    let entries = s.replay_entries(5)
+    assert entries.len() == 3 && entries[0].msg_id == 5 && entries[1].msg_id == 7 && entries[2].msg_id == 10
+    let page1 = s.replay_page(5, 0, 2)
+    assert page1.entries.len() == 2 && page1.entries[0].msg_id == 5 && page1.entries[1].msg_id == 7
+    assert page1.has_more && page1.next_after is .Some(7)
+    let page2 = s.replay_page(5, 7, 2)
+    assert page2.entries.len() == 1 && page2.entries[0].msg_id == 10 && !page2.has_more
+}
+
+test "atomic write rolls back and explicit transactions commit or roll back" {
+    let s = Store.new()
+    s.put_drive(tdrive.core.Drive { id: 1, kind: .Personal })?
+    let before = std.json.encode(s.snapshot())
+    let before_journal = s.journal_entries().len()
+    let good = JournalOp.PutFolder(FolderRecord { id: "d:1", drive_id: 1, name: "Docs" })
+    let bad = JournalOp.PutFile(FileRecord { id: "f:x", drive_id: 1, name: "docs" })
+    let failing: Vec<JournalOp> = [good.clone(), bad]
+    let failed: bool = try {
+        let _ = s.write(move failing)?
+        false
+    } catch {
+        tdrive.core.Error.Conflict(_) => true
+        _ => false
+    }
+    assert failed
+    assert std.json.encode(s.snapshot()) == before
+    assert s.journal_entries().len() == before_journal
+
+    let batch: Vec<JournalOp> = [good.clone()]
+    assert s.write(move batch)?
+    assert s.folder(1, "d:1") is .Some(f) && f.name == "Docs"
+
+    let tx = s.begin()
+    tx.working.put_drive(tdrive.core.Drive { id: 2, kind: .Shared })?
+    let rolled = tx.rollback()
+    assert rolled.drive(2) is .None
+    assert rolled.drive(1) is .Some(d) && d.id == 1
+
+    let tx2 = rolled.begin()
+    tx2.working.put_drive(tdrive.core.Drive { id: 3, kind: .Shared })?
+    let committed = tx2.commit()
+    assert committed.drive(3) is .Some(d) && d.id == 3
+
+    let ops: Vec<JournalOp> = [JournalOp.KvSet(KvRecord { key: "k", value: "v" })]
+    assert committed.transaction(move ops)?
+    assert committed.kv_get("k") is .Some(v) && v == "v"
+}
+
+test "operation outcomes resolve first write wins" {
+    let s = Store.new()
+    let first = tdrive.core.OpOutcome {
+        op_id: "op1",
+        channel_id: 1,
+        msg_id: 5,
+        accepted: true,
+        object_id: "f:1",
+        revision: 3,
+    }
+    assert s.record_outcome(first)?
+    let repeated = tdrive.core.OpOutcome {
+        op_id: "op1",
+        channel_id: 1,
+        msg_id: 9,
+        accepted: false,
+        rejection: "duplicate",
+    }
+    assert !s.record_outcome(repeated)?
+    assert s.outcome(1, "op1") is .Some(o) && o.accepted && o.object_id == "f:1" && o.msg_id == 5
+}
+
+test "deleting a drive cascades only that drive's scoped state" {
+    let s = Store.new()
+    s.put_drive(tdrive.core.Drive { id: 1, kind: .Personal })?
+    s.put_drive(tdrive.core.Drive { id: 2, kind: .Shared })?
+    s.put_folder(tdrive.core.Folder { id: "d:1", drive_id: 1, name: "One" })?
+    s.put_folder(tdrive.core.Folder { id: "d:2", drive_id: 2, name: "Two" })?
+    s.put_file(tdrive.core.FileEntry { id: "f:1", drive_id: 1, name: "a.bin", content: .Message(10) })?
+    let _ = s.observe_replay(tdrive.core.ReplayEntry { channel_id: 1, msg_id: 10, raw_hash: "h" })?
+    let _ = s.record_outcome(tdrive.core.OpOutcome { op_id: "op", channel_id: 1 })?
+    s.kv_set("account", "me")?
+    s.delete_drive(1)?
+    assert s.drive(1) is .None
+    assert s.drive(2) is .Some(d) && d.id == 2
+    assert s.folder(1, "d:1") is .None
+    assert s.folder(2, "d:2") is .Some(f) && f.id == "d:2"
+    assert s.file(1, "f:1") is .None
+    assert s.replay_entry(1, 10) is .None
+    assert s.outcome(1, "op") is .None
+    assert s.message_claim(1, 10) is .None
+    assert s.kv_get("account") is .Some(v) && v == "me"
+}

@@ -1,0 +1,544 @@
+//! Request routing from daemon commands to a narrow backend contract.
+//!
+//! Every command resolves its account and drive once at the start of the
+//! request and passes that fixed scope to the backend. A later active-drive
+//! switch therefore cannot redirect an in-flight operation. Failures carry
+//! stable JSON error codes; domain failures keep the codes from
+//! `tdrive.core.Error.code`.
+
+namespace tdrive.daemon
+
+pub const COMMAND_STATUS: str = "daemon.status"
+pub const COMMAND_PING: str = "daemon.ping"
+pub const COMMAND_WHOAMI: str = "auth.whoami"
+pub const COMMAND_DRIVES: str = "drive.list"
+pub const COMMAND_LS: str = "fs.list"
+pub const COMMAND_PUT: str = "transfer.upload"
+pub const COMMAND_GET: str = "transfer.download"
+pub const COMMAND_CAT: str = "fs.cat"
+pub const COMMAND_MKDIR: str = "fs.mkdir"
+pub const COMMAND_MV: str = "fs.move"
+pub const COMMAND_RM: str = "fs.remove"
+pub const COMMAND_SYNC: str = "maintenance.sync"
+pub const COMMAND_REBUILD: str = "maintenance.rebuild"
+pub const COMMAND_VAULT_UNLOCK: str = "vault.unlock"
+pub const COMMAND_MOUNT_STATUS: str = "mount.status"
+
+@derive(std.Json)
+pub struct CommandArgs {
+    pub drive_id: i64 = 0
+    pub account_id: i64 = 0
+    pub path: str = ""
+    pub source: str = ""
+    pub destination: str = ""
+    pub local_path: str = ""
+    pub password: str = ""
+    pub parents: bool = false
+    pub recursive: bool = false
+    pub encrypt: bool = false
+}
+
+@derive(std.Json)
+pub struct PingInfo {
+    pub pid: i64 = 0
+}
+
+@derive(std.Json)
+pub struct StatusInfo {
+    pub pid: i64 = 0
+    pub phase: str = "running"
+    pub active_channel_id: i64 = 0
+    pub account_id: i64 = 0
+    pub current_path: str = "/"
+    pub vault_available: bool = false
+    pub vault_configured: bool = false
+    pub vault_unlocked: bool = false
+    pub vault_hint: str = ""
+    pub online: bool = false
+    pub mount_running: bool = false
+}
+
+@derive(std.Json)
+pub struct UserInfo {
+    pub user_id: i64 = 0
+    pub display_name: str = ""
+    pub username: str = ""
+    pub phone: str = ""
+}
+
+@derive(std.Json)
+pub struct DriveInfo {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub kind: str = "personal"
+    pub active: bool = false
+    pub invite_link: str = ""
+}
+
+@derive(std.Json)
+pub struct DriveListInfo {
+    pub drives: Vec<DriveInfo> = []
+}
+
+@derive(std.Json)
+pub struct FolderInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub parent_id: str = ""
+    pub revision: i64 = 1
+}
+
+@derive(std.Json)
+pub struct FileInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub parent_id: str = ""
+    pub size: u64 = 0
+    pub revision: i64 = 1
+    pub encrypted: bool = false
+    pub plaintext_size: u64 = 0
+    pub content_hash: str = ""
+}
+
+@derive(std.Json)
+pub struct ListInfo {
+    pub drive_id: i64 = 0
+    pub path: str = "/"
+    pub folders: Vec<FolderInfo> = []
+    pub files: Vec<FileInfo> = []
+}
+
+@derive(std.Json)
+pub struct EntryInfo {
+    pub drive_id: i64 = 0
+    pub path: str = "/"
+    pub id: str = ""
+    pub name: str = ""
+    pub size: u64 = 0
+    pub revision: i64 = 1
+    pub encrypted: bool = false
+    pub plaintext_size: u64 = 0
+    pub content_hash: str = ""
+}
+
+@derive(std.Json)
+pub struct TransferInfo {
+    pub drive_id: i64 = 0
+    pub path: str = "/"
+    pub local_path: str = ""
+    pub size: u64 = 0
+    pub revision: i64 = 1
+}
+
+@derive(std.Json)
+pub struct CatInfo {
+    pub drive_id: i64 = 0
+    pub path: str = "/"
+    pub size: u64 = 0
+    pub sha256: str = ""
+    pub data_hex: str = ""
+}
+
+@derive(std.Json)
+pub struct AckInfo {
+    pub ok: bool = true
+    pub drive_id: i64 = 0
+    pub path: str = "/"
+}
+
+@derive(std.Json)
+pub struct SyncInfo {
+    pub drive_id: i64 = 0
+    pub scanned: u64 = 0
+    pub applied: u64 = 0
+    pub last_msg_id: i64 = 0
+    pub complete: bool = true
+}
+
+@derive(std.Json)
+pub struct RebuildInfo {
+    pub drive_id: i64 = 0
+    pub operations: u64 = 0
+    pub last_msg_id: i64 = 0
+    pub complete: bool = true
+}
+
+@derive(std.Json)
+pub struct VaultInfo {
+    pub available: bool = false
+    pub configured: bool = false
+    pub unlocked: bool = false
+    pub hint: str = ""
+}
+
+@derive(std.Json)
+pub struct MountInfo {
+    pub running: bool = false,
+    pub mounted: bool = false,
+    pub phase: str = "",
+    pub mode: str = "",
+    pub write_state: str = "",
+    pub accepting_writes: bool = false,
+    pub active_writes: u32 = 0,
+    pub label: str = "",
+    pub location: str = "",
+    pub error: str = "",
+}
+
+pub struct Scope {
+    pub account_id: i64 = 0,
+    pub drive_id: i64 = 0,
+}
+
+pub trait Backend {
+    fn status(mut x: r#Self) -> StatusInfo
+    fn whoami(mut x: r#Self) -> UserInfo fails { tdrive.core.Error }
+    fn drives(mut x: r#Self) -> Vec<tdrive.core.Drive>
+    fn active_drive(x: r#Self, account_id: i64) -> i64
+    fn list(mut x: r#Self, drive_id: i64, path: str) -> tdrive.core.FolderContents fails { tdrive.core.Error }
+    fn put(mut x: r#Self, drive_id: i64, path: str, local_path: str, encrypt: bool) -> tdrive.core.FileEntry fails { tdrive.core.Error }
+    fn get(mut x: r#Self, drive_id: i64, path: str, local_path: str) -> tdrive.core.FileEntry fails { tdrive.core.Error }
+    fn cat(mut x: r#Self, drive_id: i64, path: str) -> Vec<u8> fails { tdrive.core.Error }
+    fn mkdir(mut x: r#Self, drive_id: i64, path: str, parents: bool) -> tdrive.core.Folder fails { tdrive.core.Error }
+    fn mv(mut x: r#Self, drive_id: i64, source: str, destination: str) -> () fails { tdrive.core.Error }
+    fn rm(mut x: r#Self, drive_id: i64, path: str, recursive: bool) -> () fails { tdrive.core.Error }
+    fn sync(mut x: r#Self, drive_id: i64) -> SyncInfo fails { tdrive.core.Error }
+    fn rebuild(mut x: r#Self, drive_id: i64) -> RebuildInfo fails { tdrive.core.Error }
+    fn vault_unlock(mut x: r#Self, password: str) -> VaultInfo fails { tdrive.core.Error }
+    fn mount_status(mut x: r#Self) -> MountInfo
+}
+
+pub enum RouteResult {
+    Ok { payload: str }
+    Failed { code: str, message: str }
+}
+
+pub fn command_tag(command: str) -> str {
+    if command == COMMAND_STATUS || command == "status" {
+        return "status"
+    }
+    if command == COMMAND_PING || command == "ping" {
+        return "ping"
+    }
+    if command == COMMAND_WHOAMI || command == "whoami" {
+        return "whoami"
+    }
+    if command == COMMAND_DRIVES || command == "drives" {
+        return "drives"
+    }
+    if command == COMMAND_LS || command == "ls" {
+        return "ls"
+    }
+    if command == COMMAND_PUT || command == "put" {
+        return "put"
+    }
+    if command == COMMAND_GET || command == "get" {
+        return "get"
+    }
+    if command == COMMAND_CAT || command == "cat" {
+        return "cat"
+    }
+    if command == COMMAND_MKDIR || command == "mkdir" {
+        return "mkdir"
+    }
+    if command == COMMAND_MV || command == "mv" {
+        return "mv"
+    }
+    if command == COMMAND_RM || command == "rm" {
+        return "rm"
+    }
+    if command == COMMAND_SYNC || command == "sync" {
+        return "sync"
+    }
+    if command == COMMAND_REBUILD || command == "rebuild" {
+        return "rebuild"
+    }
+    if command == COMMAND_VAULT_UNLOCK || command == "vault_unlock" || command == "vault.unlock" {
+        return "vault_unlock"
+    }
+    if command == COMMAND_MOUNT_STATUS || command == "mount_status" {
+        return "mount_status"
+    }
+    ""
+}
+
+pub fn valid_remote_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") {
+        return false
+    }
+    if path == "/" {
+        return true
+    }
+    if path.ends_with("/") {
+        return false
+    }
+    let rest = path[1..].clone()
+    let segments = rest.split("/")
+    for segment in segments {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn invalid(message: str) -> RouteResult {
+    RouteResult.Failed {
+        code: CODE_INVALID_REQUEST.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn failed(code: str, message: str) -> RouteResult {
+    RouteResult.Failed { code: code.clone(), message: message.clone() }
+}
+
+pub fn failure_from_error(error: tdrive.core.Error) -> RouteResult {
+    RouteResult.Failed {
+        code: tdrive.core.Error.code(error),
+        message: tdrive.core.Error.message(error),
+    }
+}
+
+pub fn resolve_scope<B: Backend>(backend: B, args: CommandArgs, default_scope: Scope) -> Scope {
+    let account_id = if args.account_id > 0 {
+        args.account_id
+    } else {
+        default_scope.account_id
+    }
+    let drive_id = if args.drive_id > 0 {
+        args.drive_id
+    } else if default_scope.drive_id > 0 {
+        default_scope.drive_id
+    } else {
+        backend.active_drive(account_id)
+    }
+    Scope { account_id: account_id, drive_id: drive_id }
+}
+
+pub fn parse_args(payload: str) -> CommandArgs fails { tdrive.core.Error } {
+    if payload.trim().is_empty() {
+        return CommandArgs {}
+    }
+    std.json.decode<CommandArgs>(payload) catch {
+        _ => fail tdrive.core.Error.InvalidInput("command payload is not valid JSON")
+    }
+}
+
+pub fn folder_info(folder: tdrive.core.Folder) -> FolderInfo {
+    FolderInfo {
+        id: folder.id.clone(),
+        name: folder.name.clone(),
+        parent_id: folder.parent_id.clone(),
+        revision: folder.revision,
+    }
+}
+
+pub fn file_info(file: tdrive.core.FileEntry) -> FileInfo {
+    FileInfo {
+        id: file.id.clone(),
+        name: file.name.clone(),
+        parent_id: file.parent_id.clone(),
+        size: file.size,
+        revision: file.revision,
+        encrypted: file.encrypted,
+        plaintext_size: file.plaintext_size,
+        content_hash: file.content_hash.clone(),
+    }
+}
+
+pub fn drive_info(drive: tdrive.core.Drive, active_id: i64) -> DriveInfo {
+    let kind = if drive.kind is .Personal { "personal" } else { "shared" }
+    DriveInfo {
+        id: drive.id,
+        title: drive.title.clone(),
+        kind: kind.clone(),
+        active: drive.id == active_id,
+        invite_link: drive.invite_link.clone(),
+    }
+}
+
+pub fn entry_info(drive_id: i64, path: str, file: tdrive.core.FileEntry) -> EntryInfo {
+    EntryInfo {
+        drive_id: drive_id,
+        path: path.clone(),
+        id: file.id.clone(),
+        name: file.name.clone(),
+        size: file.size,
+        revision: file.revision,
+        encrypted: file.encrypted,
+        plaintext_size: file.plaintext_size,
+        content_hash: file.content_hash.clone(),
+    }
+}
+
+pub fn dispatch<B: Backend>(
+    mut backend: B,
+    command: str,
+    payload: str,
+    default_scope: Scope,
+) -> RouteResult {
+    let tag = command_tag(command)
+    if tag.is_empty() {
+        return failed(CODE_UNKNOWN_COMMAND, "unknown daemon command")
+    }
+    if !payload.trim().is_empty() {
+        let check: bool = try {
+            let _ = std.json.decode<CommandArgs>(payload)?
+            true
+        } catch {
+            _ => false
+        }
+        if !check {
+            return invalid("command payload is not valid JSON")
+        }
+    }
+    let args = parse_args(payload) catch {
+        _ => return invalid("command payload is not valid JSON")
+    }
+    let scope = resolve_scope(backend, args, default_scope)
+    if tag == "status" {
+        let info = backend.status()
+        return .Ok { payload: std.json.encode(info) }
+    }
+    if tag == "ping" {
+        let info = backend.status()
+        return .Ok { payload: std.json.encode(PingInfo { pid: info.pid }) }
+    }
+    if tag == "whoami" {
+        let user = backend.whoami() catch {
+            error => return failure_from_error(error)
+        }
+        return .Ok { payload: std.json.encode(user) }
+    }
+    if tag == "drives" {
+        let active = if scope.drive_id > 0 { scope.drive_id } else { backend.active_drive(scope.account_id) }
+        let views: Vec<DriveInfo> = []
+        for drive in backend.drives() {
+            views.push(drive_info(drive, active))
+        }
+        return .Ok { payload: std.json.encode(DriveListInfo { drives: views }) }
+    }
+    if tag == "vault_unlock" {
+        if args.password.is_empty() {
+            return failed("invalid_input", "password is required")
+        }
+        let vault = backend.vault_unlock(args.password) catch {
+            error => return failure_from_error(error)
+        }
+        return .Ok { payload: std.json.encode(vault) }
+    }
+    if tag == "mount_status" {
+        return .Ok { payload: std.json.encode(backend.mount_status()) }
+    }
+    if scope.drive_id <= 0 {
+        return invalid("drive_id is required for this command")
+    }
+    if tag == "ls" {
+        if !valid_remote_path(args.path) {
+            return invalid("path must be an absolute canonical remote path")
+        }
+        let contents = backend.list(scope.drive_id, args.path) catch {
+            error => return failure_from_error(error)
+        }
+        let folders: Vec<FolderInfo> = []
+        for folder in contents.folders {
+            folders.push(folder_info(folder))
+        }
+        let files: Vec<FileInfo> = []
+        for file in contents.files {
+            files.push(file_info(file))
+        }
+        let info = ListInfo {
+            drive_id: scope.drive_id,
+            path: args.path.clone(),
+            folders: folders,
+            files: files,
+        }
+        return .Ok { payload: std.json.encode(info) }
+    }
+    if tag == "put" {
+        if !valid_remote_path(args.path) || args.local_path.is_empty() {
+            return invalid("put requires a canonical remote path and a local path")
+        }
+        let entry = backend.put(scope.drive_id, args.path, args.local_path, args.encrypt) catch {
+            error => return failure_from_error(error)
+        }
+        return .Ok { payload: std.json.encode(entry_info(scope.drive_id, args.path, entry)) }
+    }
+    if tag == "get" {
+        if !valid_remote_path(args.path) || args.local_path.is_empty() {
+            return invalid("get requires a canonical remote path and a local path")
+        }
+        let entry = backend.get(scope.drive_id, args.path, args.local_path.clone()) catch {
+            error => return failure_from_error(error)
+        }
+        let info = TransferInfo {
+            drive_id: scope.drive_id,
+            path: args.path.clone(),
+            local_path: args.local_path.clone(),
+            size: entry.size,
+            revision: entry.revision,
+        }
+        return .Ok { payload: std.json.encode(info) }
+    }
+    if tag == "cat" {
+        if !valid_remote_path(args.path) {
+            return invalid("path must be an absolute canonical remote path")
+        }
+        let data = backend.cat(scope.drive_id, args.path) catch {
+            error => return failure_from_error(error)
+        }
+        let digest = tdrive.core.hex_encode(std.crypto.sha256(data.view_of()))
+        let info = CatInfo {
+            drive_id: scope.drive_id,
+            path: args.path.clone(),
+            size: data.len(),
+            sha256: digest,
+            data_hex: tdrive.core.hex_encode(data.view_of()),
+        }
+        return .Ok { payload: std.json.encode(info) }
+    }
+    if tag == "mkdir" {
+        if !valid_remote_path(args.path) {
+            return invalid("path must be an absolute canonical remote path")
+        }
+        let folder = backend.mkdir(scope.drive_id, args.path, args.parents) catch {
+            error => return failure_from_error(error)
+        }
+        return .Ok { payload: std.json.encode(folder_info(folder)) }
+    }
+    if tag == "mv" {
+        if !valid_remote_path(args.source) || !valid_remote_path(args.destination) {
+            return invalid("mv requires canonical absolute source and destination paths")
+        }
+        backend.mv(scope.drive_id, args.source, args.destination.clone()) catch {
+            error => return failure_from_error(error)
+        }
+        let info = AckInfo { ok: true, drive_id: scope.drive_id, path: args.destination.clone() }
+        return .Ok { payload: std.json.encode(info) }
+    }
+    if tag == "rm" {
+        if !valid_remote_path(args.path) {
+            return invalid("path must be an absolute canonical remote path")
+        }
+        backend.rm(scope.drive_id, args.path.clone(), args.recursive) catch {
+            error => return failure_from_error(error)
+        }
+        let info = AckInfo { ok: true, drive_id: scope.drive_id, path: args.path.clone() }
+        return .Ok { payload: std.json.encode(info) }
+    }
+    if tag == "sync" {
+        let result = backend.sync(scope.drive_id) catch {
+            error => return failure_from_error(error)
+        }
+        return .Ok { payload: std.json.encode(result) }
+    }
+    if tag == "rebuild" {
+        let result = backend.rebuild(scope.drive_id) catch {
+            error => return failure_from_error(error)
+        }
+        return .Ok { payload: std.json.encode(result) }
+    }
+    failed(CODE_UNKNOWN_COMMAND, "unknown daemon command")
+}

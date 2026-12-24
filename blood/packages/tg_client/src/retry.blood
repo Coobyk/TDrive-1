@@ -1,0 +1,370 @@
+//! Flood-wait coordination and retry policy.
+//!
+//! Telegram's longest observed FLOOD_WAIT is process-wide truth: it blocks
+//! message writes and upload parts alike. Message writes are serialized while
+//! upload parts remain concurrent. Retry budgets for flood waits and transient
+//! transport failures stay independent, mirroring the Go client.
+
+namespace tdrive.tg_client
+
+@derive(Copy, Eq)
+pub enum WriteClass {
+    Message
+    UploadPart
+}
+
+@derive(Copy, Eq)
+pub enum Admission {
+    Granted
+    Wait { until_ms: u64 }
+    MessageBusy
+}
+
+/// Shared write admission state. All functions are pure and take `now_ms`;
+/// the integration layer supplies the clock and sleep.
+@derive(Copy, Eq)
+pub struct WriteCoordinator {
+    pub blocked_until_ms: u64 = 0
+    pub longest_wait_ms: u64 = 0
+    pub flood_observations: u32 = 0
+    pub message_in_flight: bool = false
+    pub uploads_in_flight: u32 = 0
+}
+
+pub fn WriteCoordinator.delay_ms(recv: WriteCoordinator, now_ms: u64) -> u64 {
+    if now_ms >= recv.blocked_until_ms {
+        return 0
+    }
+    recv.blocked_until_ms - now_ms
+}
+
+/// Attempts admission. On `Wait` the caller sleeps until `until_ms` and calls
+/// again; on `MessageBusy` it waits for the in-flight message to complete.
+pub fn WriteCoordinator.try_admit(mut recv: WriteCoordinator, class: WriteClass, now_ms: u64) -> Admission {
+    if now_ms < recv.blocked_until_ms {
+        return .Wait { until_ms: recv.blocked_until_ms }
+    }
+    match class {
+        .Message => {
+            if recv.message_in_flight {
+                return .MessageBusy
+            }
+            recv.message_in_flight = true
+        }
+        .UploadPart => {
+            recv.uploads_in_flight += 1
+        }
+    }
+    .Granted
+}
+
+/// Completes an admitted write and records a server-directed flood wait for
+/// every write class.
+pub fn WriteCoordinator.complete(mut recv: WriteCoordinator, class: WriteClass, now_ms: u64, error: Option<TgError>) -> u64 {
+    match class {
+        .Message => recv.message_in_flight = false
+        .UploadPart => if recv.uploads_in_flight > 0 { recv.uploads_in_flight -= 1 }
+    }
+    if error is .Some(err) {
+        if TgError.flood_wait_ms(err) is .Some(wait_ms) {
+            let _ = recv.observe(now_ms, wait_ms)
+        }
+    }
+    recv.blocked_until_ms
+}
+
+/// Extends the shared cooldown with the longer of the current deadline and
+/// `now_ms + wait_ms`, remembering the longest wait ever observed.
+pub fn WriteCoordinator.observe(mut recv: WriteCoordinator, now_ms: u64, wait_ms: u64) -> u64 {
+    recv.flood_observations += 1
+    if wait_ms > recv.longest_wait_ms {
+        recv.longest_wait_ms = wait_ms
+    }
+    let deadline = saturating_add(now_ms, wait_ms)
+    if deadline > recv.blocked_until_ms {
+        recv.blocked_until_ms = deadline
+    }
+    recv.blocked_until_ms
+}
+
+@derive(Copy, Eq)
+pub enum FailureClass {
+    FloodWait
+    Transient
+    Uncertain
+    Deleted
+    Cancelled
+    Definitive
+}
+
+@derive(Copy, Eq)
+pub struct RetryPolicy {
+    pub max_flood_retries: u32 = 2
+    pub max_flood_wait_ms: u64 = 30_000
+    pub max_total_flood_wait_ms: u64 = 60_000
+    pub max_transient_retries: u32 = 4
+    pub transient_base_ms: u64 = 2_000
+    pub transient_max_ms: u64 = 30_000
+    pub transient_jitter_ms: u64 = 750
+    /// Idempotent writes may retry an uncertain receipt with the same random
+    /// ID. Read paths and source reads must leave this false.
+    pub retry_uncertain: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct RetryState {
+    pub flood_retries: u32 = 0
+    pub transient_retries: u32 = 0
+    pub total_flood_wait_ms: u64 = 0
+    pub reference_refreshed: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum RetryDecision {
+    Retry { delay_ms: u64, class: FailureClass }
+    RefreshReference
+    GiveUp
+}
+
+pub fn default_write_retry_policy() -> RetryPolicy {
+    RetryPolicy {}
+}
+
+pub fn default_upload_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_flood_retries: 1_000_000,
+        max_flood_wait_ms: std.u64.MAX,
+        max_total_flood_wait_ms: std.u64.MAX,
+        retry_uncertain: true,
+    }
+}
+
+/// Classifies a failure into the retry budget it consumes.
+pub fn classify_error(err: TgError) -> FailureClass {
+    match err {
+        .FloodWait { .. } => .FloodWait
+        .Transient { .. } => .Transient
+        .OutcomeUnknown { .. } => .Uncertain
+        .FileReferenceExpired => .Transient
+        .PasswordRequired { .. } => .Definitive
+        .Core(inner) => match inner {
+            .NotFound => .Deleted
+            .Cancelled => .Cancelled
+            .Unavailable(_) | .Timeout | .Io(_) | .Uncertain => .Transient
+            _ => .Definitive
+        }
+    }
+}
+
+/// Matches the Go client's reconnectable transport patterns.
+pub fn is_transient_transport_detail(detail: str) -> bool {
+    let text = ascii_lower(detail)
+    text.contains("engine forcibly closed") ||
+        text.contains("engine was closed") ||
+        text.contains("use of closed network connection") ||
+        text.contains("connection reset") ||
+        text.contains("connection aborted") ||
+        text.contains("connection refused") ||
+        text.contains("connection dead") ||
+        text.contains("dc is closed") ||
+        text.contains("dc closed") ||
+        text.contains("broken pipe") ||
+        text.contains("unexpected eof") ||
+        text.contains("i/o timeout") ||
+        text.contains("tls handshake timeout") ||
+        text.contains("no such host") ||
+        text.contains("network is unreachable")
+}
+
+/// Deterministic capped exponential backoff. `jitter_ms` is the bounded jitter
+/// already drawn by the caller, keeping this function pure and testable.
+pub fn transient_backoff_ms(policy: RetryPolicy, retry_index: u32, jitter_ms: u64) -> u64 {
+    let base = policy.transient_base_ms
+    if base == 0 {
+        return 0
+    }
+    let cap = policy.transient_max_ms
+    let backoff = base
+    let step: u32 = 0
+    while step < retry_index {
+        if cap > 0 && backoff >= cap {
+            backoff = cap
+            step = retry_index
+        } else {
+            if cap > 0 && backoff > cap - backoff {
+                backoff = cap
+            } else {
+                backoff *= 2
+            }
+            step += 1
+        }
+    }
+    let allowed_jitter = if cap > 0 { min_u64(policy.transient_jitter_ms, cap - min_u64(backoff, cap)) } else { policy.transient_jitter_ms }
+    let jitter = min_u64(jitter_ms, allowed_jitter)
+    saturating_add(backoff, jitter)
+}
+
+/// Decides what to do after a failed attempt. `RefreshReference` means the
+/// caller must re-resolve the document and retry once without spending a
+/// transient retry.
+pub fn RetryPolicy.decide(recv: RetryPolicy, state: RetryState, err: TgError, jitter_ms: u64) -> RetryDecision {
+    match classify_error(err) {
+        .FloodWait => {
+            let wait_ms = TgError.flood_wait_ms(err) ?? 0
+            if state.flood_retries >= recv.max_flood_retries ||
+                wait_ms > recv.max_flood_wait_ms ||
+                wait_ms > recv.max_total_flood_wait_ms - min_u64(state.total_flood_wait_ms, recv.max_total_flood_wait_ms) {
+                return .GiveUp
+            }
+            .Retry { delay_ms: wait_ms, class: .FloodWait }
+        }
+        .Transient => {
+            if err is .FileReferenceExpired && !state.reference_refreshed {
+                return .RefreshReference
+            }
+            if state.transient_retries >= recv.max_transient_retries {
+                return .GiveUp
+            }
+            .Retry {
+                delay_ms: transient_backoff_ms(recv, state.transient_retries, jitter_ms),
+                class: .Transient,
+            }
+        }
+        .Uncertain => {
+            if !recv.retry_uncertain || state.transient_retries >= recv.max_transient_retries {
+                return .GiveUp
+            }
+            .Retry {
+                delay_ms: transient_backoff_ms(recv, state.transient_retries, jitter_ms),
+                class: .Uncertain,
+            }
+        }
+        .Deleted | .Cancelled | .Definitive => .GiveUp
+    }
+}
+
+/// Advances the retry budgets for the chosen decision.
+pub fn RetryState.advance(recv: RetryState, err: TgError, decision: RetryDecision) -> RetryState {
+    let next = recv
+    match decision {
+        .Retry { delay_ms, class } => {
+            match class {
+                .FloodWait => {
+                    next.flood_retries += 1
+                    next.total_flood_wait_ms = saturating_add(next.total_flood_wait_ms, delay_ms)
+                }
+                .Transient | .Uncertain => {
+                    next.transient_retries += 1
+                    if err is .FileReferenceExpired {
+                        next.reference_refreshed = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        .RefreshReference => {
+            next.reference_refreshed = true
+        }
+        .GiveUp => {}
+    }
+    next
+}
+
+/// True when an uncertain send may be retried only with the original random
+/// ID. Callers must never mint a fresh key for an uncertain write.
+pub fn retry_preserves_idempotency_key(err: TgError) -> bool {
+    match classify_error(err) {
+        .FloodWait | .Transient | .Uncertain => true
+        _ => false
+    }
+}
+
+pub fn saturating_add(left: u64, right: u64) -> u64 {
+    if left > std.u64.MAX - right { std.u64.MAX } else { left + right }
+}
+
+test "longest flood wait blocks every write class" {
+    let coord = WriteCoordinator {}
+    let _ = coord.observe(1_000, 4_000)
+    assert coord.blocked_until_ms == 5_000
+    let _ = coord.observe(2_000, 9_000)
+    assert coord.blocked_until_ms == 11_000
+    assert coord.longest_wait_ms == 9_000
+    let _ = coord.observe(3_000, 3_000)
+    assert coord.blocked_until_ms == 11_000
+    assert coord.longest_wait_ms == 9_000
+    assert coord.flood_observations == 3
+    assert coord.try_admit(.Message, 5_000) is .Wait { until_ms: 11_000 }
+    assert coord.try_admit(.UploadPart, 11_000) is .Granted
+    assert coord.try_admit(.Message, 11_000) is .Granted
+    assert coord.try_admit(.Message, 11_000) is .MessageBusy
+    assert coord.try_admit(.UploadPart, 11_000) is .Granted
+    assert coord.complete(.Message, 12_000, .None) == 11_000
+    assert coord.try_admit(.Message, 12_000) is .Granted
+}
+
+test "completing a write with flood wait extends the shared deadline" {
+    let coord = WriteCoordinator {}
+    assert coord.try_admit(.UploadPart, 100) is .Granted
+    let until = coord.complete(.UploadPart, 100, .Some(.FloodWait { wait_ms: 2_000 }))
+    assert until == 2_100
+    assert coord.longest_wait_ms == 2_000
+    assert coord.delay_ms(500) == 1_600
+    assert coord.delay_ms(2_500) == 0
+}
+
+test "flood retry budgets are bounded" {
+    let policy = default_write_retry_policy()
+    let err = TgError.FloodWait { wait_ms: 5_000 }
+    let first = policy.decide(RetryState {}, err, 0)
+    assert first is .Retry { delay_ms: 5_000, class: .FloodWait }
+    let state = RetryState {}.advance(err, first)
+    assert state.flood_retries == 1 && state.total_flood_wait_ms == 5_000
+    let second = policy.decide(state, err, 0)
+    assert second is .Retry { delay_ms: 5_000, class: .FloodWait }
+    let exhausted = state.advance(err, second)
+    assert policy.decide(exhausted, err, 0) is .GiveUp
+    let too_long = TgError.FloodWait { wait_ms: 31_000 }
+    assert policy.decide(RetryState {}, too_long, 0) is .GiveUp
+}
+
+test "transient backoff doubles and caps" {
+    let policy = default_write_retry_policy()
+    assert transient_backoff_ms(policy, 0, 0) == 2_000
+    assert transient_backoff_ms(policy, 1, 0) == 4_000
+    assert transient_backoff_ms(policy, 2, 0) == 8_000
+    assert transient_backoff_ms(policy, 3, 0) == 16_000
+    assert transient_backoff_ms(policy, 4, 0) == 30_000
+    assert transient_backoff_ms(policy, 10, 0) == 30_000
+    let with_jitter = transient_backoff_ms(policy, 0, 750)
+    assert with_jitter >= 2_000 && with_jitter <= 2_750
+}
+
+test "transient classification covers reconnectable failures only" {
+    assert is_transient_transport_detail("rpcDoRequest: engine forcibly closed: context canceled")
+    assert is_transient_transport_detail("read tcp: connection reset by peer")
+    assert !is_transient_transport_detail("FLOOD_WAIT_5")
+    assert classify_error(.Transient { detail: "reset" }) is .Transient
+    assert classify_error(.Core(.Timeout)) is .Transient
+    assert classify_error(.Core(.Unauthorized)) is .Definitive
+    assert classify_error(.Core(.NotFound)) is .Deleted
+    assert classify_error(.OutcomeUnknown { operation: "send" }) is .Uncertain
+}
+
+test "file references refresh once and uncertain writes keep their key" {
+    let policy = RetryPolicy {}
+    let expired = TgError.FileReferenceExpired
+    let decision = policy.decide(RetryState {}, expired, 0)
+    assert decision is .RefreshReference
+    let refreshed = RetryState {}.advance(expired, decision)
+    assert refreshed.reference_refreshed
+    let after = policy.decide(refreshed, expired, 0)
+    assert after is .Retry { delay_ms: 2_000, class: .Transient }
+    assert retry_preserves_idempotency_key(expired)
+    assert retry_preserves_idempotency_key(.OutcomeUnknown { operation: "send" })
+    assert !retry_preserves_idempotency_key(.Core(.Forbidden("no")))
+    let send_policy = RetryPolicy { retry_uncertain: true }
+    let retry = send_policy.decide(RetryState {}, .OutcomeUnknown { operation: "send" }, 0)
+    assert retry is .Retry { delay_ms: 2_000, class: .Uncertain }
+    assert policy.decide(RetryState {}, .OutcomeUnknown { operation: "send" }, 0) is .GiveUp
+}

@@ -1,0 +1,236 @@
+//! Login, 2FA, session restore and identity operations.
+//!
+//! The state machine keeps the phone-code hash across an invalid-code retry
+//! so a typo does not restart the login flow. Password access uses the same
+//! Telegram flow as the Go service: a best-effort hint followed by one 2FA
+//! attempt.
+
+namespace tdrive.tg_client
+
+pub enum LoginState {
+    SignedOut
+    WaitingCode { phone: str, phone_code_hash: str }
+    WaitingPassword { phone: str, phone_code_hash: str, hint: str }
+    SignedIn { user: tdrive.core.User }
+    Failed { message: str }
+}
+
+pub fn LoginState.name(state: LoginState) -> str {
+    match state {
+        .SignedOut => "signed_out"
+        .WaitingCode { .. } => "waiting_code"
+        .WaitingPassword { .. } => "waiting_password"
+        .SignedIn { .. } => "signed_in"
+        .Failed { .. } => "failed"
+    }
+}
+
+pub enum LoginEvent {
+    CodeSent { phone: str, phone_code_hash: str, already_authorized: bool }
+    CodeRejected
+    PasswordRequired { hint: str }
+    PasswordRejected
+    Authorized { user: tdrive.core.User }
+    SessionRestored { authorized: bool, user: tdrive.core.User }
+    SignedOut
+    Failed { message: str }
+}
+
+pub fn login_transition(state: LoginState, event: LoginEvent) -> LoginState {
+    match event {
+        .SignedOut => .SignedOut
+        .Failed { message } => .Failed { message: message.clone() }
+        .SessionRestored { authorized, user } => {
+            if authorized && user.id > 0 {
+                .SignedIn { user: user.clone() }
+            } else {
+                .SignedOut
+            }
+        }
+        .CodeSent { phone, phone_code_hash, already_authorized } => {
+            if already_authorized {
+                .SignedIn { user: tdrive.core.User {} }
+            } else {
+                .WaitingCode { phone: phone.clone(), phone_code_hash: phone_code_hash.clone() }
+            }
+        }
+        .CodeRejected => match state {
+            .WaitingCode { .. } => state,
+            _ => .Failed { message: "received a code rejection outside the code step" }
+        },
+        .PasswordRequired { hint } => match state {
+            .WaitingCode { phone, phone_code_hash } => .WaitingPassword {
+                phone: phone.clone(),
+                phone_code_hash: phone_code_hash.clone(),
+                hint: hint.clone(),
+            },
+            _ => .Failed { message: "received a password challenge before requesting a code" }
+        },
+        .PasswordRejected => match state {
+            .WaitingPassword { .. } => state,
+            _ => .Failed { message: "received a password rejection outside the password step" }
+        },
+        .Authorized { user } => {
+            if user.id > 0 {
+                .SignedIn { user: user.clone() }
+            } else {
+                .Failed { message: "authorized response had no user id" }
+            }
+        }
+    }
+}
+
+/// Applies a failed login request to the current state. Invalid codes keep the
+/// same phone-code hash; invalid passwords keep the password prompt.
+pub fn login_after_error(state: LoginState, error: TgError) -> LoginState {
+    match error {
+        .PasswordRequired { hint } => login_transition(state, .PasswordRequired { hint: hint.clone() }),
+        .Core(.WrongPassword) => login_transition(state, .PasswordRejected),
+        .Core(.InvalidInput(message)) => {
+            let lower = ascii_lower(message)
+            if lower.contains("phone_code_invalid") || lower.contains("phone_code_empty") || lower.contains("code invalid") {
+                login_transition(state, .CodeRejected)
+            } else if lower.contains("password") {
+                login_transition(state, .PasswordRejected)
+            } else {
+                .Failed { message: TgError.message(.Core(.InvalidInput(message.clone()))) }
+            }
+        }
+        _ => .Failed { message: TgError.message(error) }
+    }
+}
+
+pub fn login_after_response(state: LoginState, response: Response) -> LoginState fails { TgError } {
+    match response {
+        .CodeSent { phone_code_hash, already_authorized } => {
+            let current = match state {
+                .WaitingCode { phone, .. } => phone.clone(),
+                .WaitingPassword { phone, .. } => phone.clone(),
+                _ => ""
+            }
+            if !already_authorized && current.is_empty() {
+                return .Failed { message: "code response has no phone state" }
+            }
+            login_transition(state, .CodeSent {
+                phone: current,
+                phone_code_hash: phone_code_hash.clone(),
+                already_authorized: already_authorized,
+            })
+        }
+        .Authorized { user } => login_transition(state, .Authorized { user: user.clone() }),
+        .SessionStatus { authorized, user } => login_transition(state, .SessionRestored {
+            authorized: authorized,
+            user: user.clone(),
+        }),
+        _ => fail protocol("unexpected login response")
+    }
+}
+
+pub fn op_send_code(phone: str) -> Response needs { Transport } fails { TgError } {
+    let request = request_send_code(phone)?
+    Transport.call(request)?
+}
+
+pub fn op_sign_in(phone: str, code: str, phone_code_hash: str) -> Response needs { Transport } fails { TgError } {
+    let request = request_sign_in(phone, code, phone_code_hash)?
+    Transport.call(request)?
+}
+
+pub fn op_sign_in_password(password: str) -> Response needs { Transport } fails { TgError } {
+    let request = request_sign_in_password(password)?
+    Transport.call(request)?
+}
+
+pub fn op_restore_session() -> (bool, tdrive.core.User) needs { Transport } fails { TgError } {
+    let response = Transport.call(request_restore_session())?
+    parse_session(response)?
+}
+
+pub fn op_who_am_i() -> tdrive.core.User needs { Transport } fails { TgError } {
+    let response = Transport.call(request_who_am_i())?
+    parse_user(response)?
+}
+
+pub fn send_code_and_transition(state: LoginState, phone: str) -> (LoginState, str) needs { Transport } fails { TgError } {
+    let response = op_send_code(phone)?
+    let (hash, already_authorized) = parse_code_sent(response)?
+    let next = login_transition(state, .CodeSent {
+        phone: phone.trim().clone(),
+        phone_code_hash: hash.clone(),
+        already_authorized: already_authorized,
+    })
+    (next, hash)
+}
+
+pub fn sign_in_and_transition(state: LoginState, phone: str, code: str, phone_code_hash: str) -> LoginState needs { Transport } {
+    let outcome: Result<Response, TgError> = try {
+        .Ok(op_sign_in(phone, code, phone_code_hash)?)
+    } catch {
+        err => .Err(err)
+    }
+    match outcome {
+        .Ok(response) => match response {
+            .Authorized { user } => login_transition(state, .Authorized { user: user.clone() }),
+            _ => .Failed { message: "unexpected sign-in response" },
+        },
+        .Err(err) => login_after_error(state, err),
+    }
+}
+
+test "invalid code keeps the same phone code hash" {
+    let state = login_transition(.SignedOut, .CodeSent {
+        phone: "+1555", phone_code_hash: "hash-1", already_authorized: false,
+    })
+    assert state.name() == "waiting_code"
+    let retry = login_transition(state, .CodeRejected)
+    assert retry.name() == "waiting_code"
+    match retry {
+        .WaitingCode { phone, phone_code_hash } => {
+            assert phone == "+1555"
+            assert phone_code_hash == "hash-1"
+        }
+        _ => assert false,
+    }
+}
+
+test "2fa moves to password and keeps retrying on wrong password" {
+    let code_step = LoginState.WaitingCode { phone: "+1555", phone_code_hash: "h" }
+    let password = login_transition(code_step, .PasswordRequired { hint: "pet" })
+    assert password.name() == "waiting_password"
+    let retry = login_transition(password, .PasswordRejected)
+    assert retry.name() == "waiting_password"
+    let signed_in = login_transition(retry, .Authorized { user: tdrive.core.User { id: 7, display_name: "A" } })
+    assert signed_in.name() == "signed_in"
+}
+
+test "login errors map onto retryable states" {
+    let code_step = LoginState.WaitingCode { phone: "+1555", phone_code_hash: "h" }
+    let invalid = login_after_error(code_step, .Core(.InvalidInput("PHONE_CODE_INVALID")))
+    assert invalid.name() == "waiting_code"
+    let password = login_after_error(code_step, .PasswordRequired { hint: "" })
+    let wrong = login_after_error(password, .Core(.WrongPassword))
+    assert wrong.name() == "waiting_password"
+    let terminal = login_after_error(password, .Core(.Unauthorized))
+    assert terminal.name() == "failed"
+}
+
+test "session restore distinguishes signed out and signed in" {
+    let signed_out = login_transition(.SignedOut, .SessionRestored { authorized: false, user: tdrive.core.User {} })
+    assert signed_out.name() == "signed_out"
+    let signed_in = login_transition(.SignedOut, .SessionRestored {
+        authorized: true, user: tdrive.core.User { id: 9, display_name: "Bob" },
+    })
+    assert signed_in.name() == "signed_in"
+    let response = login_after_response(.SignedOut, .SessionStatus {
+        authorized: true, user: tdrive.core.User { id: 9, display_name: "Bob" },
+    })?
+    assert response.name() == "signed_in"
+}
+
+test "whoami runs through the fixed transport" {
+    provide { Transport.Fixed(Response.User { user: tdrive.core.User { id: 42, display_name: "Ada", username: "ada" } }) } {
+        let user = op_who_am_i()?
+        assert user.id == 42
+        assert user.username == "ada"
+    }
+}

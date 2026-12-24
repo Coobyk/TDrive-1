@@ -1,0 +1,226 @@
+//! Shared CLI command, option, error and RPC types.
+//!
+//! The router is pure: it validates argv and produces a `Route` that either
+//! renders local output or names one daemon RPC. The transport executes it.
+
+namespace tdrive_cli
+
+/// Every command the CLI understands after subcommand dispatch.
+@derive(Copy, Eq)
+pub enum Command {
+    Version
+    Commands
+    Setup
+    Login
+    Whoami
+    Drives
+    DriveUse
+    DriveCreate
+    DriveLink
+    DriveJoin
+    DriveRequests
+    DriveApprove
+    DriveDeny
+    DriveLeave
+    Ls
+    Mkdir
+    Put
+    Get
+    Cat
+    Mv
+    Rm
+    Sync
+    Rebuild
+    Unlock
+    Lock
+    MountStart
+    MountStatus
+    MountStop
+    DaemonStatus
+    DaemonStart
+    DaemonStop
+    Help
+}
+
+/// Stable command name used in JSON envelopes and help lookups.
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .Version => "version"
+        .Commands => "commands"
+        .Setup => "setup"
+        .Login => "login"
+        .Whoami => "whoami"
+        .Drives => "drives"
+        .DriveUse => "drive use"
+        .DriveCreate => "drive create"
+        .DriveLink => "drive link"
+        .DriveJoin => "drive join"
+        .DriveRequests => "drive requests"
+        .DriveApprove => "drive approve"
+        .DriveDeny => "drive deny"
+        .DriveLeave => "drive leave"
+        .Ls => "ls"
+        .Mkdir => "mkdir"
+        .Put => "put"
+        .Get => "get"
+        .Cat => "cat"
+        .Mv => "mv"
+        .Rm => "rm"
+        .Sync => "sync"
+        .Rebuild => "rebuild"
+        .Unlock => "unlock"
+        .Lock => "lock"
+        .MountStart => "mount start"
+        .MountStatus => "mount status"
+        .MountStop => "mount stop"
+        .DaemonStatus => "daemon status"
+        .DaemonStart => "daemon start"
+        .DaemonStop => "daemon stop"
+        .Help => "help"
+    }
+}
+
+/// Whether a command works in `--json` mode.
+pub fn Command.supports_json(c: Command) -> bool {
+    match c {
+        .Setup | .Login | .Cat | .DriveUse | .MountStart | .MountStop | .DaemonStart | .DaemonStop | .Help => false
+        _ => true
+    }
+}
+
+/// Whether a JSON command is scoped to one explicit drive ID. Such commands
+/// never change the daemon's shared active drive or working directory.
+pub fn Command.json_requires_drive(c: Command) -> bool {
+    match c {
+        .Ls | .Mkdir | .Put | .Get | .Mv | .Rm | .Sync | .Rebuild
+        | .DriveRequests | .DriveApprove | .DriveDeny | .DriveLeave | .DriveLink => true
+        _ => false
+    }
+}
+
+/// Whether `--drive-id` is meaningful for a command at all.
+pub fn Command.accepts_drive_id(c: Command) -> bool {
+    match c {
+        .Ls | .Mkdir | .Put | .Get | .Cat | .Mv | .Rm | .Sync | .Rebuild
+        | .DriveRequests | .DriveApprove | .DriveDeny | .DriveLeave | .DriveLink => true
+        _ => false
+    }
+}
+
+/// Whether a command always requires `--yes` in JSON or non-interactive mode.
+pub fn Command.requires_yes(c: Command) -> bool {
+    match c {
+        .Rm | .Rebuild => true
+        _ => false
+    }
+}
+
+/// Global options parsed before command dispatch.
+pub struct Options {
+    pub json: bool = false
+    pub non_interactive: bool = false
+    pub yes: bool = false
+    pub password_stdin: bool = false
+    pub drive_id: i64 = 0
+    pub timeout: str = ""
+}
+
+pub struct CliError {
+    pub code: str = "operation_failed"
+    pub message: str = ""
+    pub hint: str = ""
+    pub retryable: bool = false
+}
+
+pub fn CliError.invalid(message: str) -> CliError {
+    CliError { code: "invalid_argument", message: message.clone() }
+}
+
+pub fn CliError.unsupported(message: str) -> CliError {
+    CliError { code: "unsupported", message: message.clone() }
+}
+
+pub fn CliError.confirmation(message: str) -> CliError {
+    CliError { code: "confirmation_required", message: message.clone() }
+}
+
+pub fn CliError.interaction(message: str) -> CliError {
+    CliError {
+        code: "interaction_required",
+        message: message.clone(),
+        hint: "Run the command interactively or supply its documented stdin and selection options."
+    }
+}
+
+/// Map a shared domain error into the stable CLI error contract.
+pub fn CliError.from_core(e: tdrive.core.Error) -> CliError {
+    CliError {
+        code: tdrive.core.Error.code(e).clone(),
+        message: tdrive.core.Error.message(e),
+        retryable: tdrive.core.Error.retryable(e)
+    }
+}
+
+/// Exit code contract from the README.
+pub fn exit_code(code: str) -> u8 {
+    if code == "invalid_argument" || code == "invalid_input" || code == "invalid_request" || code == "unsupported" || code == "not_supported" {
+        return 2
+    }
+    if code == "interaction_required" || code == "encryption_password_required" || code == "authentication_required" || code == "unauthorized" || code == "invalid_encryption_password" {
+        return 3
+    }
+    if code == "not_found" { return 4 }
+    if code == "conflict" || code == "confirmation_required" { return 5 }
+    if code == "timeout" || code == "unavailable" || code == "backend_unavailable" { return 6 }
+    1
+}
+
+/// One daemon RPC produced by the router.
+pub struct RpcCall {
+    pub method: str = ""
+    pub drive_id: i64 = 0
+    pub operands: Vec<str> = []
+    pub flags: Vec<str> = []
+    pub json: bool = false
+    pub non_interactive: bool = false
+    pub yes: bool = false
+    pub password_stdin: bool = false
+    pub timeout: str = ""
+}
+
+/// Result returned by the daemon transport.
+pub struct RpcReply {
+    pub data_json: str = ""
+    pub text: str = ""
+    pub bytes: Vec<u8> = []
+    pub raw: bool = false
+}
+
+/// The validated result of routing argv.
+pub struct Route {
+    pub command: Command = .Help
+    pub command_name: str = "help"
+    pub options: Options = Options {}
+    pub flags: Vec<str> = []
+    pub operands: Vec<str> = []
+    pub rpc: Option<RpcCall> = .None
+    pub local_json: str = ""
+    pub text: str = ""
+    pub help_topic: str = ""
+    pub clobber_check: str = ""
+    pub regular_file_check: str = ""
+}
+
+test "command names and JSON scoping" {
+    assert Command.name(.DriveCreate) == "drive create"
+    assert Command.json_requires_drive(.Ls)
+    assert !Command.json_requires_drive(.Drives)
+    assert !Command.supports_json(.Cat)
+    assert Command.requires_yes(.Rm)
+    assert exit_code("invalid_argument") == 2
+    assert exit_code("unauthorized") == 3
+    assert exit_code("not_found") == 4
+    assert exit_code("confirmation_required") == 5
+    assert exit_code("backend_unavailable") == 6
+    assert exit_code("io_error") == 1
+}

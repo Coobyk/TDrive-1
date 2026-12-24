@@ -1,0 +1,266 @@
+//! Authorization boundary for the local WebDAV server.
+//!
+//! Supports HTTP Basic and Bearer credentials. Parsed credentials never leave
+//! this module except through a validation hook; responses never echo them and
+//! no function here logs.
+
+namespace tdrive.mount_dav
+
+@derive(Copy, Eq)
+pub enum AuthScheme {
+    None
+    Basic
+    Bearer
+    Malformed
+}
+
+pub struct Credentials {
+    pub scheme: AuthScheme = .None
+    pub username: str = ""
+    pub password: str = ""
+    pub token: str = ""
+}
+
+pub struct AuthConfig {
+    pub required: bool = false
+    pub capability_path: str = ""
+    pub realm: str = "tdrive"
+    pub allow_basic: bool = true
+    pub allow_bearer: bool = true
+    pub basic_username: str = ""
+    pub basic_password: str = ""
+    pub bearer_token: str = ""
+}
+
+/// Hook for session or capability token validation.
+pub trait SessionValidator {
+    fn valid_session(x: r#Self, token: str) -> bool
+}
+
+/// A validator that accepts exactly one configured token.
+pub struct StaticSession {
+    pub token: str = ""
+}
+
+impl SessionValidator for StaticSession {
+    fn valid_session(session: StaticSession, token: str) -> bool {
+        !session.token.is_empty() && session.token == token
+    }
+}
+
+pub struct AuthResult {
+    pub allowed: bool = false
+    pub challenge: str = ""
+}
+
+priv fn base64_value(character: u8) -> Option<u8> {
+    if character >= 'A' && character <= 'Z' {
+        return .Some(character - 'A')
+    }
+    if character >= 'a' && character <= 'z' {
+        return .Some(character - 'a' + 26)
+    }
+    if character >= '0' && character <= '9' {
+        return .Some(character - '0' + 52)
+    }
+    if character == '+' {
+        return .Some(62)
+    }
+    if character == '/' {
+        return .Some(63)
+    }
+    .None
+}
+
+/// Strict standard base64 decoding (no whitespace, padding optional at the end).
+pub fn base64_decode(input: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let buffer: u32 = 0
+    let bits: u32 = 0
+    let padding: u64 = 0
+    let index: u64 = 0
+    while index < input.len() {
+        let character = input.byte(index)
+        if character == '=' {
+            padding += 1
+            index += 1
+            if padding > 2 {
+                return .None
+            }
+            continue
+        }
+        if padding > 0 {
+            return .None
+        }
+        let .Some(value) = base64_value(character) else {
+            return .None
+        }
+        buffer = (buffer << 6) | value.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            let byte = ((buffer >> bits) & 0xff).to_u8()
+            out.push(byte)
+        }
+        index += 1
+    }
+    if bits >= 6 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Parses an `Authorization` header without retaining anything on failure.
+pub fn parse_authorization(header: Option<str>) -> Credentials {
+    let raw = match header {
+        .Some(value) => value,
+        .None => return Credentials { scheme: .None },
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Credentials { scheme: .Malformed }
+    }
+    let space = trimmed.find(" ") catch {
+        _ => return Credentials { scheme: .Malformed }
+    }
+    let scheme = text_slice(trimmed, 0, space)
+    let rest = text_tail(trimmed, space + 1).trim().clone()
+    if rest.is_empty() {
+        return Credentials { scheme: .Malformed }
+    }
+    if eq_ignore_case(scheme, "Basic") {
+        let .Some(decoded) = base64_decode(rest) else {
+            return Credentials { scheme: .Malformed }
+        }
+        let text = std.text.from_utf8(decoded) catch {
+            _ => return Credentials { scheme: .Malformed }
+        }
+        let colon = text.find(":") catch {
+            _ => return Credentials { scheme: .Malformed }
+        }
+        let username = text_slice(text, 0, colon)
+        let password = text_tail(text, colon + 1)
+        return Credentials {
+            scheme: .Basic,
+            username: username,
+            password: password,
+        }
+    }
+    if eq_ignore_case(scheme, "Bearer") {
+        if rest.contains(" ") {
+            return Credentials { scheme: .Malformed }
+        }
+        return Credentials { scheme: .Bearer, token: rest.clone() }
+    }
+    Credentials { scheme: .Malformed }
+}
+
+priv fn challenge_for(config: AuthConfig) -> str {
+    let realm = config.realm.clone()
+    if config.allow_basic {
+        "Basic realm=\"$realm\""
+    } else if config.allow_bearer {
+        "Bearer realm=\"$realm\""
+    } else {
+        ""
+    }
+}
+
+/// Applies the configured authorization policy and token validation hook.
+pub fn authenticate<V: SessionValidator>(
+    request: Request,
+    config: AuthConfig,
+    validator: V,
+) -> AuthResult {
+    let header = request.header("Authorization")
+    let challenge = challenge_for(config)
+    if header is .None {
+        if config.required {
+            return AuthResult { allowed: false, challenge: challenge }
+        }
+        return AuthResult { allowed: true, challenge: "" }
+    }
+    let credentials = parse_authorization(header)
+    if credentials.scheme is .None {
+        if config.required {
+            return AuthResult { allowed: false, challenge: challenge }
+        }
+        return AuthResult { allowed: true, challenge: "" }
+    }
+    if credentials.scheme is .Malformed {
+        return AuthResult { allowed: false, challenge: challenge }
+    }
+    if credentials.scheme is .Basic {
+        if !config.allow_basic {
+            return AuthResult { allowed: false, challenge: challenge }
+        }
+        let user_ok = config.basic_username.is_empty() || config.basic_username == credentials.username
+        let password_ok = (!config.basic_password.is_empty() && config.basic_password == credentials.password) ||
+            validator.valid_session(credentials.password)
+        if user_ok && password_ok {
+            return AuthResult { allowed: true, challenge: "" }
+        }
+        return AuthResult { allowed: false, challenge: challenge }
+    }
+    if credentials.scheme is .Bearer {
+        if !config.allow_bearer {
+            return AuthResult { allowed: false, challenge: challenge }
+        }
+        let token_ok = (!config.bearer_token.is_empty() && config.bearer_token == credentials.token) ||
+            validator.valid_session(credentials.token)
+        if token_ok {
+            return AuthResult { allowed: true, challenge: "" }
+        }
+        return AuthResult { allowed: false, challenge: challenge }
+    }
+    AuthResult { allowed: false, challenge: challenge }
+}
+
+test "base64 decoder validates input" {
+    let decoded = base64_decode("dXNlcjpwYXNz") ?? []
+    assert decoded.len() == 9
+    assert std.text.from_utf8(decoded)? == "user:pass"
+    assert base64_decode("dXNlcjpwYXNz") is .Some(_)
+    assert base64_decode("!!!") is .None
+    assert base64_decode("a") is .None
+    assert base64_decode("=====") is .None
+}
+
+test "authorization parses basic and bearer" {
+    let basic = parse_authorization(.Some("Basic dXNlcjpwYXNz"))
+    assert basic.scheme is .Basic
+    assert basic.username == "user" && basic.password == "pass"
+    let bearer = parse_authorization(.Some("bearer abc123"))
+    assert bearer.scheme is .Bearer
+    assert bearer.token == "abc123"
+    assert parse_authorization(.Some("Digest xyz")).scheme is .Malformed
+    assert parse_authorization(.Some("Basic !!!")).scheme is .Malformed
+    assert parse_authorization(.None).scheme is .None
+}
+
+test "authenticate applies basic, bearer and hooks" {
+    let session = StaticSession { token: "s3cret" }
+    let config = AuthConfig { required: true, basic_username: "user", basic_password: "pass" }
+    let request = Request { headers: [Header { name: "Authorization", value: "Basic dXNlcjpwYXNz" }] }
+    assert authenticate(request, config, session).allowed
+    let wrong = Request { headers: [Header { name: "Authorization", value: "Basic dXNlcjp3cm9uZw==" }] }
+    let denied = authenticate(wrong, config, session)
+    assert !denied.allowed
+    assert denied.challenge.contains("Basic")
+    assert !denied.challenge.contains("wrong")
+}
+
+test "bearer uses session validator and rejects missing credentials" {
+    let session = StaticSession { token: "cap-token" }
+    let config = AuthConfig { required: true, basic_username: "", basic_password: "" }
+    let good = Request { headers: [Header { name: "Authorization", value: "Bearer cap-token" }] }
+    assert authenticate(good, config, session).allowed
+    let bad = Request { headers: [Header { name: "Authorization", value: "Bearer nope" }] }
+    let result = authenticate(bad, config, session)
+    assert !result.allowed
+    assert !result.challenge.contains("cap-token")
+    let missing = Request {}
+    assert !authenticate(missing, config, session).allowed
+    let optional = AuthConfig { required: false }
+    assert authenticate(missing, optional, session).allowed
+}

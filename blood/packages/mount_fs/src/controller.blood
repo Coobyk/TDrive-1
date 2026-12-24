@@ -1,0 +1,467 @@
+//! Mounted-drive lifecycle controller.
+//!
+//! The controller models the Go `mountcontroller` state machine without OS,
+//! network or key dependencies: a bounded start context drives mount-point
+//! preparation, dependency acquisition, the local media endpoint capability
+//! and the OS attachment. Stop and failure paths release resources in reverse
+//! dependency order. Every timestamp is caller supplied.
+
+namespace tdrive.mount_fs
+
+const MEDIA_TOKEN_PREFIX: str = "mtk"
+
+/// Cross-cutting resources whose lifetime the controller owns.
+@derive(Copy, Eq)
+pub enum MountResource {
+    MountPoint
+    KeyLease
+    ContentLifetime
+    WriterSession
+    MediaEndpoint
+    MountAttachment
+}
+
+/// Stage failure injection points used by deterministic lifecycle tests.
+@derive(Copy, Eq)
+pub enum MountStage {
+    None
+    Prepare
+    Keys
+    Content
+    Writer
+    MediaEndpoint
+    Attach
+}
+
+/// Caller-owned start budget. `deadline == 0` means no wall-clock deadline;
+/// `max_steps` still bounds the number of mounted-stage transitions.
+pub struct MountContext {
+    pub deadline: i64 = 0
+    pub cancelled: bool = false
+    pub max_steps: u32 = 16
+    pub steps: u32 = 0
+}
+
+pub fn MountContext.with_deadline(deadline: i64) -> MountContext {
+    MountContext { deadline: deadline }
+}
+
+pub fn MountContext.remaining(c: MountContext, now: i64) -> i64 {
+    if c.deadline <= 0 {
+        return 0
+    }
+    if now >= c.deadline {
+        return 0
+    }
+    c.deadline - now
+}
+
+/// External inputs for one start attempt. `fail_stage` injects a dependency
+/// failure at one boundary so cleanup can be exercised deterministically.
+pub struct MountEnv {
+    pub mount_point_present: bool = false
+    pub fail_stage: MountStage = .None
+    pub endpoint_base: str = "http://127.0.0.1:0"
+}
+
+/// Safe status shape. It deliberately omits the loopback endpoint URL and the
+/// media capability token, mirroring `mountcontroller.Status`.
+pub struct MountStatus {
+    pub state: tdrive.core.MountState = .Stopped
+    pub drive_id: i64 = 0
+    pub mount_point: str = ""
+    pub read_only: bool = false
+    pub attempt: u32 = 0
+    pub active_writes: u32 = 0
+    pub error_code: str = ""
+    pub error_message: str = ""
+    pub started_at: i64 = 0
+    pub stopped_at: i64 = 0
+}
+
+pub struct MountController {
+    pub state: tdrive.core.MountState = .Stopped
+    pub config: tdrive.core.MountConfig = tdrive.core.MountConfig {}
+    pub attempt: u32 = 0
+    pub started_at: i64 = 0
+    pub stopped_at: i64 = 0
+    pub endpoint: str = ""
+    pub media_token: str = ""
+    pub active_writes: u32 = 0
+    pub active: Vec<MountResource> = []
+    pub stop_log: Vec<MountResource> = []
+    pub error_code: str = ""
+    pub error_message: str = ""
+    pub read_only: bool = false
+}
+
+pub fn MountController.new() -> MountController {
+    MountController {}
+}
+
+pub fn MountController.status(c: MountController) -> MountStatus {
+    MountStatus {
+        state: c.state
+        drive_id: c.config.drive_id
+        mount_point: c.config.mount_point.clone()
+        read_only: c.read_only
+        attempt: c.attempt
+        active_writes: c.active_writes
+        error_code: c.error_code.clone()
+        error_message: c.error_message.clone()
+        started_at: c.started_at
+        stopped_at: c.stopped_at
+    }
+}
+
+pub fn MountController.stop_order(c: MountController) -> Vec<MountResource> {
+    c.stop_log.clone()
+}
+
+/// Start a mount. Starting from `Failed` retries with a new attempt number.
+pub fn MountController.start(
+    mut c: MountController,
+    config: tdrive.core.MountConfig,
+    context: MountContext,
+    env: MountEnv,
+    now: i64,
+) -> MountStatus fails { tdrive.core.Error } {
+    if c.state is .Starting | .Running {
+        fail tdrive.core.Error.Conflict("mount is already active")
+    }
+    if config.drive_id == 0 {
+        fail tdrive.core.Error.InvalidInput("drive id is required")
+    }
+    if config.mount_point.trim().is_empty() || config.mount_point.contains("..") {
+        fail tdrive.core.Error.InvalidInput("mount point is invalid")
+    }
+
+    let ctx = context.clone()
+    c.state = .Starting
+    c.attempt += 1
+    c.config = config.clone()
+    c.read_only = config.read_only
+    c.started_at = now
+    c.stopped_at = 0
+    c.endpoint = ""
+    c.media_token = ""
+    c.active_writes = 0
+    c.active = []
+    c.stop_log = []
+    c.error_code = ""
+    c.error_message = ""
+
+    if budget_error(mut ctx, now) is .Some(err) {
+        fail_start(mut c, err, now)?
+    }
+
+    c.active.push(.MountPoint)
+    if env.fail_stage is .Prepare {
+        fail_start(mut c, tdrive.core.Error.Io("mount point preparation failed"), now)?
+    }
+
+    if budget_error(mut ctx, now) is .Some(err) {
+        fail_start(mut c, err, now)?
+    }
+    c.active.push(.KeyLease)
+    if env.fail_stage is .Keys {
+        fail_start(mut c, tdrive.core.Error.Unavailable("mount key lease unavailable"), now)?
+    }
+
+    if budget_error(mut ctx, now) is .Some(err) {
+        fail_start(mut c, err, now)?
+    }
+    c.active.push(.ContentLifetime)
+    if env.fail_stage is .Content {
+        fail_start(mut c, tdrive.core.Error.Unavailable("mount content lifetime unavailable"), now)?
+    }
+
+    if !c.read_only {
+        if budget_error(mut ctx, now) is .Some(err) {
+            fail_start(mut c, err, now)?
+        }
+        c.active.push(.WriterSession)
+        if env.fail_stage is .Writer {
+            fail_start(mut c, tdrive.core.Error.Unavailable("mounted writer unavailable"), now)?
+        }
+    }
+
+    if budget_error(mut ctx, now) is .Some(err) {
+        fail_start(mut c, err, now)?
+    }
+    c.active.push(.MediaEndpoint)
+    c.endpoint = env.endpoint_base.clone()
+    c.media_token = media_token(c.config.drive_id, c.attempt, now)
+    if env.fail_stage is .MediaEndpoint {
+        fail_start(mut c, tdrive.core.Error.Unavailable("local media endpoint unavailable"), now)?
+    }
+
+    if budget_error(mut ctx, now) is .Some(err) {
+        fail_start(mut c, err, now)?
+    }
+    c.active.push(.MountAttachment)
+    if env.fail_stage is .Attach {
+        fail_start(mut c, tdrive.core.Error.Io("mount attachment failed"), now)?
+    }
+
+    c.state = .Running
+    c.status()
+}
+
+/// Stop a running mount, or clear a failed attempt. A running mount must have
+/// drained its active writers before dependencies may be released.
+pub fn MountController.stop(
+    mut c: MountController,
+    drain_ok: bool,
+    now: i64,
+) -> MountStatus fails { tdrive.core.Error } {
+    if c.state is .Stopped {
+        fail tdrive.core.Error.NotFound
+    }
+    if c.state is .Starting {
+        fail tdrive.core.Error.Conflict("mount is starting; cancel it before stopping")
+    }
+    if c.state is .Running && (c.active_writes > 0 || !drain_ok) {
+        fail tdrive.core.Error.Unavailable("mounted writes did not drain")
+    }
+    release_resources(mut c)
+    c.endpoint = ""
+    c.media_token = ""
+    c.state = .Stopped
+    c.stopped_at = now
+    c.status()
+}
+
+/// Cancel an in-progress start and release every acquired resource.
+pub fn MountController.cancel(mut c: MountController, now: i64) -> MountStatus {
+    if c.state is .Running {
+        return c.status()
+    }
+    if c.state is .Starting {
+        release_resources(mut c)
+        c.endpoint = ""
+        c.media_token = ""
+        c.state = .Stopped
+        c.stopped_at = now
+        c.error_code = tdrive.core.Error.Cancelled.code()
+        c.error_message = tdrive.core.Error.Cancelled.message()
+    }
+    c.status()
+}
+
+/// Retry a stopped or failed mount through the same bounded start path.
+pub fn MountController.retry(
+    mut c: MountController,
+    config: tdrive.core.MountConfig,
+    context: MountContext,
+    env: MountEnv,
+    now: i64,
+) -> MountStatus fails { tdrive.core.Error } {
+    if c.state is .Stopped | .Failed {
+        return c.start(config, context, env, now)?
+    }
+    fail tdrive.core.Error.Conflict("mount is already active")
+}
+
+/// Mark one in-flight mounted write. Write admission is refused while the
+/// mount is not running or is read-only.
+pub fn MountController.begin_write(mut c: MountController) fails { tdrive.core.Error } {
+    if c.state != .Running {
+        fail tdrive.core.Error.Unavailable("mount is not running")
+    }
+    if c.read_only {
+        fail tdrive.core.Error.Forbidden("mount is read-only")
+    }
+    c.active_writes += 1
+}
+
+/// Mark one mounted write finished; `stop` drains only when this reaches zero.
+pub fn MountController.end_write(mut c: MountController) fails { tdrive.core.Error } {
+    if c.active_writes == 0 {
+        fail tdrive.core.Error.InvalidInput("no active mount write")
+    }
+    c.active_writes -= 1
+}
+
+priv fn budget_error(mut c: MountContext, now: i64) -> Option<tdrive.core.Error> {
+    c.steps += 1
+    if c.cancelled {
+        return .Some(tdrive.core.Error.Cancelled)
+    }
+    if c.deadline > 0 && now >= c.deadline {
+        return .Some(tdrive.core.Error.Timeout)
+    }
+    if c.steps > c.max_steps {
+        return .Some(tdrive.core.Error.Timeout)
+    }
+    .None
+}
+
+priv fn media_token(drive_id: i64, attempt: u32, now: i64) -> str {
+    "$MEDIA_TOKEN_PREFIX:$drive_id:$attempt:$now"
+}
+
+priv fn release_resources(mut c: MountController) {
+    while c.active.len() > 0 {
+        let idx = c.active.len() - 1
+        let resource = c.active[idx]
+        c.active.truncate(idx)
+        c.stop_log.push(resource)
+    }
+}
+
+priv fn fail_start(mut c: MountController, err: tdrive.core.Error, now: i64) fails { tdrive.core.Error } {
+    release_resources(mut c)
+    c.endpoint = ""
+    c.media_token = ""
+    c.active_writes = 0
+    c.state = .Failed
+    c.stopped_at = now
+    c.error_code = tdrive.core.Error.code(err)
+    c.error_message = tdrive.core.Error.message(err)
+    fail err.clone()
+}
+
+/// A mount point must be an absolute, non-empty local path.
+pub fn validate_local_mount_point(path: str) -> bool {
+    if path.trim().is_empty() {
+        return false
+    }
+    if path.contains("..") {
+        return false
+    }
+    path.starts_with("/")
+}
+
+test "start acquires dependencies and stop releases them in reverse order" {
+    let c = MountController.new()
+    let config = tdrive.core.MountConfig { mount_point: "/tmp/tdrive", drive_id: 7 }
+    let status = c.start(config, MountContext.with_deadline(100), MountEnv {}, 10)?
+    assert status.state is .Running
+    assert status.drive_id == 7
+    assert status.attempt == 1
+    assert c.media_token.len() > 0
+    assert c.endpoint.len() > 0
+    assert status.started_at == 10
+
+    let stopped = c.stop(true, 20)?
+    assert stopped.state is .Stopped
+    assert stopped.stopped_at == 20
+    assert c.media_token == ""
+    let order = MountController.stop_order(c)
+    assert order.len() == 6
+    assert order[0] is .MountAttachment
+    assert order[1] is .MediaEndpoint
+    assert order[2] is .WriterSession
+    assert order[3] is .ContentLifetime
+    assert order[4] is .KeyLease
+    assert order[5] is .MountPoint
+}
+
+test "read-only mount omits the writer and refuses writes" {
+    let c = MountController.new()
+    let config = tdrive.core.MountConfig { mount_point: "/tmp/ro", drive_id: 9, read_only: true }
+    let status = c.start(config, MountContext {}, MountEnv {}, 1)?
+    assert status.read_only
+    let denied = try {
+        c.begin_write()?
+        false
+    } catch {
+        _ => true
+    }
+    assert denied
+    let stopped = c.stop(true, 2)?
+    assert stopped.state is .Stopped
+    let order = MountController.stop_order(c)
+    assert order.len() == 5
+    assert !order.contains(.WriterSession)
+}
+
+test "dependency failure cleans up acquired resources and can be retried" {
+    let c = MountController.new()
+    let config = tdrive.core.MountConfig { mount_point: "/tmp/fail", drive_id: 3 }
+    let code = try {
+        c.start(config, MountContext {}, MountEnv { fail_stage: .MediaEndpoint }, 5)?
+        "ok"
+    } catch {
+        tdrive.core.Error.Unavailable(_) => "backend_unavailable"
+        _ => "other"
+    }
+    assert code == "backend_unavailable"
+    assert c.state is .Failed
+    assert c.error_code == "backend_unavailable"
+    assert c.active.len() == 0
+    assert c.endpoint == ""
+    assert c.media_token == ""
+    let order = MountController.stop_order(c)
+    assert order.len() == 5
+    assert order[0] is .MediaEndpoint
+    assert order[1] is .WriterSession
+    assert order[4] is .MountPoint
+
+    let retried = c.retry(config, MountContext {}, MountEnv {}, 6)?
+    assert retried.state is .Running
+    assert retried.attempt == 2
+}
+
+test "deadline and stale drain are bounded" {
+    let c = MountController.new()
+    let config = tdrive.core.MountConfig { mount_point: "/tmp/deadline", drive_id: 1 }
+    let expired = try {
+        c.start(config, MountContext.with_deadline(5), MountEnv {}, 5)?
+        "ok"
+    } catch {
+        tdrive.core.Error.Timeout => "timeout"
+        _ => "other"
+    }
+    assert expired == "timeout"
+    assert c.state is .Failed
+
+    let ok = c.start(config, MountContext {}, MountEnv {}, 6)?
+    assert ok.state is .Running
+    let blocked = try {
+        c.stop(false, 7)?
+        "ok"
+    } catch {
+        tdrive.core.Error.Unavailable(_) => "backend_unavailable"
+        _ => "other"
+    }
+    assert blocked == "backend_unavailable"
+    assert c.state is .Running
+
+    c.begin_write()?
+    assert c.active_writes == 1
+    let still_blocked = try {
+        c.stop(true, 8)?
+        "ok"
+    } catch {
+        tdrive.core.Error.Unavailable(_) => "backend_unavailable"
+        _ => "other"
+    }
+    assert still_blocked == "backend_unavailable"
+    c.end_write()?
+    let stopped = c.stop(true, 9)?
+    assert stopped.state is .Stopped
+}
+
+test "cancel during start releases resources without reporting running" {
+    let c = MountController.new()
+    let config = tdrive.core.MountConfig { mount_point: "/tmp/cancel", drive_id: 2 }
+    c.state = .Starting
+    c.active.push(.MountPoint)
+    c.active.push(.KeyLease)
+    c.media_token = "token"
+    let status = c.cancel(11)
+    assert status.state is .Stopped
+    assert status.error_code == "cancelled"
+    assert c.media_token == ""
+    assert c.active.len() == 0
+    assert MountController.stop_order(c).len() == 2
+}
+
+test "mount point validation rejects relative and escaping paths" {
+    assert validate_local_mount_point("/mnt/tdrive")
+    assert !validate_local_mount_point("")
+    assert !validate_local_mount_point("relative/path")
+    assert !validate_local_mount_point("/mnt/../etc")
+}

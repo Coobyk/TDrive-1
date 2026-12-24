@@ -1,0 +1,358 @@
+//! Shared Telegram transport models.
+//!
+//! These are deliberately smaller than gotd's generated types: only the
+//! fields TDrive sync, projection and media paths consume cross this boundary.
+
+namespace tdrive.tg_client
+
+@derive(Copy, Eq)
+pub enum PeerKind {
+    Channel
+    Supergroup
+    Group
+    User
+    Bot
+    SelfPeer
+}
+
+pub fn PeerKind.valid(kind: PeerKind) -> bool {
+    match kind {
+        .Channel | .Supergroup | .Group | .User | .Bot | .SelfPeer => true
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Peer {
+    pub channel_id: i64 = 0
+    pub access_hash: i64 = 0
+    pub kind: PeerKind = .Channel
+}
+
+pub fn Peer.channel(id: i64, access_hash: i64) -> Peer {
+    Peer { channel_id: id, access_hash: access_hash, kind: .Channel }
+}
+
+pub fn Peer.valid(peer: Peer) -> bool {
+    if peer.channel_id <= 0 {
+        return false
+    }
+    match peer.kind {
+        .SelfPeer => true
+        _ => peer.access_hash != 0 || peer.kind == .Group
+    }
+}
+
+pub fn Peer.tag(peer: Peer) -> i64 {
+    peer.channel_id
+}
+
+pub struct ChannelInfo {
+    pub id: i64 = 0
+    pub access_hash: i64 = 0
+    pub title: str = ""
+    pub username: str = ""
+    pub kind: PeerKind = .Channel
+    pub drive_kind: tdrive.core.DriveKind = .Personal
+    pub protected: bool = false
+    pub forum: bool = false
+    pub restricted: bool = false
+    pub photo_id: i64 = 0
+    pub created_at: i64 = 0
+    pub has_activity: bool = false
+    pub truncated: bool = false
+    pub joined: bool = true
+}
+
+pub fn ChannelInfo.peer(info: ChannelInfo) -> Peer {
+    Peer { channel_id: info.id, access_hash: info.access_hash, kind: info.kind }
+}
+
+pub fn ChannelInfo.valid(info: ChannelInfo) -> bool {
+    info.id > 0 && info.access_hash != 0 && info.kind.valid()
+}
+
+pub struct PersonalDriveCandidate {
+    pub channel: ChannelInfo = ChannelInfo {}
+    pub recommended: bool = false
+}
+
+pub fn ascii_lower(value: str) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    let bytes: Vec<u8> = []
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte >= 'A' && byte <= 'Z' {
+            bytes.push(byte - 'A' + 'a')
+        } else {
+            bytes.push(byte)
+        }
+    }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => value.clone()
+    }
+}
+
+pub fn is_default_drive_title(title: str) -> bool {
+    ascii_lower(title.trim()) == "tdrive"
+}
+
+priv fn compare_drive_candidates(left: ChannelInfo, right: ChannelInfo) -> i64 {
+    let left_default = is_default_drive_title(left.title)
+    let right_default = is_default_drive_title(right.title)
+    if left_default != right_default {
+        return if left_default { -1 } else { 1 }
+    }
+    if left.has_activity != right.has_activity {
+        return if left.has_activity { -1 } else { 1 }
+    }
+    if left.created_at != right.created_at {
+        return if left.created_at < right.created_at { -1 } else { 1 }
+    }
+    let left_title = ascii_lower(left.title.trim())
+    let right_title = ascii_lower(right.title.trim())
+    if left_title != right_title {
+        return if left_title < right_title { -1 } else { 1 }
+    }
+    if left.id != right.id {
+        return if left.id < right.id { -1 } else { 1 }
+    }
+    0
+}
+
+/// Orders creator-owned broadcast channels so the most likely personal drive
+/// appears first: default title, then activity, then oldest, then title and ID.
+/// The first entry is recommended only when it carries the default title.
+pub fn rank_personal_drives(channels: Vec<ChannelInfo>) -> Vec<PersonalDriveCandidate> {
+    let unique: Vec<ChannelInfo> = []
+    for channel in channels {
+        if channel.id > 0 {
+            let duplicate = false
+            for existing in unique {
+                if existing.id == channel.id {
+                    duplicate = true
+                    break
+                }
+            }
+            if !duplicate {
+                unique.push(channel.clone())
+            }
+        }
+    }
+    let used: Vec<bool> = []
+    for _ in unique {
+        used.push(false)
+    }
+    let ordered: Vec<ChannelInfo> = []
+    for _ in unique {
+        let best: i64 = -1
+        for index in 0..unique.len() {
+            if !used[index] {
+                if best < 0 || compare_drive_candidates(unique[index], unique[best.to_u64()]) < 0 {
+                    best = index.to_i64()
+                }
+            }
+        }
+        if best >= 0 {
+            let at = best.to_u64()
+            used[at] = true
+            ordered.push(unique[at].clone())
+        }
+    }
+    let candidates: Vec<PersonalDriveCandidate> = []
+    for index in 0..ordered.len() {
+        let recommended = index == 0 && is_default_drive_title(ordered[index].title)
+        candidates.push(PersonalDriveCandidate { channel: ordered[index].clone(), recommended: recommended })
+    }
+    candidates
+}
+
+pub struct FileThumb {
+    pub kind: str = ""
+    pub bytes: Vec<u8> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub size: u32 = 0
+}
+
+pub struct HistoryMessage {
+    pub peer_kind: PeerKind = .Channel
+    pub channel_id: i64 = 0
+    pub msg_id: i64 = 0
+    pub topic_id: i64 = 0
+    pub date: i64 = 0
+    pub from_id: i64 = 0
+    pub outgoing: bool = false
+    pub text: str = ""
+    pub has_media: bool = false
+    pub media_size: i64 = 0
+    pub document_name: str = ""
+    pub document_access_hash: i64 = 0
+    pub document_id: i64 = 0
+    pub mime_type: str = ""
+    pub duration: f64 = 0.0
+    pub no_forwards: bool = false
+    pub ttl_seconds: i32 = 0
+    pub auto_delete_seconds: i32 = 0
+    pub native_photo: bool = false
+    pub paid: bool = false
+    pub restricted: bool = false
+    pub thumbs: Vec<FileThumb> = []
+    pub placeholder: bool = false
+}
+
+pub fn HistoryMessage.is_projectable(msg: HistoryMessage) -> bool {
+    !msg.placeholder && !msg.paid && !msg.restricted && msg.msg_id > 0
+}
+
+pub fn HistoryMessage.belongs_to(msg: HistoryMessage, peer: Peer) -> bool {
+    if msg.channel_id != 0 && msg.channel_id != peer.channel_id {
+        return false
+    }
+    msg.peer_kind == peer.kind
+}
+
+pub struct ChannelDifference {
+    pub pts: i64 = 0
+    pub final: bool = false
+    pub too_long: bool = false
+    pub new_messages: Vec<HistoryMessage> = []
+    pub deleted_ids: Vec<i64> = []
+}
+
+pub struct DocumentRef {
+    pub peer: Peer = Peer {}
+    pub msg_id: i64 = 0
+    pub size: u64 = 0
+    pub name: str = ""
+    pub document_id: i64 = 0
+    pub access_hash: i64 = 0
+    pub file_reference: Vec<u8> = []
+    pub dc_id: i32 = 0
+    pub photo_size_type: str = ""
+    pub inline_bytes: Vec<u8> = []
+}
+
+pub fn DocumentRef.valid(ref: DocumentRef) -> bool {
+    ref.msg_id > 0 && ref.size > 0 && ref.document_id > 0 && ref.access_hash != 0 &&
+        ref.file_reference.len() > 0 && ref.photo_size_type.is_empty() && ref.peer.valid()
+}
+
+pub fn DocumentRef.is_photo(ref: DocumentRef) -> bool {
+    ref.photo_size_type.len() > 0 || ref.inline_bytes.len() > 0
+}
+
+pub struct FileDocument {
+    pub msg_id: i64 = 0
+    pub name: str = ""
+    pub size: u64 = 0
+    pub thumbs: Vec<FileThumb> = []
+}
+
+pub struct UploadReceipt {
+    pub msg_id: i64 = 0
+    pub size: u64 = 0
+    pub document_id: i64 = 0
+    pub access_hash: i64 = 0
+}
+
+pub struct DownloadChunk {
+    pub bytes: Vec<u8> = []
+    pub eof: bool = false
+}
+
+pub struct SendReceipt {
+    pub msg_id: i64 = 0
+}
+
+pub struct DeleteOutcome {
+    pub requested: Vec<i64> = []
+    pub deleted: Vec<i64> = []
+    pub already_missing: Vec<i64> = []
+}
+
+pub struct InviteInfo {
+    pub already_joined: bool = false
+    pub request_needed: bool = false
+    pub title: str = ""
+    pub channel_id: i64 = 0
+    pub access_hash: i64 = 0
+}
+
+pub struct HistoryPage {
+    pub messages: Vec<HistoryMessage> = []
+    pub next_offset_id: i64 = 0
+    pub has_more: bool = false
+}
+
+pub struct DifferencePage {
+    pub pts: i64 = 0
+    pub final: bool = false
+    pub too_long: bool = false
+    pub new_messages: Vec<HistoryMessage> = []
+    pub deleted_ids: Vec<i64> = []
+    pub needs_history_rescan: bool = false
+}
+
+test "peer validity and channel conversion" {
+    let peer = Peer.channel(10, 20)
+    assert peer.valid()
+    assert peer.tag() == 10
+    assert peer.kind is .Channel
+    let bad = Peer { channel_id: 0, access_hash: 20 }
+    assert !bad.valid()
+    let self_peer = Peer { channel_id: 5, access_hash: 0, kind: .SelfPeer }
+    assert self_peer.valid()
+}
+
+test "personal drive candidates prefer default title and activity" {
+    let plain = ChannelInfo { id: 1, access_hash: 1, title: "Album", has_activity: true, created_at: 1 }
+    let drive = ChannelInfo { id: 2, access_hash: 2, title: " tdrive ", has_activity: false, created_at: 9 }
+    let active = ChannelInfo { id: 3, access_hash: 3, title: "Docs", has_activity: true, created_at: 2 }
+    let items: Vec<ChannelInfo> = []
+    items.push(plain)
+    items.push(drive)
+    items.push(active)
+    items.push(ChannelInfo { id: 1, access_hash: 1, title: "Dup" })
+    let ranked = rank_personal_drives(items)
+    assert ranked.len() == 3
+    assert ranked[0].channel.id == 2
+    assert ranked[0].recommended
+    assert !ranked[1].recommended
+    assert ranked[1].channel.id == 1
+    assert ranked[2].channel.id == 3
+}
+
+test "history message ownership and projectability" {
+    let peer = Peer.channel(7, 8)
+    let good = HistoryMessage { channel_id: 7, msg_id: 4, peer_kind: .Channel }
+    let fork = HistoryMessage { channel_id: 8, msg_id: 4, peer_kind: .Channel }
+    let deleted = HistoryMessage { channel_id: 7, msg_id: 5, peer_kind: .Channel, placeholder: true }
+    let paid = HistoryMessage { channel_id: 7, msg_id: 6, peer_kind: .Channel, paid: true }
+    assert good.belongs_to(peer)
+    assert !fork.belongs_to(peer)
+    assert good.is_projectable()
+    assert !deleted.is_projectable()
+    assert !paid.is_projectable()
+}
+
+test "document ref validity" {
+    let peer = Peer.channel(1, 2)
+    let ref = DocumentRef {
+        peer: peer, msg_id: 3, size: 10, document_id: 4, access_hash: 5,
+        file_reference: b"ref",
+    }
+    assert ref.valid()
+    assert !ref.is_photo()
+    let photo = DocumentRef {
+        peer: peer, msg_id: 3, size: 10, document_id: 4, access_hash: 5,
+        file_reference: b"ref", photo_size_type: "x",
+    }
+    assert photo.is_photo()
+    assert !photo.valid()
+}
+
+pub fn min_u64(left: u64, right: u64) -> u64 {
+    if left < right { left } else { right }
+}

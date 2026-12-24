@@ -1,0 +1,48 @@
+//! Rendition dedupe for gallery thumbnails and previews.
+
+namespace tdrive.gallery
+
+/// Stable identity for a rendition, preferring content hash when present.
+pub fn rendition_key(r: tdrive.core.Rendition) -> str {
+    if !r.content_hash.is_empty() {
+        return "${r.drive_id}:${r.file_id}:${r.content_hash}"
+    }
+    "${r.drive_id}:${r.file_id}:${r.kind}:${r.msg_id}"
+}
+
+/// Removes duplicate renditions for the same content, keeping the largest
+/// pixel payload. First-seen order is preserved so UI cache lists stay stable.
+pub fn dedupe_renditions(renditions: Vec<tdrive.core.Rendition>) -> Vec<tdrive.core.Rendition> {
+    let out: Vec<tdrive.core.Rendition> = []
+    let slots: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < renditions.len() {
+        let item = renditions[i]
+        let key = rendition_key(item)
+        if slots.lookup(key) is .Some(at) {
+            let existing = out[at]
+            let better = item.size > existing.size || (item.size == existing.size && (item.width > existing.width || (item.width == existing.width && item.height > existing.height)))
+            if better {
+                out[at] = item.clone()
+            }
+        } else {
+            slots.insert(key, out.len())
+            out.push(item.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+test "renditions dedupe by content hash keeping the largest" {
+    let renditions: Vec<tdrive.core.Rendition> = [
+        tdrive.core.Rendition { drive_id: 1, file_id: "f:1", kind: "thumb", msg_id: 1, content_hash: "abc", width: 100, height: 100, size: 1000 },
+        tdrive.core.Rendition { drive_id: 1, file_id: "f:1", kind: "thumb", msg_id: 2, content_hash: "abc", width: 200, height: 200, size: 3000 },
+        tdrive.core.Rendition { drive_id: 1, file_id: "f:1", kind: "preview", msg_id: 3, content_hash: "def", width: 800, height: 600, size: 9000 }
+    ]
+    let unique = dedupe_renditions(renditions)
+    assert unique.len() == 2
+    assert unique[0].size == 3000
+    assert unique[0].width == 200
+    assert unique[1].kind == "preview"
+}

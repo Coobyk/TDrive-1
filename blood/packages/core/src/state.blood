@@ -1,0 +1,222 @@
+//! Authentication, vault, transfer, gallery, backup and mount view models.
+
+namespace tdrive.core
+
+@derive(Copy, Eq)
+pub enum AuthState {
+    Unconfigured
+    SignedOut
+    WaitingPhone
+    WaitingCode
+    WaitingPassword
+    SignedIn
+    Failed
+}
+
+pub struct Credentials {
+    pub api_id: i32 = 0
+    pub api_hash: str = ""
+    pub phone: str = ""
+}
+
+pub struct User {
+    pub id: i64 = 0
+    pub display_name: str = ""
+    pub username: str = ""
+    pub phone: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum VaultState {
+    Disabled
+    Locked
+    Unlocked
+}
+
+pub struct VaultConfig {
+    pub version: u32 = 1
+    pub salt: Vec<u8> = []
+    pub kdf_params: str = ""
+    pub wrapped_master_key: Vec<u8> = []
+    pub key_check: Vec<u8> = []
+    pub hint: str = ""
+}
+
+pub struct VaultStatus {
+    pub available: bool = false
+    pub password_set: bool = false
+    pub password_remembered: bool = false
+    pub state: VaultState = .Disabled
+    pub hint: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum TransferDirection {
+    Upload
+    Download
+}
+
+@derive(Copy, Eq)
+pub enum TransferStatus {
+    Queued
+    Running
+    Paused
+    Done
+    Failed
+    Cancelled
+    Uncertain
+}
+
+pub struct TransferProgress {
+    pub id: str = ""
+    pub direction: TransferDirection = .Upload
+    pub status: TransferStatus = .Queued
+    pub name: str = ""
+    pub bytes_done: u64 = 0
+    pub bytes_total: u64 = 0
+    pub speed_bps: u64 = 0
+    pub retries: u32 = 0
+    pub error: str = ""
+    pub retryable: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum MediaKind {
+    Image
+    Video
+    Audio
+    Document
+    Other
+}
+
+pub struct GalleryItem {
+    pub file_id: str = ""
+    pub msg_id: i64 = 0
+    pub name: str = ""
+    pub mime: str = ""
+    pub kind: MediaKind = .Other
+    pub size: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub duration_ms: u64 = 0
+    pub taken_at: i64 = 0
+    pub upload_time: i64 = 0
+    pub encrypted: bool = false
+    pub watched: f64 = 0.0
+}
+
+pub struct GalleryAnchor {
+    pub month: str = ""
+    pub count: u64 = 0
+}
+
+pub struct GalleryPage {
+    pub items: Vec<GalleryItem> = []
+    pub anchors: Vec<GalleryAnchor> = []
+    pub next_cursor: str = ""
+    pub has_more: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum JoinStatus {
+    Pending
+    Approved
+    Denied
+    Expired
+}
+
+pub struct PendingJoin {
+    pub invite_hash: str = ""
+    pub invite_link: str = ""
+    pub title: str = ""
+    pub requested_at: i64 = 0
+    pub last_checked_at: i64 = 0
+    pub status: JoinStatus = .Pending
+    pub last_error: str = ""
+}
+
+pub struct JoinRequest {
+    pub user_id: i64 = 0
+    pub display_name: str = ""
+    pub username: str = ""
+    pub requested_at: i64 = 0
+    pub about: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum BackupState {
+    Discovered
+    Staged
+    Uploading
+    Uploaded
+    Skipped
+    Failed
+    Paused
+}
+
+pub struct BackupItem {
+    pub id: str = ""
+    pub source_path: str = ""
+    pub relative_path: str = ""
+    pub size: u64 = 0
+    pub modified_at: i64 = 0
+    pub content_hash: str = ""
+    pub state: BackupState = .Discovered
+    pub remote_id: str = ""
+    pub attempts: u32 = 0
+    pub last_error: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum MountState {
+    Stopped
+    Starting
+    Running
+    Failed
+}
+
+pub struct MountConfig {
+    pub mount_point: str = ""
+    pub drive_id: i64 = 0
+    pub read_only: bool = false
+}
+
+pub struct UpdateManifest {
+    pub version: str = ""
+    pub url: str = ""
+    pub sha256: str = ""
+    pub size: u64 = 0
+    pub notes: str = ""
+    pub mandatory: bool = false
+}
+
+pub struct DeviceEnrollment {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub config_digest: str = ""
+    pub available: bool = false
+    pub enrolled: bool = false
+    pub kind: str = ""
+    pub reason: str = ""
+}
+
+pub struct SyncStatus {
+    pub drive_id: i64 = 0
+    pub syncing: bool = false
+    pub last_synced_msg: i64 = 0
+    pub pts: i64 = 0
+    pub pending_ops: u64 = 0
+    pub last_error: str = ""
+}
+
+test "default view models are inert" {
+    let status = VaultStatus {}
+    assert !status.available
+    assert status.state is .Disabled
+    let progress = TransferProgress {}
+    assert progress.status is .Queued
+    assert progress.bytes_done == 0
+    let page = GalleryPage {}
+    assert !page.has_more
+    assert page.items.len() == 0
+}

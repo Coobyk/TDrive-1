@@ -1,0 +1,126 @@
+//! Stable CLI JSON envelopes and the `commands --json` manifest.
+//!
+//! Success is one object on stdout; failure is one object on stderr. Data is
+//! supplied as already-encoded JSON so envelopes can stay independent of the
+//! daemon reply types.
+
+namespace tdrive_cli
+
+pub const SCHEMA_VERSION: u64 = 1
+
+/// Quote a string as a JSON string literal.
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+/// `{"schema_version":1,"ok":true,"command":"...","data":...}`
+pub fn success_envelope(command_name: str, data_json: str) -> str {
+    "{\"schema_version\":1,\"ok\":true,\"command\":${json_quote(command_name)},\"data\":$data_json}"
+}
+
+/// `{"schema_version":1,"ok":false,"error":{...}}`, omitting an empty hint.
+pub fn error_envelope(code: str, message: str, retryable: bool, hint: str) -> str {
+    let base = "{\"schema_version\":1,\"ok\":false,\"error\":{\"code\":${json_quote(code)},\"message\":${json_quote(message)},\"retryable\":${json_bool(retryable)}"
+    if hint.is_empty() {
+        "$base}}"
+    } else {
+        "$base,\"hint\":${json_quote(hint)}}}"
+    }
+}
+
+pub fn CliError.envelope(e: CliError) -> str {
+    error_envelope(e.code.clone(), e.message.clone(), e.retryable, e.hint.clone())
+}
+
+pub fn json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn manifest_command(name: str, usage: str, flags: str, mutating: bool, needs_drive: bool) -> str {
+    "{\"name\":${json_quote(name)},\"usage\":${json_quote(usage)},\"flags\":$flags,\"mutating\":${json_bool(mutating)},\"needs_drive\":${json_bool(needs_drive)}}"
+}
+
+fn manifest_command_no_flags(name: str, usage: str, mutating: bool, needs_drive: bool) -> str {
+    manifest_command(name, usage, "[]", mutating, needs_drive)
+}
+
+/// The machine-readable command manifest served by `commands --json`.
+pub fn manifest_json() -> str {
+    let cmds: Vec<str> = []
+    cmds.push(manifest_command_no_flags("version", "version", false, false))
+    cmds.push(manifest_command_no_flags("commands", "commands", false, false))
+    cmds.push(manifest_command_no_flags("status", "status", false, false))
+    cmds.push(manifest_command_no_flags("whoami", "whoami", false, false))
+    cmds.push(manifest_command_no_flags("drives", "drives", false, false))
+    cmds.push(manifest_command_no_flags("drive list", "drive list", false, false))
+    cmds.push(manifest_command("mkdir", "mkdir [--parents] <absolute-remote-path>", "[\"--parents\"]", true, true))
+    cmds.push(manifest_command("put", "put <local-file> <absolute-remote-path>", "[]", true, true))
+    cmds.push(manifest_command("get", "get <absolute-remote-file> <local-file>", "[\"--yes\"]", true, true))
+    cmds.push(manifest_command("mv", "mv <absolute-source> <absolute-destination>", "[]", true, true))
+    cmds.push(manifest_command("rm", "rm [--recursive] <absolute-remote-path>", "[\"--recursive\",\"--yes\"]", true, true))
+    cmds.push(manifest_command("ls", "ls <absolute-remote-path>", "[]", false, true))
+    cmds.push(manifest_command("sync", "sync", "[]", true, true))
+    cmds.push(manifest_command("rebuild", "rebuild", "[\"--yes\"]", true, true))
+    cmds.push(manifest_command("unlock", "unlock --password-stdin", "[\"--password-stdin\"]", true, false))
+    cmds.push(manifest_command_no_flags("lock", "lock", true, false))
+    cmds.push(manifest_command_no_flags("mount status", "mount status", false, false))
+    cmds.push(manifest_command_no_flags("daemon status", "daemon status", false, false))
+    cmds.push(manifest_command("drive create", "drive create [--approval] <title>", "[\"--approval\"]", true, false))
+    cmds.push(manifest_command_no_flags("drive link", "drive link [--approval]", true, true))
+    cmds.push(manifest_command_no_flags("drive join", "drive join <invite-link>", true, false))
+    cmds.push(manifest_command_no_flags("drive requests", "drive requests", false, true))
+    cmds.push(manifest_command_no_flags("drive approve", "drive approve <user-id>", true, true))
+    cmds.push(manifest_command_no_flags("drive deny", "drive deny <user-id>", true, true))
+    cmds.push(manifest_command_no_flags("drive leave", "drive leave", true, true))
+    let joined = std.text.join(cmds, ",")
+    "{\"global_flags\":[\"--json\",\"--output json\",\"--non-interactive\",\"--drive-id <positive-id>\",\"--yes\",\"--timeout <duration>\",\"--password-stdin\"],\"commands\":[$joined],\"notes\":[\"Drive-scoped commands require --drive-id and absolute remote paths; they never change the shared active drive or cwd.\",\"Download no-clobber uses a best-effort local precheck; concurrent local writers can race it. Use --yes to allow overwrite.\",\"--timeout bounds a daemon RPC after startup, not daemon startup itself.\",\"JSON mode never prompts or writes transfer progress. Unsupported commands return an error.\"]}"
+}
+
+test "json quoting escapes control characters" {
+    assert json_quote("hi") == "\"hi\""
+    assert json_quote("a\"b") == "\"a\\\"b\""
+    assert json_quote("a\nb") == "\"a\\nb\""
+    assert json_quote("a\\b") == "\"a\\\\b\""
+}
+
+test "envelopes carry schema version and optional hint" {
+    assert success_envelope("version", "{\"version\":\"1\"}") == "{\"schema_version\":1,\"ok\":true,\"command\":\"version\",\"data\":{\"version\":\"1\"}}"
+    let no_hint = error_envelope("not_found", "missing", false, "")
+    assert no_hint == "{\"schema_version\":1,\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"missing\",\"retryable\":false}}"
+    let hint = error_envelope("confirmation_required", "needs --yes", false, "pass --yes")
+    assert hint.contains("\"hint\":\"pass --yes\"")
+}
+
+test "manifest lists commands and flags" {
+    let manifest = manifest_json()
+    assert manifest.contains("\"global_flags\"")
+    assert manifest.contains("\"name\":\"rm\"")
+    assert manifest.contains("\"needs_drive\":true")
+    assert manifest.contains("\"flags\":[\"--recursive\",\"--yes\"]")
+}

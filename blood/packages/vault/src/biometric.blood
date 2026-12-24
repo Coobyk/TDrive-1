@@ -1,0 +1,259 @@
+//! Device-local biometric enrollment contract.
+//!
+//! Enrollment is scoped to the authenticated account, its personal drive and a
+//! canonical digest of the vault configuration. A protected native payload
+//! contains a digest of the complete scope followed by the 32-byte master key.
+//! A password rewrap changes the configuration digest and invalidates the
+//! enrollment without changing the stable item identifier used to remove an
+//! outdated binding. Passwords, keys and native signatures are never logged.
+
+namespace tdrive.vault
+
+pub const BIOMETRIC_ITEM_DOMAIN: str = "tdrive/biometric/item/v1"
+pub const BIOMETRIC_SECRET_DOMAIN: str = "tdrive/biometric/secret/v1"
+pub const BIOMETRIC_SECRET_DIGEST_BYTES: u64 = 32
+pub const BIOMETRIC_SECRET_BYTES: u64 = 64
+
+/// Canonical SHA-256 digest of a serialized vault configuration.
+pub fn config_digest(canonical_config: [u8]) -> [u8; 32] {
+    std.crypto.sha256(canonical_config)
+}
+
+@derive(Copy, Eq)
+pub struct BiometricScope {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub config_digest: [u8; 32] = [0; 32]
+}
+
+pub fn BiometricScope.valid(s: BiometricScope) -> bool {
+    s.account_id > 0 && s.drive_id > 0
+}
+
+priv fn scope_digest(domain: str, scope: BiometricScope, include_config: bool) -> [u8; 32] {
+    let out = std.bytes.Bytes.new()
+    out.push_str(domain)
+    out.push_byte(0)
+    out.push_u64_be(scope.account_id.to_u64())
+    out.push_u64_be(scope.drive_id.to_u64())
+    if include_config {
+        out.push_bytes(scope.config_digest)
+    }
+    std.crypto.sha256(out.view_of())
+}
+
+/// Stable native item name. It excludes the configuration digest so a password
+/// change can still locate and remove the previous device binding.
+pub fn BiometricScope.item_id(s: BiometricScope) -> str {
+    std.enc.hex_32(scope_digest(BIOMETRIC_ITEM_DOMAIN, s, false))
+}
+
+/// Scope digest stored in the protected payload. It binds the account, drive
+/// and complete vault configuration.
+pub fn BiometricScope.secret_digest(s: BiometricScope) -> [u8; 32] {
+    scope_digest(BIOMETRIC_SECRET_DOMAIN, s, true)
+}
+
+pub struct BiometricStatus {
+    pub available: bool = false
+    pub enrolled: bool = false
+    pub kind: str = ""
+    pub reason: str = ""
+}
+
+/// Builds the 64-byte protected payload: `scope digest | 32-byte master key`.
+/// Callers must clear both the payload and the returned secret after use.
+pub fn encode_biometric_secret(scope: BiometricScope, key: [u8; 32]) -> Vec<u8> fails { tdrive.core.Error } {
+    if !scope.valid() {
+        fail tdrive.core.Error.InvalidInput("biometric enrollment is no longer valid; use your password")
+    }
+    let digest = scope.secret_digest()
+    let out: Vec<u8> = []
+    out.push_bytes(digest)
+    out.push_bytes(key)
+    out
+}
+
+/// Validates the complete scope digest before returning the master key.
+/// A stale configuration, wrong account or tampered payload fails closed.
+pub fn decode_biometric_secret(scope: BiometricScope, payload: [u8]) -> [u8; 32] fails { tdrive.core.Error } {
+    if !scope.valid() {
+        fail tdrive.core.Error.InvalidInput("biometric enrollment is no longer valid; use your password")
+    }
+    if payload.len() != BIOMETRIC_SECRET_BYTES {
+        fail tdrive.core.Error.InvalidInput("biometric enrollment is no longer valid; use your password")
+    }
+    let expected = scope.secret_digest()
+    let actual: [u8] = payload[0..BIOMETRIC_SECRET_DIGEST_BYTES]
+    if !std.crypto.ct_eq(expected, actual) {
+        fail tdrive.core.Error.InvalidInput("biometric enrollment is no longer valid; use your password")
+    }
+    let key: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        key[i] = payload[BIOMETRIC_SECRET_DIGEST_BYTES + i]
+        i += 1
+    }
+    key
+}
+
+/// Mutable contract for one device enrollment: capability status, invalidation
+/// on configuration change and a cancellation epoch for late native callbacks.
+pub struct BiometricEnrollment {
+    pub status: BiometricStatus = BiometricStatus {}
+    pub scope: BiometricScope = BiometricScope {}
+    pub cancel_epoch: u64 = 0
+}
+
+pub fn BiometricEnrollment.new(scope: BiometricScope) -> BiometricEnrollment {
+    BiometricEnrollment {
+        status: BiometricStatus {},
+        scope: scope,
+        cancel_epoch: 0,
+    }
+}
+
+/// Captures the epoch for a pending native prompt. A returned result is only
+/// accepted while the epoch is still current.
+pub fn BiometricEnrollment.begin_prompt(e: BiometricEnrollment) -> u64 {
+    e.cancel_epoch
+}
+
+/// Cancels pending native work by advancing the epoch.
+pub fn BiometricEnrollment.cancel_pending(mut e: BiometricEnrollment) -> u64 {
+    e.cancel_epoch += 1
+    e.cancel_epoch
+}
+
+pub fn BiometricEnrollment.is_current_epoch(e: BiometricEnrollment, epoch: u64) -> bool {
+    epoch == e.cancel_epoch
+}
+
+pub fn BiometricEnrollment.can_accept_result(e: BiometricEnrollment, epoch: u64) -> bool {
+    e.status.available
+        && e.status.enrolled
+        && epoch == e.cancel_epoch
+        && e.scope.valid()
+}
+
+/// Applies a configuration change. When the canonical digest differs, the
+/// enrollment is invalidated and must be recreated with the password. Returns
+/// true when an invalidation occurred.
+pub fn BiometricEnrollment.invalidate_on_config(
+    mut e: BiometricEnrollment,
+    new_config_digest: [u8; 32],
+) -> bool {
+    if std.crypto.ct_eq(e.scope.config_digest, new_config_digest) {
+        return false
+    }
+    e.scope.config_digest = new_config_digest
+    if e.status.enrolled {
+        e.status.enrolled = false
+        e.status.reason = "vault configuration changed; re-enrollment required"
+    }
+    true
+}
+
+priv fn sample_scope(config: [u8; 32]) -> BiometricScope {
+    BiometricScope {
+        account_id: 42,
+        drive_id: 7,
+        config_digest: config,
+    }
+}
+
+test "biometric scope digest binds account, drive and configuration" {
+    let cfg_a = config_digest(std.bytes.of_str("vault-config-a"))
+    let cfg_b = config_digest(std.bytes.of_str("vault-config-b"))
+    let scope_a = sample_scope(cfg_a)
+    let scope_b = sample_scope(cfg_b)
+    assert scope_a.valid()
+    assert scope_a.item_id() == scope_b.item_id()
+    assert scope_a.secret_digest() != scope_b.secret_digest()
+
+    let other_account = BiometricScope { account_id: 43, drive_id: 7, config_digest: cfg_a }
+    let other_drive = BiometricScope { account_id: 42, drive_id: 8, config_digest: cfg_a }
+    let invalid = BiometricScope { account_id: 0, drive_id: 7, config_digest: cfg_a }
+    assert other_account.item_id() != scope_a.item_id()
+    assert other_drive.item_id() != scope_a.item_id()
+    assert !invalid.valid()
+    assert scope_a.item_id().len() == 64
+}
+
+test "biometric secret payload round trips and rejects stale scopes" {
+    let cfg_a = config_digest(std.bytes.of_str("vault-config-a"))
+    let cfg_b = config_digest(std.bytes.of_str("vault-config-b"))
+    let scope_a = sample_scope(cfg_a)
+    let scope_b = sample_scope(cfg_b)
+    let key: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let payload = encode_biometric_secret(scope_a, key)?
+    assert payload.len() == BIOMETRIC_SECRET_BYTES
+    let decoded = decode_biometric_secret(scope_a, payload)?
+    assert decoded == key
+
+    let stale_message = try {
+        decode_biometric_secret(scope_b, payload)?
+        "ok"
+    } catch {
+        tdrive.core.Error.InvalidInput(message) => message.clone(),
+        _ => "other",
+    }
+    assert stale_message.contains("no longer valid")
+    assert !stale_message.contains(std.enc.hex_32(key))
+
+    let tampered = payload.clone()
+    tampered[0] ^= 1
+    let tampered_message = try {
+        decode_biometric_secret(scope_a, tampered)?
+        "ok"
+    } catch {
+        tdrive.core.Error.InvalidInput(message) => message.clone(),
+        _ => "other",
+    }
+    assert tampered_message.contains("no longer valid")
+
+    let short: Vec<u8> = []
+    let short_ok = try {
+        decode_biometric_secret(scope_a, short)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert !short_ok
+}
+
+test "configuration changes invalidate enrollment but preserve the item id" {
+    let cfg_a = config_digest(std.bytes.of_str("vault-config-a"))
+    let cfg_b = config_digest(std.bytes.of_str("vault-config-b"))
+    let enrollment = BiometricEnrollment.new(sample_scope(cfg_a))
+    enrollment.status.available = true
+    enrollment.status.enrolled = true
+    enrollment.status.kind = "fingerprint"
+    let item_before = enrollment.scope.item_id()
+    assert enrollment.can_accept_result(enrollment.begin_prompt())
+
+    assert enrollment.invalidate_on_config(cfg_b)
+    assert !enrollment.status.enrolled
+    assert enrollment.status.available
+    assert enrollment.status.reason.contains("configuration")
+    assert !enrollment.can_accept_result(enrollment.begin_prompt())
+    assert enrollment.scope.item_id() == item_before
+    assert !enrollment.invalidate_on_config(cfg_b)
+}
+
+test "cancellation epoch rejects late native results" {
+    let cfg = config_digest(std.bytes.of_str("vault-config-a"))
+    let enrollment = BiometricEnrollment.new(sample_scope(cfg))
+    enrollment.status.available = true
+    enrollment.status.enrolled = true
+    let first_epoch = enrollment.begin_prompt()
+    assert enrollment.is_current_epoch(first_epoch)
+    let next_epoch = enrollment.cancel_pending()
+    assert next_epoch == first_epoch + 1
+    assert !enrollment.is_current_epoch(first_epoch)
+    assert !enrollment.can_accept_result(first_epoch)
+    assert enrollment.can_accept_result(next_epoch)
+
+    enrollment.status.available = false
+    assert !enrollment.can_accept_result(next_epoch)
+}

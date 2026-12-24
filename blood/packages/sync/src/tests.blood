@@ -1,0 +1,535 @@
+//! Behavioral tests for the pure synchronization state machine.
+
+namespace tdrive.sync
+
+priv fn scope_a() -> Scope {
+    Scope { account_id: 1, drive_id: 7 }
+}
+
+priv fn scope_b() -> Scope {
+    Scope { account_id: 1, drive_id: 8 }
+}
+
+priv fn entry(id: i64, hash: str) -> SyncEntry {
+    SyncEntry { msg_id: id, raw_hash: hash.clone(), op: tdrive.core.Operation { op_id: "op-$id" } }
+}
+
+priv fn personal_drive(last_synced: i64, pts: i64, initial_done: bool) -> tdrive.core.Drive {
+    tdrive.core.Drive {
+        id: 7,
+        kind: .Personal,
+        last_synced_msg: last_synced,
+        pts: pts,
+        initial_sync_done: initial_done,
+    }
+}
+
+priv fn shared_drive() -> tdrive.core.Drive {
+    tdrive.core.Drive { id: 8, kind: .Shared, last_synced_msg: 0, pts: 0, initial_sync_done: true }
+}
+
+priv fn live(scope: Scope, id: i64, hash: str) -> LiveUpdate {
+    LiveUpdate { scope: scope, entry: entry(id, hash) }
+}
+
+priv fn first_fetch(effects: Vec<SyncEffect>) -> Option<FetchRequest> {
+    for effect in effects {
+        if effect is .Fetch(req) {
+            return .Some(req.clone())
+        }
+    }
+    .None
+}
+
+priv fn fetch_count(effects: Vec<SyncEffect>) -> u64 {
+    let count: u64 = 0
+    for effect in effects {
+        if effect is .Fetch(_) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn wait_delay(effects: Vec<SyncEffect>) -> i64 {
+    for effect in effects {
+        if effect is .Wait(wait) {
+            return wait.delay_ms
+        }
+    }
+    0
+}
+
+priv fn first_apply(effects: Vec<SyncEffect>) -> Option<ApplyBatch> {
+    for effect in effects {
+        if effect is .Apply(batch) {
+            return .Some(batch.clone())
+        }
+    }
+    .None
+}
+
+priv fn apply_count(effects: Vec<SyncEffect>) -> u64 {
+    let count: u64 = 0
+    for effect in effects {
+        if effect is .Apply(_) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn has_reject(effects: Vec<SyncEffect>, reason: RejectReason) -> bool {
+    for effect in effects {
+        if effect is .Rejected(rejected) {
+            if rejected.reason == reason {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_tamper(effects: Vec<SyncEffect>) -> bool {
+    for effect in effects {
+        if effect is .Tamper(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_rebuild(effects: Vec<SyncEffect>) -> bool {
+    for effect in effects {
+        if effect is .Rebuild { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_persist(effects: Vec<SyncEffect>) -> bool {
+    for effect in effects {
+        if effect is .Persist(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn history_page(scan_id: u64, scope: Scope, entries: Vec<SyncEntry>) -> HistoryPage {
+    HistoryPage { scan_id: scan_id, scope: scope, entries: entries.clone() }
+}
+
+priv fn difference_page(
+    scope: Scope,
+    base_pts: i64,
+    pts: i64,
+    entries: Vec<SyncEntry>,
+    final_page: bool,
+) -> DifferencePage {
+    DifferencePage {
+        scope: scope,
+        base_pts: base_pts,
+        pts: pts,
+        entries: entries.clone(),
+        final_page: final_page,
+    }
+}
+
+priv fn ack_for(batch: ApplyBatch) -> ApplyResult {
+    ApplyResult { batch_id: batch.batch_id, scope: batch.scope, ok: true }
+}
+
+test "initial scan applies pages in order and marks done only after coverage" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(0, 0, false), 100)
+    let started = engine.begin_sync(100)
+    let req = first_fetch(started) ?? FetchRequest {}
+    assert req.scan_id > 0
+    assert req.kind is .History
+    let sid = req.scan_id
+
+    let c1 = engine.on_history_page(history_page(sid, scope, [entry(5, "h5"), entry(6, "h6")]), 101)
+    let r1 = first_fetch(c1) ?? FetchRequest {}
+    assert r1.cursor == 5
+    assert engine.status().last_synced_msg == 0
+    assert !engine.initial_sync_done()
+
+    let c2 = engine.on_history_page(history_page(sid, scope, [entry(2, "h2"), entry(3, "h3"), entry(4, "h4")]), 102)
+    assert (first_fetch(c2) ?? FetchRequest {}).cursor == 2
+    let c3 = engine.on_history_page(history_page(sid, scope, [entry(1, "h1")]), 103)
+    assert (first_fetch(c3) ?? FetchRequest {}).cursor == 1
+    let c4 = engine.on_history_page(history_page(sid, scope, []), 104)
+    let applying = first_fetch(c4) ?? FetchRequest {}
+    assert applying.cursor == 2
+    assert !engine.initial_sync_done()
+
+    let page1 = engine.on_history_page(history_page(sid, scope, [entry(1, "h1")]), 105)
+    let b1 = first_apply(page1) ?? ApplyBatch {}
+    assert b1.batch_id > 0
+    assert b1.entries.len() == 1 && b1.entries[0].msg_id == 1
+    assert b1.persist.last_synced_msg == 1
+    assert !b1.persist.initial_sync_done
+    assert engine.status().last_synced_msg == 0
+    assert engine.status().pending_ops == 1
+
+    let after1 = engine.on_apply_result(ack_for(b1), 106)
+    assert engine.status().last_synced_msg == 1
+    assert !engine.initial_sync_done()
+    assert (first_fetch(after1) ?? FetchRequest {}).cursor == 5
+
+    let page2 = engine.on_history_page(history_page(sid, scope, [entry(2, "h2"), entry(3, "h3"), entry(4, "h4")]), 107)
+    let b2 = first_apply(page2) ?? ApplyBatch {}
+    assert b2.entries.len() == 3
+    assert b2.entries[0].msg_id == 2 && b2.entries[1].msg_id == 3 && b2.entries[2].msg_id == 4
+    assert b2.persist.last_synced_msg == 4
+    let after2 = engine.on_apply_result(ack_for(b2), 108)
+    assert (first_fetch(after2) ?? FetchRequest {}).cursor == 7
+
+    let page3 = engine.on_history_page(history_page(sid, scope, [entry(5, "h5"), entry(6, "h6")]), 109)
+    let b3 = first_apply(page3) ?? ApplyBatch {}
+    assert b3.entries.len() == 2
+    assert b3.persist.initial_sync_done
+    assert b3.persist.last_synced_msg == 6
+    let done = engine.on_apply_result(ack_for(b3), 110)
+    assert has_persist(done)
+    assert engine.initial_sync_done()
+    assert engine.status().last_synced_msg == 6
+    assert engine.phase() is .Idle
+    assert engine.status().pending_ops == 0
+}
+
+test "failed initial apply leaves watermarks and coverage unset" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(0, 0, false), 100)
+    let started = engine.begin_sync(100)
+    let sid = (first_fetch(started) ?? FetchRequest {}).scan_id
+    let c1 = engine.on_history_page(history_page(sid, scope, [entry(1, "h1")]), 101)
+    assert fetch_count(c1) == 1
+    let c2 = engine.on_history_page(history_page(sid, scope, []), 102)
+    assert fetch_count(c2) == 1
+    let page = engine.on_history_page(history_page(sid, scope, [entry(1, "h1")]), 103)
+    let batch = first_apply(page) ?? ApplyBatch {}
+    let failed = ApplyResult {
+        batch_id: batch.batch_id,
+        scope: scope,
+        ok: false,
+        error: tdrive.core.Error.Unavailable("projection failed"),
+    }
+    engine.on_apply_result(failed, 104)
+    assert engine.status().last_synced_msg == 0
+    assert !engine.initial_sync_done()
+    assert engine.phase() is .Failed
+    assert engine.status().last_error == "projection failed"
+}
+
+test "a new scan discards stale spool rows and old pages" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(0, 0, false), 100)
+    let started = engine.begin_sync(100)
+    let old_sid = (first_fetch(started) ?? FetchRequest {}).scan_id
+    engine.on_history_page(history_page(old_sid, scope, [entry(5, "h5"), entry(6, "h6")]), 101)
+    let c2 = engine.on_history_page(history_page(old_sid, scope, [entry(2, "h2"), entry(3, "h3"), entry(4, "h4")]), 102)
+    assert fetch_count(c2) == 1
+    let c3 = engine.on_history_page(history_page(old_sid, scope, [entry(1, "h1")]), 103)
+    assert fetch_count(c3) == 1
+    let c4 = engine.on_history_page(history_page(old_sid, scope, []), 104)
+    assert fetch_count(c4) == 1
+    let pending_page = engine.on_history_page(history_page(old_sid, scope, [entry(1, "h1")]), 105)
+    let pending = first_apply(pending_page) ?? ApplyBatch {}
+    assert pending.batch_id > 0
+    let spooled = engine.on_history_page(history_page(old_sid, scope, [entry(2, "h2")]), 106)
+    assert apply_count(spooled) == 0
+    assert engine.spool_len() == 1
+
+    let restarted = engine.begin_sync(107)
+    assert engine.spool_len() == 0
+    let new_sid = (first_fetch(restarted) ?? FetchRequest {}).scan_id
+    assert new_sid != old_sid
+    let stale = engine.on_history_page(history_page(old_sid, scope, [entry(9, "h9")]), 108)
+    assert has_reject(stale, .StaleGeneration)
+    assert apply_count(stale) == 0
+    let late_ack = engine.on_apply_result(ack_for(pending), 109)
+    assert apply_count(late_ack) == 0
+    assert engine.status().last_synced_msg == 0
+}
+
+test "difference sync advances watermark and pts only after projection" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(10, 42, true), 100)
+    let started = engine.begin_sync(100)
+    let req = first_fetch(started) ?? FetchRequest {}
+    assert req.kind is .Difference && req.pts == 42
+
+    let page1 = difference_page(scope, 42, 47, [entry(11, "h11"), entry(12, "h12")], false)
+    let effects1 = engine.on_difference_page(page1, 101)
+    let batch1 = first_apply(effects1) ?? ApplyBatch {}
+    assert batch1.kind is .Difference
+    assert batch1.entries.len() == 2
+    assert batch1.through_msg_id == 12
+    assert batch1.new_pts == 47
+    assert batch1.persist.last_synced_msg == 12
+    assert batch1.persist.pts == 47
+    assert engine.status().last_synced_msg == 10
+    assert engine.status().pts == 42
+    assert engine.status().pending_ops == 2
+
+    let after1 = engine.on_apply_result(ack_for(batch1), 102)
+    assert engine.status().last_synced_msg == 12
+    assert engine.status().pts == 47
+    assert engine.status().pending_ops == 0
+    let next = first_fetch(after1) ?? FetchRequest {}
+    assert next.kind is .Difference && next.pts == 47
+
+    let page2 = difference_page(scope, 47, 50, [entry(13, "h13")], true)
+    let effects2 = engine.on_difference_page(page2, 103)
+    let batch2 = first_apply(effects2) ?? ApplyBatch {}
+    assert batch2.persist.pts == 50
+    let done = engine.on_apply_result(ack_for(batch2), 104)
+    assert has_persist(done)
+    assert engine.phase() is .Idle
+    assert engine.status().last_synced_msg == 13
+    assert engine.status().pts == 50
+}
+
+test "difference gap and too-long history fall back to a history scan" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(10, 42, true), 100)
+    let started = engine.begin_sync(100)
+    let sid = (first_fetch(started) ?? FetchRequest {}).scan_id
+    let page = difference_page(scope, 99, 100, [entry(11, "h11")], true)
+    let effects = engine.on_difference_page(page, 101)
+    assert has_reject(effects, .Gap)
+    let fallback = first_fetch(effects) ?? FetchRequest {}
+    assert fallback.kind is .History
+    assert engine.status().pts == 0
+    assert engine.phase() is .Counting
+
+    let other = SyncEngine.new()
+    other.bind_scope(scope, personal_drive(10, 42, true), 200)
+    other.begin_sync(200)
+    let too_long = DifferencePage { scope: scope, base_pts: 42, pts: 42, too_long: true }
+    let rescan = other.on_difference_page(too_long, 201)
+    assert (first_fetch(rescan) ?? FetchRequest {}).kind is .History
+    assert other.needs_projection_rebuild()
+    assert other.phase() is .Counting
+}
+
+test "difference overlap flags repair and rebuild" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(10, 42, true), 100)
+    engine.remember_canonical(12, "h12")
+    let started = engine.begin_sync(100)
+    let sid = (first_fetch(started) ?? FetchRequest {}).scan_id
+    let page = difference_page(scope, 42, 47, [entry(11, "h11"), entry(12, "h12")], true)
+    let effects = engine.on_difference_page(page, 101)
+    let batch = first_apply(effects) ?? ApplyBatch {}
+    assert batch.entries.len() == 1
+    assert batch.entries[0].msg_id == 11
+    assert batch.pending_repair
+    assert batch.persist.needs_projection_rebuild
+    let after = engine.on_apply_result(ack_for(batch), 102)
+    assert has_rebuild(after)
+    assert engine.needs_projection_rebuild()
+    assert engine.phase() is .Rebuilding
+    let rebuilt = engine.on_rebuild_result(scope, sid, true, 103)
+    assert (first_fetch(rebuilt) ?? FetchRequest {}).kind is .Difference
+    assert engine.phase() is .Difference
+    assert !engine.needs_projection_rebuild()
+}
+
+test "tamper evidence keeps the first-seen operation canonical" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(10, 42, true), 100)
+    let started = engine.begin_sync(100)
+    let sid = (first_fetch(started) ?? FetchRequest {}).scan_id
+
+    let edited_page = difference_page(scope, 42, 47, [entry(11, "original"), entry(11, "edited")], true)
+    let effects = engine.on_difference_page(edited_page, 101)
+    let batch = first_apply(effects) ?? ApplyBatch {}
+    assert batch.entries.len() == 1
+    assert batch.entries[0].raw_hash == "original"
+
+    let evidence = engine.tamper_evidence()
+    assert evidence.len() == 1
+    assert evidence[0].msg_id == 11
+    assert evidence[0].existing_hash == "original"
+    assert evidence[0].observed_hash == "edited"
+    assert evidence[0].detected_at == 101
+    assert has_tamper(effects)
+    let after = engine.on_apply_result(ack_for(batch), 102)
+    assert has_persist(after)
+    assert engine.status().last_synced_msg == 11
+}
+
+test "live updates deduplicate, reject out of order and resync on gaps" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(10, 42, true), 100)
+
+    let first = engine.on_live_update(live(scope, 11, "h11"), 101)
+    let b1 = first_apply(first) ?? ApplyBatch {}
+    assert b1.kind is .Live
+    assert b1.entries.len() == 1
+    assert engine.status().last_synced_msg == 10
+    let after = engine.on_apply_result(ack_for(b1), 102)
+    assert has_persist(after)
+    assert engine.status().last_synced_msg == 11
+    assert engine.phase() is .Idle
+
+    let duplicate = engine.on_live_update(live(scope, 11, "h11"), 103)
+    assert has_reject(duplicate, .Duplicate)
+    assert apply_count(duplicate) == 0
+
+    let out_of_order = engine.on_live_update(live(scope, 9, "h9"), 104)
+    assert has_reject(out_of_order, .OutOfOrder) || has_reject(out_of_order, .Duplicate)
+
+    let edited = engine.on_live_update(live(scope, 11, "edited"), 105)
+    assert has_tamper(edited)
+    assert has_reject(edited, .Duplicate)
+    assert engine.tamper_evidence().len() == 1
+    assert engine.tamper_evidence()[0].existing_hash == "h11"
+    assert engine.status().last_synced_msg == 11
+
+    let ordered = engine.on_live_update(live(scope, 12, "h12"), 106)
+    let b2 = first_apply(ordered) ?? ApplyBatch {}
+    engine.on_apply_result(ack_for(b2), 107)
+    assert engine.status().last_synced_msg == 12
+
+    let gap = engine.on_live_update(live(scope, 15, "h15"), 108)
+    assert has_reject(gap, .Gap)
+    assert (first_fetch(gap) ?? FetchRequest {}).kind is .Difference
+    assert engine.phase() is .Difference
+
+    let wrong_scope = engine.on_live_update(live(scope_b(), 13, "h13"), 109)
+    assert has_reject(wrong_scope, .StaleScope)
+}
+
+test "a drive switch never applies the old drive's page or apply result" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(10, 42, true), 100)
+    engine.begin_sync(100)
+    let page = difference_page(scope, 42, 47, [entry(11, "h11")], true)
+    let effects = engine.on_difference_page(page, 101)
+    let old_batch = first_apply(effects) ?? ApplyBatch {}
+    assert old_batch.batch_id > 0
+
+    engine.bind_scope(scope_b(), shared_drive(), 102)
+    assert engine.scope() == scope_b()
+    assert engine.status().drive_id == 8
+    let old_ack = engine.on_apply_result(ack_for(old_batch), 103)
+    assert apply_count(old_ack) == 0
+    assert engine.status().last_synced_msg == 0
+
+    let old_page = engine.on_difference_page(difference_page(scope, 42, 47, [entry(11, "h11")], true), 104)
+    assert has_reject(old_page, .StaleScope)
+    let old_history = engine.on_history_page(history_page(1, scope, [entry(1, "h1")]), 105)
+    assert has_reject(old_history, .StaleScope)
+}
+
+test "cancellation drops in-flight work without moving watermarks" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(10, 42, true), 100)
+    engine.begin_sync(100)
+    let page = difference_page(scope, 42, 47, [entry(11, "h11")], true)
+    let effects = engine.on_difference_page(page, 101)
+    let batch = first_apply(effects) ?? ApplyBatch {}
+    assert engine.status().pending_ops == 1
+
+    engine.cancel(102)
+    assert engine.status().last_synced_msg == 10
+    assert engine.status().pts == 42
+    assert engine.status().pending_ops == 0
+    assert engine.phase() is .Idle
+    assert engine.spool_len() == 0
+    let late = engine.on_apply_result(ack_for(batch), 103)
+    assert apply_count(late) == 0
+    assert engine.status().last_synced_msg == 10
+}
+
+test "transient fetch errors back off and non-retryable errors fail" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(0, 0, false), 100)
+    engine.begin_sync(100)
+    let wait1 = engine.on_fetch_error(tdrive.core.Error.Unavailable("rate limited"), 1000)
+    let first_wait = wait_delay(wait1)
+    assert first_wait == 500
+    assert engine.phase() is .WaitingRetry
+    assert engine.status().last_error == "rate limited"
+    assert fetch_count(engine.tick(1400)) == 0
+    assert fetch_count(engine.tick(1500)) == 1
+
+    let wait2 = engine.on_fetch_error(tdrive.core.Error.Timeout, 2000)
+    let second_wait = wait_delay(wait2)
+    assert second_wait == 1000
+    assert engine.status().last_error == "operation timed out"
+
+    let failed = engine.on_fetch_error(tdrive.core.Error.Forbidden("denied"), 3500)
+    assert fetch_count(failed) == 0
+    assert engine.phase() is .Failed
+    assert engine.status().last_error == "denied"
+}
+
+test "personal backfill completion is personal-drive only" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    engine.bind_scope(scope, personal_drive(0, 0, true), 100)
+    let effects = engine.complete_personal_backfill(101)
+    assert has_persist(effects)
+    assert engine.personal_backfill_done()
+    assert engine.complete_personal_backfill(102).len() == 0
+
+    let shared = SyncEngine.new()
+    shared.bind_scope(scope_b(), shared_drive(), 200)
+    assert shared.complete_personal_backfill(201).len() == 0
+    assert !shared.personal_backfill_done()
+}
+
+test "pending and completed status reports watermarks and pending ops" {
+    let engine = SyncEngine.new()
+    let scope = scope_a()
+    let drive = tdrive.core.Drive {
+        id: 7,
+        kind: .Personal,
+        last_synced_msg: 4,
+        pts: 9,
+        initial_sync_done: true,
+        personal_backfill_done: true,
+    }
+    engine.bind_scope(scope, drive, 100)
+    let state = engine.persist_state()
+    assert state.last_synced_msg == 4
+    assert state.pts == 9
+    assert state.initial_sync_done
+    assert state.personal_backfill_done
+
+    let started = engine.begin_sync(100)
+    let sid = (first_fetch(started) ?? FetchRequest {}).scan_id
+    assert sid > 0
+    let page = difference_page(scope, 9, 10, [entry(5, "h5")], true)
+    let effects = engine.on_difference_page(page, 101)
+    let batch = first_apply(effects) ?? ApplyBatch {}
+    let status = engine.status()
+    assert status.syncing
+    assert status.pending_ops == 1
+    assert status.last_synced_msg == 4
+    assert status.pts == 9
+    let done = engine.on_apply_result(ack_for(batch), 102)
+    assert has_persist(done)
+    let final_status = engine.status()
+    assert !final_status.syncing
+    assert final_status.pending_ops == 0
+    assert final_status.last_synced_msg == 5
+    assert final_status.pts == 10
+}

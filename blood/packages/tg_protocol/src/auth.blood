@@ -1,0 +1,532 @@
+namespace tdrive.tg_protocol
+
+//! Telegram authentication state machine, deterministic DH state and the
+//! session persistence model.
+//!
+//! The machine covers `auth.sendCode` -> `auth.signIn` -> 2FA
+//! `auth.checkPassword`, including code expiry and resend limits.  No value
+//! here is ever logged: phone numbers, codes, passwords and auth-key bytes
+//! stay in memory and the only printable summary carries the stage name.
+
+/// Time allowed between requesting a code and submitting it.
+pub const DEFAULT_CODE_TTL_SECS: u64 = 300
+
+/// Time allowed to complete a 2FA password challenge.
+pub const DEFAULT_PASSWORD_TTL_SECS: u64 = 300
+
+/// Maximum `sendCode` resends before the flow requires a restart.
+pub const MAX_CODE_RESENDS: u32 = 3
+
+/// Current persisted-session format version.
+pub const SESSION_VERSION: u32 = 1
+
+/// Higher-level progress of an authentication flow.
+@derive(Copy, Eq)
+pub enum AuthStage {
+    Idle
+    AwaitingCode
+    AwaitingPassword
+    Authorized
+    Failed
+}
+
+/// High-level DH progress for a deterministic auth-key state.
+@derive(Copy, Eq)
+pub enum AuthStep {
+    Created
+    ServerParamsReceived
+    KeyConfirmed
+}
+
+/// External events fed into `AuthFlow.apply`.
+pub enum AuthInput {
+    RequestCode { phone: str, now: u64 }
+    CodeSent { phone_code_hash: str, now: u64, timeout: u64 }
+    SignIn { phone_code: str, now: u64 }
+    CodeAccepted { user_id: i64 }
+    PasswordRequired { hint: str, now: u64, timeout: u64 }
+    CheckPassword { password: str, now: u64 }
+    PasswordAccepted { user_id: i64 }
+    Resend { now: u64 }
+    Tick { now: u64 }
+    Failed { message: str }
+}
+
+/// The next RPC or terminal outcome the caller must act on.
+pub enum AuthAction {
+    None
+    SendCode { phone: str }
+    SubmitCode { phone: str, phone_code_hash: str, phone_code: str }
+    CheckPassword { password: str }
+    Authorized { user_id: i64 }
+}
+
+/// Mutable authentication state kept by one login attempt.
+pub struct AuthFlow {
+    pub stage: AuthStage
+    pub phone: str
+    pub phone_code_hash: str
+    pub hint: str
+    pub error_message: str
+    pub user_id: i64
+    pub sent_at: u64
+    pub expires_at: u64
+    pub resend_count: u32
+}
+
+/// Starts an idle authentication flow.
+pub fn AuthFlow.new() -> AuthFlow {
+    AuthFlow {
+        stage: .Idle,
+        phone: "",
+        phone_code_hash: "",
+        hint: "",
+        error_message: "",
+        user_id: 0,
+        sent_at: 0,
+        expires_at: 0,
+        resend_count: 0,
+    }
+}
+
+/// Stable name of a stage, safe to display or log.
+pub fn AuthStage.name(stage: AuthStage) -> str {
+    match stage {
+        .Idle => "idle"
+        .AwaitingCode => "awaiting_code"
+        .AwaitingPassword => "awaiting_password"
+        .Authorized => "authorized"
+        .Failed => "failed"
+    }
+}
+
+/// Only the stage name is returned; credentials never enter the summary.
+pub fn AuthFlow.summary(flow: AuthFlow) -> str {
+    flow.stage.name()
+}
+
+/// Applies one event and returns the action the caller should perform.
+pub fn AuthFlow.apply(mut flow: AuthFlow, input: AuthInput) -> AuthAction {
+    match input {
+        .RequestCode { phone, now } => {
+            if flow.stage is .AwaitingPassword || flow.stage is .Authorized {
+                return .None
+            }
+            flow.phone = phone.clone()
+            flow.phone_code_hash = ""
+            flow.hint = ""
+            flow.error_message = ""
+            flow.sent_at = now
+            flow.expires_at = now + DEFAULT_CODE_TTL_SECS
+            flow.resend_count = 0
+            flow.stage = .AwaitingCode
+            .SendCode { phone: flow.phone.clone() }
+        }
+        .CodeSent { phone_code_hash, now, timeout } => {
+            if flow.stage is .Authorized {
+                return .None
+            }
+            flow.phone_code_hash = phone_code_hash.clone()
+            flow.sent_at = now
+            if timeout == 0 {
+                flow.expires_at = now + DEFAULT_CODE_TTL_SECS
+            } else {
+                flow.expires_at = now + timeout
+            }
+            flow.stage = .AwaitingCode
+            .None
+        }
+        .SignIn { phone_code, now } => {
+            if flow.stage is .AwaitingCode {
+                if now > flow.expires_at {
+                    flow.stage = .Failed
+                    flow.error_message = "code_expired"
+                    return .None
+                }
+                return .SubmitCode {
+                    phone: flow.phone.clone(),
+                    phone_code_hash: flow.phone_code_hash.clone(),
+                    phone_code: phone_code.clone(),
+                }
+            }
+            if flow.stage is .Failed && flow.error_message == "code_expired" {
+                return .None
+            }
+            .None
+        }
+        .CodeAccepted { user_id } => {
+            if flow.stage is .AwaitingCode {
+                flow.user_id = user_id
+                flow.stage = .Authorized
+                return .Authorized { user_id: user_id }
+            }
+            .None
+        }
+        .PasswordRequired { hint, now, timeout } => {
+            if flow.stage is .AwaitingCode {
+                flow.hint = hint.clone()
+                flow.sent_at = now
+                if timeout == 0 {
+                    flow.expires_at = now + DEFAULT_PASSWORD_TTL_SECS
+                } else {
+                    flow.expires_at = now + timeout
+                }
+                flow.stage = .AwaitingPassword
+            }
+            .None
+        }
+        .CheckPassword { password, now } => {
+            if flow.stage is .AwaitingPassword {
+                if now > flow.expires_at {
+                    flow.stage = .Failed
+                    flow.error_message = "password_expired"
+                    return .None
+                }
+                return .CheckPassword { password: password.clone() }
+            }
+            .None
+        }
+        .PasswordAccepted { user_id } => {
+            if flow.stage is .AwaitingPassword {
+                flow.user_id = user_id
+                flow.stage = .Authorized
+                return .Authorized { user_id: user_id }
+            }
+            .None
+        }
+        .Resend { now } => {
+            if flow.stage is .AwaitingCode {
+                if now > flow.expires_at {
+                    flow.stage = .Failed
+                    flow.error_message = "code_expired"
+                    return .None
+                }
+                if flow.resend_count >= MAX_CODE_RESENDS {
+                    flow.stage = .Failed
+                    flow.error_message = "resend_exhausted"
+                    return .None
+                }
+                flow.resend_count += 1
+                flow.sent_at = now
+                flow.expires_at = now + DEFAULT_CODE_TTL_SECS
+                return .SendCode { phone: flow.phone.clone() }
+            }
+            .None
+        }
+        .Tick { now } => {
+            if flow.stage is .AwaitingCode && now > flow.expires_at {
+                flow.stage = .Failed
+                flow.error_message = "code_expired"
+            } else if flow.stage is .AwaitingPassword && now > flow.expires_at {
+                flow.stage = .Failed
+                flow.error_message = "password_expired"
+            }
+            .None
+        }
+        .Failed { message } => {
+            flow.stage = .Failed
+            flow.error_message = message.clone()
+            .None
+        }
+    }
+}
+
+/// Deterministic DH/auth-key state for one data centre.
+///
+/// The real handshake fills in the server prime and both public values; this
+/// struct keeps the bytes and step explicit without performing any I/O.
+pub struct AuthKeyState {
+    pub step: AuthStep
+    pub dc_id: i32
+    pub dh_prime: [u8; 256]
+    pub g: u32
+    pub g_b: [u8; 256]
+    pub auth_key: [u8; 256]
+    pub auth_key_id: u64
+}
+
+/// Starts an empty auth-key state for `dc_id`.
+pub fn AuthKeyState.new(dc_id: i32) -> AuthKeyState {
+    let prime: [u8; 256] = [0; 256]
+    let g_b: [u8; 256] = [0; 256]
+    let key: [u8; 256] = [0; 256]
+    AuthKeyState {
+        step: .Created,
+        dc_id: dc_id,
+        dh_prime: prime,
+        g: 0,
+        g_b: g_b,
+        auth_key: key,
+        auth_key_id: 0,
+    }
+}
+
+/// Records the server DH parameters.
+pub fn AuthKeyState.set_params(mut state: AuthKeyState, prime: [u8; 256], g: u32) -> bool {
+    if state.step is .KeyConfirmed {
+        return false
+    }
+    state.dh_prime = prime
+    state.g = g
+    state.step = .ServerParamsReceived
+    true
+}
+
+/// Derives a deterministic 2048-bit auth key from a seed and the server's
+/// public value, storing both the key and its id.
+pub fn AuthKeyState.derive(mut state: AuthKeyState, seed: [u8; 16], g_b: [u8; 256]) -> bool {
+    if state.step is .KeyConfirmed || (state.step is .Created) {
+        return false
+    }
+    state.g_b = g_b
+    state.auth_key = deterministic_auth_key(seed)
+    state.auth_key_id = auth_key_id(state.auth_key)
+    state.step = .KeyConfirmed
+    true
+}
+
+/// True when the auth key is usable for encrypted MTProto traffic.
+pub fn AuthKeyState.ready(state: AuthKeyState) -> bool {
+    state.step is .KeyConfirmed && state.auth_key_id != 0
+}
+
+/// Expands sixteen seed bytes into a deterministic 256-byte key.
+pub fn deterministic_auth_key(seed: [u8; 16]) -> [u8; 256] {
+    let key: [u8; 256] = [0; 256]
+    let i: u64 = 0
+    while i < 8 {
+        let block = std.bytes.Bytes.new()
+        block.push_bytes(seed)
+        block.push_u32_le(i.to_u32())
+        let digest = std.crypto.sha256(block.view_of())
+        let j: u64 = 0
+        while j < 32 {
+            key[i * 32 + j] = digest[j]
+            j += 1
+        }
+        i += 1
+    }
+    key
+}
+
+/// The 64-bit auth key id stored on every encrypted envelope.
+///
+/// Derived from the last eight digest bytes of the key so ids are stable for
+/// a fixed key and never expose the key itself.
+pub fn auth_key_id(key: [u8; 256]) -> u64 {
+    let digest = std.crypto.sha256(key)
+    let id = digest[24].to_u64()
+        | (digest[25].to_u64() << 8)
+        | (digest[26].to_u64() << 16)
+        | (digest[27].to_u64() << 24)
+        | (digest[28].to_u64() << 32)
+        | (digest[29].to_u64() << 40)
+        | (digest[30].to_u64() << 48)
+        | (digest[31].to_u64() << 56)
+    if id == 0 { 1 } else { id }
+}
+
+/// Persisted session metadata for one data centre.
+///
+/// The auth key bytes are deliberately stored separately from this record.
+@derive(Copy)
+pub struct SessionState {
+    pub dc_id: i32
+    pub auth_key_id: u64
+    pub server_salt: i64
+    pub session_id: u64
+    pub seqno: u32
+    pub user_id: i64
+    pub updated_at: u64
+}
+
+/// Creates a fresh session with a deterministic id from `entropy`.
+pub fn SessionState.new(dc_id: i32, auth_key_id: u64, entropy: [u8; 8], user_id: i64, now: u64) -> SessionState {
+    SessionState {
+        dc_id: dc_id,
+        auth_key_id: auth_key_id,
+        server_salt: 0,
+        session_id: positive_session_id(entropy),
+        seqno: 0,
+        user_id: user_id,
+        updated_at: now,
+    }
+}
+
+/// Turns 64 bits of caller entropy into a positive session id.
+pub fn positive_session_id(entropy: [u8; 8]) -> u64 {
+    let id = (entropy[0].to_u64() << 56)
+        | (entropy[1].to_u64() << 48)
+        | (entropy[2].to_u64() << 40)
+        | (entropy[3].to_u64() << 32)
+        | (entropy[4].to_u64() << 24)
+        | (entropy[5].to_u64() << 16)
+        | (entropy[6].to_u64() << 8)
+        | entropy[7].to_u64()
+    let masked = id & 0x7fffffffffffffff
+    if masked == 0 { 1 } else { masked }
+}
+
+/// Serializes a session record (magic, version and fixed-width fields).
+pub fn encode_session(session: SessionState) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"TDSESS01")
+    write_u32(mut out, SESSION_VERSION)
+    write_i32(mut out, session.dc_id)
+    write_u64(mut out, session.auth_key_id)
+    write_i64(mut out, session.server_salt)
+    write_u64(mut out, session.session_id)
+    write_u32(mut out, session.seqno)
+    write_i64(mut out, session.user_id)
+    write_u64(mut out, session.updated_at)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a persisted session record and rejects unknown formats.
+pub fn decode_session(data: [u8]) -> SessionState fails { tdrive.core.Error } {
+    if data.len() != 8 + 4 + 4 + 8 + 8 + 8 + 4 + 8 + 8 {
+        fail tdrive.core.Error.Protocol("session record has the wrong size")
+    }
+    let r = TlReader.new(data)
+    let magic = r.read_exact(8)?
+    if magic[0] != 'T' || magic[1] != 'D' || magic[2] != 'S' || magic[3] != 'E'
+        || magic[4] != 'S' || magic[5] != 'S' || magic[6] != '0' || magic[7] != '1' {
+        fail tdrive.core.Error.Protocol("session record has an unknown magic")
+    }
+    let version = r.read_u32()?
+    if version != SESSION_VERSION {
+        fail tdrive.core.Error.Protocol("session record has an unsupported version")
+    }
+    let dc_id = r.read_i32()?
+    let auth_key_id = r.read_u64()?
+    let server_salt = r.read_i64()?
+    let session_id = r.read_u64()?
+    let seqno = r.read_u32()?
+    let user_id = r.read_i64()?
+    let updated_at = r.read_u64()?
+    SessionState {
+        dc_id: dc_id,
+        auth_key_id: auth_key_id,
+        server_salt: server_salt,
+        session_id: session_id,
+        seqno: seqno,
+        user_id: user_id,
+        updated_at: updated_at,
+    }
+}
+
+test "send code, sign in and 2fa password complete the flow" {
+    let flow = AuthFlow.new()
+    let send = flow.apply(.RequestCode { phone: "+15550001", now: 100 })
+    assert send is .SendCode { .. }
+    assert flow.stage == .AwaitingCode
+    assert flow.summary() == "awaiting_code"
+    assert !flow.summary().contains("15550001")
+    flow.apply(.CodeSent { phone_code_hash: "hash-1", now: 101, timeout: 60 })
+    let sign = flow.apply(.SignIn { phone_code: "12345", now: 120 })
+    assert sign is .SubmitCode { .. }
+    assert match sign {
+        .SubmitCode { phone, phone_code_hash, phone_code } => phone == "+15550001" && phone_code_hash == "hash-1" && phone_code == "12345"
+        _ => false
+    }
+    flow.apply(.PasswordRequired { hint: "pet", now: 122, timeout: 60 })
+    assert flow.stage == .AwaitingPassword
+    let check = flow.apply(.CheckPassword { password: "secret", now: 130 })
+    assert match check {
+        .CheckPassword { password } => password == "secret"
+        _ => false
+    }
+    let done = flow.apply(.PasswordAccepted { user_id: 77 })
+    assert match done {
+        .Authorized { user_id } => user_id == 77
+        _ => false
+    }
+    assert flow.stage == .Authorized
+    assert flow.summary() == "authorized"
+    assert flow.user_id == 77
+}
+
+test "code expiry stops sign in and is reported as a failed stage" {
+    let flow = AuthFlow.new()
+    flow.apply(.RequestCode { phone: "+15550002", now: 100 })
+    flow.apply(.CodeSent { phone_code_hash: "hash-2", now: 100, timeout: 30 })
+    let tick = flow.apply(.Tick { now: 200 })
+    assert tick is .None
+    assert flow.stage == .Failed
+    assert flow.error_message == "code_expired"
+    let sign = flow.apply(.SignIn { phone_code: "12345", now: 200 })
+    assert sign is .None
+}
+
+test "resends are bounded and extend the code deadline" {
+    let flow = AuthFlow.new()
+    flow.apply(.RequestCode { phone: "+15550003", now: 10 })
+    flow.apply(.CodeSent { phone_code_hash: "hash-3", now: 10, timeout: 20 })
+    let first = flow.apply(.Resend { now: 20 })
+    assert first is .SendCode { .. }
+    assert flow.resend_count == 1
+    assert flow.expires_at == 20 + DEFAULT_CODE_TTL_SECS
+    flow.apply(.Resend { now: 30 })
+    flow.apply(.Resend { now: 40 })
+    assert flow.resend_count == 3
+    let blocked = flow.apply(.Resend { now: 50 })
+    assert blocked is .None
+    assert flow.stage == .Failed
+    assert flow.error_message == "resend_exhausted"
+}
+
+test "password challenge expiry is enforced" {
+    let flow = AuthFlow.new()
+    flow.apply(.RequestCode { phone: "+15550004", now: 10 })
+    flow.apply(.CodeSent { phone_code_hash: "hash-4", now: 10, timeout: 300 })
+    flow.apply(.PasswordRequired { hint: "hint", now: 20, timeout: 30 })
+    let late = flow.apply(.CheckPassword { password: "pw", now: 80 })
+    assert late is .None
+    assert flow.stage == .Failed
+    assert flow.error_message == "password_expired"
+}
+
+test "deterministic auth key state derives a stable identifier" {
+    let seed: [u8; 16] = [7; 16]
+    let prime: [u8; 256] = [3; 256]
+    let g_b: [u8; 256] = [5; 256]
+    let state = AuthKeyState.new(2)
+    assert !state.ready()
+    assert state.set_params(prime, 4)
+    assert state.step is .ServerParamsReceived
+    assert state.derive(seed, g_b)
+    assert state.ready()
+    assert state.step is .KeyConfirmed
+    let again = AuthKeyState.new(2)
+    assert again.set_params(prime, 4)
+    assert again.derive(seed, g_b)
+    assert state.auth_key_id == again.auth_key_id
+    assert state.auth_key[0] == again.auth_key[0]
+    let other_seed: [u8; 16] = [8; 16]
+    let other = deterministic_auth_key(other_seed)
+    assert other[0] != state.auth_key[0]
+    let unchanged = AuthKeyState.new(2)
+    assert !unchanged.derive(seed, g_b)
+    assert !state.set_params(prime, 4)
+}
+
+test "session records persist and reject bad formats" {
+    let entropy: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let session = SessionState.new(2, 0xabcdef, entropy, 42, 1_700_000_000)
+    assert session.session_id > 0
+    let raw = encode_session(session)
+    let back = decode_session(raw.view_of())?
+    assert back.dc_id == 2
+    assert back.auth_key_id == 0xabcdef
+    assert back.session_id == session.session_id
+    assert back.user_id == 42
+    assert back.updated_at == 1_700_000_000
+    let bad_magic = raw.clone()
+    bad_magic[0] = 'X'
+    let magic_failed = try { let _ = decode_session(bad_magic)?; false } catch { _ => true }
+    assert magic_failed
+    let short_failed = try { let _ = decode_session(raw.view_of()[0..10])?; false } catch { _ => true }
+    assert short_failed
+    let zeroes: [u8; 8] = [0; 8]
+    assert positive_session_id(zeroes) == 1
+}

@@ -1,0 +1,271 @@
+//! Shared-drive membership roles, permissions and drive-switch scope safety.
+
+namespace tdrive.shared
+
+/// Member roles in a shared drive. A personal drive always uses `Manager`
+/// implicitly; only shared drives carry an explicit membership role.
+@derive(Copy, Eq)
+pub enum Role {
+    Viewer
+    Writer
+    Manager
+}
+
+pub fn Role.name(r: Role) -> str {
+    match r {
+        .Viewer => "read"
+        .Writer => "write"
+        .Manager => "manage"
+    }
+}
+
+pub fn parse_role(value: str) -> Option<Role> {
+    if value == "read" || value == "viewer" {
+        return .Some(.Viewer)
+    }
+    if value == "write" || value == "writer" {
+        return .Some(.Writer)
+    }
+    if value == "manage" || value == "manager" || value == "admin" {
+        return .Some(.Manager)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Permission {
+    Read
+    Write
+    Manage
+    Copy
+}
+
+pub fn Permission.name(p: Permission) -> str {
+    match p {
+        .Read => "read"
+        .Write => "write"
+        .Manage => "manage"
+        .Copy => "copy"
+    }
+}
+
+pub fn Role.allows(r: Role, p: Permission) -> bool {
+    match p {
+        .Read | .Copy => true,
+        .Write => match r {
+            .Viewer => false,
+            .Writer | .Manager => true,
+        },
+        .Manage => match r {
+            .Manager => true,
+            .Viewer | .Writer => false,
+        },
+    }
+}
+
+/// A member's view of one shared drive. The drive and account are pinned so a
+/// membership snapshot cannot authorise an operation after a drive switch.
+pub struct Membership {
+    pub drive_id: i64 = 0
+    pub account_id: i64 = 0
+    pub role: Role = .Viewer
+    pub joined_at: i64 = 0
+    pub protected: bool = false
+    pub restricted: bool = false
+}
+
+pub fn Membership.valid(m: Membership) -> bool {
+    m.drive_id > 0 && m.account_id > 0
+}
+
+pub fn Membership.allows(m: Membership, p: Permission) -> bool {
+    m.valid() && !m.protected && !m.restricted && m.role.allows(p)
+}
+
+pub fn Membership.can_read(m: Membership) -> bool {
+    m.allows(.Read)
+}
+
+pub fn Membership.can_write(m: Membership) -> bool {
+    m.allows(.Write)
+}
+
+pub fn Membership.can_manage(m: Membership) -> bool {
+    m.allows(.Manage)
+}
+
+pub fn Membership.can_copy(m: Membership) -> bool {
+    m.allows(.Copy)
+}
+
+/// The currently browsed account, drive and epoch.
+pub struct DriveScope {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub epoch: u64 = 0
+}
+
+pub fn DriveScope.valid(s: DriveScope) -> bool {
+    s.account_id > 0 && s.drive_id > 0
+}
+
+/// The scope an in-flight operation was started under. Callers persist these
+/// three values with the operation so a drive or account switch is detectable.
+@derive(Copy, Eq)
+pub struct OperationScope {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub epoch: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ScopeError {
+    InvalidScope
+    AccountMismatch
+    DriveMismatch
+    StaleEpoch
+}
+
+pub fn ScopeError.code(e: ScopeError) -> str {
+    match e {
+        .InvalidScope => "invalid_scope"
+        .AccountMismatch => "account_mismatch"
+        .DriveMismatch => "drive_mismatch"
+        .StaleEpoch => "stale_scope",
+    }
+}
+
+pub fn DriveScope.begin(s: DriveScope) -> Result<OperationScope, ScopeError> {
+    if !s.valid() {
+        return .Err(.InvalidScope)
+    }
+    .Ok(OperationScope {
+        account_id: s.account_id,
+        drive_id: s.drive_id,
+        epoch: s.epoch,
+    })
+}
+
+pub fn OperationScope.pinned(s: OperationScope) -> bool {
+    s.account_id > 0 && s.drive_id > 0
+}
+
+pub fn OperationScope.describe(s: OperationScope) -> str {
+    "account=${s.account_id} drive=${s.drive_id} epoch=${s.epoch}"
+}
+
+/// Accepts an operation only while the user is still on the account, drive and
+/// connection epoch it started under. A drive switch changes `drive_id` and
+/// advances `epoch`, so both an explicit switch and a reconnect invalidate it.
+pub fn check_scope(current: DriveScope, op: OperationScope) -> Result<(), ScopeError> {
+    if !current.valid() || !op.pinned() {
+        return .Err(.InvalidScope)
+    }
+    if op.account_id != current.account_id {
+        return .Err(.AccountMismatch)
+    }
+    if op.drive_id != current.drive_id {
+        return .Err(.DriveMismatch)
+    }
+    if op.epoch != current.epoch {
+        return .Err(.StaleEpoch)
+    }
+    .Ok(())
+}
+
+pub fn DriveScope.switch_to(s: DriveScope, drive_id: i64) -> DriveScope {
+    DriveScope {
+        account_id: s.account_id,
+        drive_id: drive_id,
+        epoch: s.epoch + 1,
+    }
+}
+
+pub fn DriveScope.reconnect(s: DriveScope) -> DriveScope {
+    DriveScope {
+        account_id: s.account_id,
+        drive_id: s.drive_id,
+        epoch: s.epoch + 1,
+    }
+}
+
+/// Captures an operation's drive/account identity from the domain operation.
+pub fn operation_scope(op: tdrive.core.Operation, account_id: i64, epoch: u64) -> OperationScope {
+    OperationScope {
+        account_id: account_id,
+        drive_id: op.channel_id,
+        epoch: epoch,
+    }
+}
+
+pub fn check_operation_scope(
+    current: DriveScope,
+    op: tdrive.core.Operation,
+    account_id: i64,
+) -> Result<(), ScopeError> {
+    let scoped = OperationScope {
+        account_id: account_id,
+        drive_id: op.channel_id,
+        epoch: current.epoch,
+    }
+    check_scope(current, scoped)
+}
+
+test "role names, parsing and permission matrix" {
+    assert Role.Viewer.name() == "read"
+    assert Role.Writer.name() == "write"
+    assert Role.Manager.name() == "manage"
+    assert parse_role("read") is .Some(.Viewer)
+    assert parse_role("writer") is .Some(.Writer)
+    assert parse_role("admin") is .Some(.Manager)
+    assert parse_role("owner") is .None
+
+    assert Role.Viewer.allows(.Read)
+    assert Role.Viewer.allows(.Copy)
+    assert !Role.Viewer.allows(.Write)
+    assert !Role.Viewer.allows(.Manage)
+    assert Role.Writer.allows(.Write)
+    assert !Role.Writer.allows(.Manage)
+    assert Role.Manager.allows(.Manage)
+}
+
+test "membership denies protected, restricted and invalid snapshots" {
+    let member = Membership { drive_id: 10, account_id: 7, role: .Writer }
+    assert member.valid()
+    assert member.can_read()
+    assert member.can_write()
+    assert member.can_copy()
+    assert !member.can_manage()
+    let protected_member = Membership { drive_id: 10, account_id: 7, role: .Manager, protected: true }
+    assert !protected_member.can_read()
+    assert !protected_member.can_manage()
+    let invalid = Membership { drive_id: 0, account_id: 7, role: .Manager }
+    assert !invalid.can_manage()
+}
+
+test "operation scope rejects stale drive and epoch" {
+    let scope = DriveScope { account_id: 7, drive_id: 10, epoch: 3 }
+    let started = scope.begin()?
+    assert check_scope(scope, started) is .Ok
+    assert operation_scope(tdrive.core.Operation { channel_id: 10 }, 7, 3) == started
+
+    let switched = scope.switch_to(11)
+    assert switched.epoch == 4
+    assert check_scope(switched, started) is .Err(.DriveMismatch)
+    let reconnected = scope.reconnect()
+    assert check_scope(reconnected, started) is .Err(.StaleEpoch)
+    let other_account = DriveScope { account_id: 8, drive_id: 10, epoch: 3 }
+    assert check_scope(other_account, started) is .Err(.AccountMismatch)
+    assert check_scope(DriveScope {}, started) is .Err(.InvalidScope)
+    assert DriveScope {}.begin() is .Err(.InvalidScope)
+    assert started.describe() == "account=7 drive=10 epoch=3"
+}
+
+test "operation carries its channel into scope checks" {
+    let scope = DriveScope { account_id: 7, drive_id: 10, epoch: 1 }
+    let op = tdrive.core.Operation { channel_id: 10 }
+    assert check_operation_scope(scope, op, 7) is .Ok
+    let other = tdrive.core.Operation { channel_id: 12 }
+    assert check_operation_scope(scope, other, 7) is .Err(.DriveMismatch)
+    assert check_operation_scope(scope, op, 8) is .Err(.AccountMismatch)
+}

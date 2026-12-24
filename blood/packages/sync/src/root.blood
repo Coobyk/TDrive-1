@@ -1,0 +1,3 @@
+namespace tdrive.sync
+
+pub fn package_ready() -> bool { true }

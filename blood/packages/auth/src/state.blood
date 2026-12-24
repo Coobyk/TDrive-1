@@ -1,0 +1,648 @@
+//! Account onboarding state machine, credential validation and safe summaries.
+//!
+//! The machine never stores or logs the raw API hash, login code or 2FA
+//! password. It keeps only SHA-256 digests so a persisted credential store or
+//! event stream cannot reveal the secrets it was given.
+
+namespace tdrive.auth
+
+pub const MAX_CODE_ATTEMPTS: u32 = 5
+pub const MAX_PASSWORD_ATTEMPTS: u32 = 5
+pub const CODE_TTL_SECONDS: i64 = 300
+pub const CODE_RESEND_COOLDOWN_SECONDS: i64 = 30
+pub const API_HASH_LENGTH: u64 = 32
+
+@derive(Eq)
+pub enum AuthError {
+    InvalidCredentials(str)
+    InvalidInput(str)
+    InvalidState(str)
+    InvalidPhone
+    CodeExpired
+    WrongCode { remaining: u32 }
+    TooManyAttempts
+    PasswordMismatch { remaining: u32 }
+    TooManyPasswordAttempts
+    PasswordRequired
+    ResendTooSoon { remaining_seconds: i64 }
+    BackendNotReady
+    NotPersonalDrive
+    PasswordAlreadySet
+    PasswordNotSet
+    WrongPassword
+    WeakPassword(str)
+    BiometricUnavailable(str)
+    BiometricNotEnrolled
+    BiometricInvalidated
+    BiometricCancelled
+    InvalidSelection
+    CandidateMissing
+    AccountMismatch
+    Unavailable(str)
+}
+
+pub fn error_code(e: AuthError) -> str {
+    match e {
+        .InvalidCredentials(_) => "invalid_credentials"
+        .InvalidInput(_) => "invalid_input"
+        .InvalidState(_) => "invalid_state"
+        .InvalidPhone => "invalid_phone"
+        .CodeExpired => "code_expired"
+        .WrongCode(_) => "wrong_code"
+        .TooManyAttempts => "too_many_attempts"
+        .PasswordMismatch(_) => "wrong_password"
+        .TooManyPasswordAttempts => "too_many_password_attempts"
+        .PasswordRequired => "password_required"
+        .ResendTooSoon(_) => "resend_too_soon"
+        .BackendNotReady => "backend_not_ready"
+        .NotPersonalDrive => "not_personal_drive"
+        .PasswordAlreadySet => "password_already_set"
+        .PasswordNotSet => "password_not_set"
+        .WrongPassword => "wrong_password"
+        .WeakPassword(_) => "weak_password"
+        .BiometricUnavailable(_) => "biometric_unavailable"
+        .BiometricNotEnrolled => "biometric_not_enrolled"
+        .BiometricInvalidated => "biometric_invalidated"
+        .BiometricCancelled => "biometric_cancelled"
+        .InvalidSelection => "invalid_selection"
+        .CandidateMissing => "candidate_missing"
+        .AccountMismatch => "account_mismatch"
+        .Unavailable(_) => "backend_unavailable"
+    }
+}
+
+pub fn message(e: AuthError) -> str {
+    match e {
+        .InvalidCredentials(m) => m.clone()
+        .InvalidInput(m) => m.clone()
+        .InvalidState(m) => m.clone()
+        .InvalidPhone => "enter a valid phone number"
+        .CodeExpired => "the login code expired; request a new one"
+        .WrongCode { remaining } => "the login code was rejected; $remaining attempt(s) remain"
+        .TooManyAttempts => "too many invalid login codes; start over"
+        .PasswordMismatch { remaining } => "the password was rejected; $remaining attempt(s) remain"
+        .TooManyPasswordAttempts => "too many invalid passwords; start over"
+        .PasswordRequired => "a 2FA password is required"
+        .ResendTooSoon { remaining_seconds } => "wait $remaining_seconds second(s) before requesting another code"
+        .BackendNotReady => "backend is not ready yet"
+        .NotPersonalDrive => "encryption is only available on the personal drive"
+        .PasswordAlreadySet => "an encryption password is already set"
+        .PasswordNotSet => "encryption password is not set"
+        .WrongPassword => "wrong password or tampered key material"
+        .WeakPassword(m) => m.clone()
+        .BiometricUnavailable(m) => m.clone()
+        .BiometricNotEnrolled => "biometric unlock is not enabled on this device"
+        .BiometricInvalidated => "biometric enrollment is no longer valid; use your password"
+        .BiometricCancelled => "biometric authentication was canceled"
+        .InvalidSelection => "invalid channel selection"
+        .CandidateMissing => "the selected channel is no longer available"
+        .AccountMismatch => "the operation belongs to a different account"
+        .Unavailable(m) => m.clone()
+    }
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    tdrive.core.hex_encode(digest)
+}
+
+pub fn is_valid_api_hash(hash: str) -> bool {
+    if hash.len() != API_HASH_LENGTH {
+        return false
+    }
+    let i: u64 = 0
+    while i < hash.len() {
+        let b = hash.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_lower = b >= 'a' && b <= 'f'
+        let is_upper = b >= 'A' && b <= 'F'
+        if !is_digit && !is_lower && !is_upper {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_credentials(credentials: tdrive.core.Credentials) -> Result<(), AuthError> {
+    if credentials.api_id <= 0 {
+        return .Err(AuthError.InvalidCredentials("api id must be a non-zero positive integer"))
+    }
+    if !is_valid_api_hash(credentials.api_hash) {
+        return .Err(AuthError.InvalidCredentials("api hash must be 32 hexadecimal characters"))
+    }
+    .Ok(())
+}
+
+pub fn validate_phone(phone: str) -> bool {
+    let trimmed = phone.trim()
+    if trimmed.len() < 7 || trimmed.len() > 32 {
+        return false
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if i == 0 && b == '+' {
+            if trimmed.len() < 8 {
+                return false
+            }
+        } else if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub struct CredentialView {
+    pub api_id: i32 = 0
+    pub phone: str = ""
+    pub hash_configured: bool = false
+}
+
+pub struct CredentialStore {
+    pub api_id: i32 = 0
+    pub phone: str = ""
+    pub hash_digest: str = ""
+    pub configured: bool = false
+    pub generation: u64 = 0
+}
+
+pub fn credential_view(store: CredentialStore) -> CredentialView {
+    CredentialView {
+        api_id: store.api_id,
+        phone: store.phone.clone(),
+        hash_configured: store.configured && !store.hash_digest.is_empty(),
+    }
+}
+
+pub fn save_credentials(mut store: CredentialStore, credentials: tdrive.core.Credentials) -> Result<CredentialView, AuthError> {
+    let _ = validate_credentials(credentials)?
+    store.api_id = credentials.api_id
+    store.phone = credentials.phone.trim()
+    store.hash_digest = sha256_hex(credentials.api_hash)
+    store.configured = true
+    store.generation += 1
+    .Ok(credential_view(store))
+}
+
+pub fn stored_credentials_valid(store: CredentialStore) -> bool {
+    if !store.configured || store.api_id <= 0 {
+        return false
+    }
+    is_valid_api_hash(store.hash_digest)
+}
+
+pub fn verify_stored_api_hash(store: CredentialStore, hash: str) -> bool {
+    if !store.configured || !is_valid_api_hash(hash) {
+        return false
+    }
+    sha256_hex(hash) == store.hash_digest
+}
+
+pub fn clear_credentials(mut store: CredentialStore) {
+    store.api_id = 0
+    store.phone = ""
+    store.hash_digest = ""
+    store.configured = false
+    store.generation += 1
+}
+
+pub fn mask_phone(phone: str) -> str {
+    let trimmed = phone.trim()
+    if trimmed.len() <= 4 {
+        return "***"
+    }
+    let start = trimmed.len() - 4
+    let tail: str = trimmed[start..].clone()
+    "***$tail"
+}
+
+pub fn redact_credentials(credentials: tdrive.core.Credentials) -> str {
+    "api_id=${credentials.api_id} hash=<redacted> phone=${mask_phone(credentials.phone)}"
+}
+
+@derive(Copy, Eq)
+pub enum AuthEvent {
+    CodeRequired
+    CodeInvalid
+    PasswordRequired
+    LoginSuccess
+    LoginError
+}
+
+pub fn event_name(event: AuthEvent) -> str {
+    match event {
+        .CodeRequired => "login-code-required"
+        .CodeInvalid => "login-code-invalid"
+        .PasswordRequired => "login-password-required"
+        .LoginSuccess => "login-success"
+        .LoginError => "login-error"
+    }
+}
+
+pub struct AuthMachine {
+    pub state: tdrive.core.AuthState = .Unconfigured
+    pub api_id: i32 = 0
+    pub api_hash_digest: str = ""
+    pub phone: str = ""
+    pub code_digest: str = ""
+    pub code_sent_at: i64 = 0
+    pub code_expires_at: i64 = 0
+    pub code_attempts: u32 = 0
+    pub code_resends: u32 = 0
+    pub password_digest: str = ""
+    pub password_attempts: u32 = 0
+    pub password_hint: str = ""
+    pub password_required: bool = false
+    pub signed_in_at: i64 = 0
+    pub user: tdrive.core.User = tdrive.core.User {}
+    pub error_code: str = ""
+}
+
+pub fn new_machine() -> AuthMachine {
+    AuthMachine {}
+}
+
+pub fn credentials_present(machine: AuthMachine) -> bool {
+    machine.api_id > 0 && !machine.api_hash_digest.is_empty()
+}
+
+pub fn start_with_credentials(mut machine: AuthMachine, credentials: tdrive.core.Credentials) -> Result<tdrive.core.AuthState, AuthError> {
+    if machine.state == .SignedIn {
+        return .Err(AuthError.InvalidState("sign out before changing credentials"))
+    }
+    match validate_credentials(credentials) {
+        .Ok(()) => {}
+        .Err(err) => {
+            machine.state = .Failed
+            machine.error_code = error_code(err)
+            return .Err(err)
+        }
+    }
+    machine.api_id = credentials.api_id
+    machine.api_hash_digest = sha256_hex(credentials.api_hash)
+    machine.phone = ""
+    machine.code_digest = ""
+    machine.code_attempts = 0
+    machine.code_resends = 0
+    machine.password_digest = ""
+    machine.password_attempts = 0
+    machine.password_hint = ""
+    machine.password_required = false
+    machine.error_code = ""
+    machine.state = .WaitingPhone
+    .Ok(.WaitingPhone)
+}
+
+pub fn start_from_store(mut machine: AuthMachine, store: CredentialStore) -> Result<tdrive.core.AuthState, AuthError> {
+    if !stored_credentials_valid(store) {
+        machine.state = .Failed
+        machine.error_code = "invalid_credentials"
+        return .Err(AuthError.InvalidCredentials("API credentials are not configured"))
+    }
+    machine.api_id = store.api_id
+    machine.api_hash_digest = store.hash_digest.clone()
+    machine.phone = store.phone.clone()
+    machine.error_code = ""
+    machine.code_digest = ""
+    machine.password_digest = ""
+    machine.password_required = false
+    machine.state = .WaitingPhone
+    .Ok(.WaitingPhone)
+}
+
+pub fn request_code(mut machine: AuthMachine, phone: str, delivered_code: str, now: i64) -> Result<tdrive.core.AuthState, AuthError> {
+    if machine.state != .WaitingPhone {
+        return .Err(AuthError.InvalidState("enter credentials before requesting a login code"))
+    }
+    if !validate_phone(phone) {
+        return .Err(AuthError.InvalidPhone)
+    }
+    if delivered_code.is_empty() {
+        return .Err(AuthError.InvalidInput("login code must not be empty"))
+    }
+    machine.phone = phone.trim()
+    machine.code_digest = sha256_hex(delivered_code)
+    machine.code_sent_at = now
+    machine.code_expires_at = now + CODE_TTL_SECONDS
+    machine.code_attempts = 0
+    machine.code_resends = 0
+    machine.password_digest = ""
+    machine.password_attempts = 0
+    machine.password_hint = ""
+    machine.password_required = false
+    machine.error_code = ""
+    machine.state = .WaitingCode
+    .Ok(.WaitingCode)
+}
+
+pub fn resend_code(mut machine: AuthMachine, delivered_code: str, now: i64) -> Result<tdrive.core.AuthState, AuthError> {
+    let expired_retry = machine.state == .Failed && machine.error_code == "code_expired"
+    if machine.state != .WaitingCode && !expired_retry {
+        return .Err(AuthError.InvalidState("no login code request is active"))
+    }
+    if machine.state == .WaitingCode {
+        let earliest = machine.code_sent_at + CODE_RESEND_COOLDOWN_SECONDS
+        if now < earliest {
+            return .Err(AuthError.ResendTooSoon { remaining_seconds: earliest - now })
+        }
+    }
+    if delivered_code.is_empty() {
+        return .Err(AuthError.InvalidInput("login code must not be empty"))
+    }
+    machine.code_digest = sha256_hex(delivered_code)
+    machine.code_sent_at = now
+    machine.code_expires_at = now + CODE_TTL_SECONDS
+    machine.code_attempts = 0
+    machine.code_resends += 1
+    machine.error_code = ""
+    machine.state = .WaitingCode
+    .Ok(.WaitingCode)
+}
+
+pub fn require_password(mut machine: AuthMachine, hint: str, delivered_password: str) -> Result<(), AuthError> {
+    if machine.state == .SignedIn {
+        return .Err(AuthError.InvalidState("already signed in"))
+    }
+    if delivered_password.is_empty() {
+        return .Err(AuthError.InvalidInput("2FA password must not be empty"))
+    }
+    machine.password_required = true
+    machine.password_digest = sha256_hex(delivered_password)
+    machine.password_hint = hint.trim()
+    machine.password_attempts = 0
+    .Ok(())
+}
+
+pub fn submit_code(mut machine: AuthMachine, code: str, now: i64) -> Result<tdrive.core.AuthState, AuthError> {
+    if machine.state != .WaitingCode {
+        return .Err(AuthError.InvalidState("not waiting for a login code"))
+    }
+    if now >= machine.code_expires_at {
+        machine.state = .Failed
+        machine.error_code = "code_expired"
+        return .Err(AuthError.CodeExpired)
+    }
+    if sha256_hex(code) != machine.code_digest {
+        machine.code_attempts += 1
+        if machine.code_attempts >= MAX_CODE_ATTEMPTS {
+            machine.state = .Failed
+            machine.error_code = "too_many_attempts"
+            return .Err(AuthError.TooManyAttempts)
+        }
+        machine.error_code = "wrong_code"
+        return .Err(AuthError.WrongCode { remaining: MAX_CODE_ATTEMPTS - machine.code_attempts })
+    }
+    machine.code_digest = ""
+    machine.error_code = ""
+    if machine.password_required {
+        machine.password_attempts = 0
+        machine.state = .WaitingPassword
+        return .Ok(.WaitingPassword)
+    }
+    complete_sign_in(mut machine, now)
+    .Ok(.SignedIn)
+}
+
+pub fn submit_password(mut machine: AuthMachine, password: str, now: i64) -> Result<tdrive.core.AuthState, AuthError> {
+    if machine.state != .WaitingPassword {
+        return .Err(AuthError.InvalidState("not waiting for a 2FA password"))
+    }
+    if machine.password_digest.is_empty() {
+        return .Err(AuthError.PasswordRequired)
+    }
+    if sha256_hex(password) != machine.password_digest {
+        machine.password_attempts += 1
+        if machine.password_attempts >= MAX_PASSWORD_ATTEMPTS {
+            machine.state = .Failed
+            machine.error_code = "too_many_password_attempts"
+            return .Err(AuthError.TooManyPasswordAttempts)
+        }
+        machine.error_code = "wrong_password"
+        return .Err(AuthError.PasswordMismatch { remaining: MAX_PASSWORD_ATTEMPTS - machine.password_attempts })
+    }
+    complete_sign_in(mut machine, now)
+    .Ok(.SignedIn)
+}
+
+pub fn complete_sign_in(mut machine: AuthMachine, now: i64) {
+    machine.state = .SignedIn
+    machine.signed_in_at = now
+    machine.code_digest = ""
+    machine.password_digest = ""
+    machine.password_required = false
+    machine.password_attempts = 0
+    machine.error_code = ""
+}
+
+pub fn set_user(mut machine: AuthMachine, user: tdrive.core.User) {
+    machine.user = user.clone()
+}
+
+pub fn retry_after_failure(mut machine: AuthMachine) -> Result<tdrive.core.AuthState, AuthError> {
+    if machine.state != .Failed {
+        return .Err(AuthError.InvalidState("nothing to retry"))
+    }
+    machine.code_digest = ""
+    machine.code_attempts = 0
+    machine.password_digest = ""
+    machine.password_attempts = 0
+    machine.password_required = false
+    machine.error_code = ""
+    if credentials_present(machine) {
+        machine.state = .WaitingPhone
+        return .Ok(.WaitingPhone)
+    }
+    machine.state = .Unconfigured
+    .Ok(.Unconfigured)
+}
+
+pub fn cancel_login(mut machine: AuthMachine) {
+    machine.code_digest = ""
+    machine.code_attempts = 0
+    machine.password_digest = ""
+    machine.password_attempts = 0
+    machine.password_required = false
+    machine.error_code = ""
+    if credentials_present(machine) {
+        machine.state = .SignedOut
+    } else {
+        machine.state = .Unconfigured
+    }
+}
+
+pub fn sign_out_machine(mut machine: AuthMachine) {
+    machine.state = .SignedOut
+    machine.user = tdrive.core.User {}
+    machine.signed_in_at = 0
+    machine.code_digest = ""
+    machine.password_digest = ""
+    machine.password_required = false
+    machine.error_code = ""
+}
+
+test "credentials require a positive id and hexadecimal hash" {
+    let missing = tdrive.core.Credentials { api_id: 0, api_hash: "0123456789abcdef0123456789abcdef" }
+    assert validate_credentials(missing) is .Err(.InvalidCredentials(_))
+    let short = tdrive.core.Credentials { api_id: 7, api_hash: "abcd" }
+    assert validate_credentials(short) is .Err(.InvalidCredentials(_))
+    let bad = tdrive.core.Credentials { api_id: 7, api_hash: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }
+    assert validate_credentials(bad) is .Err(.InvalidCredentials(_))
+    let good = tdrive.core.Credentials { api_id: 7, api_hash: "0123456789ABCDEF0123456789abcdef", phone: "+49123456789" }
+    assert validate_credentials(good) is .Ok(())
+}
+
+test "invalid credentials fail and can be retried from unconfigured" {
+    let machine = new_machine()
+    let bad = start_with_credentials(mut machine, tdrive.core.Credentials {
+        api_id: 0,
+        api_hash: "not-hex",
+    })
+    assert bad is .Err(.InvalidCredentials(_))
+    assert machine.state is .Failed
+    assert machine.error_code == "invalid_credentials"
+    assert retry_after_failure(mut machine) is .Ok(.Unconfigured)
+    assert machine.state is .Unconfigured
+    let empty_store = CredentialStore {}
+    assert start_from_store(mut machine, empty_store) is .Err(.InvalidCredentials(_))
+    assert machine.state is .Failed
+}
+
+test "credential store never exposes the raw hash" {
+    let store = CredentialStore {}
+    let secret_hash = "0123456789abcdef0123456789abcdef"
+    let view = save_credentials(mut store, tdrive.core.Credentials {
+        api_id: 1234,
+        api_hash: secret_hash.clone(),
+        phone: "+491234567890",
+    })?
+    assert view.api_id == 1234
+    assert view.hash_configured
+    assert view.phone == "+491234567890"
+    assert store.hash_digest != secret_hash
+    assert store.hash_digest.len() == 64
+    assert verify_stored_api_hash(store, secret_hash)
+    assert !verify_stored_api_hash(store, "ffffffffffffffffffffffffffffffff")
+    let summary = redact_credentials(tdrive.core.Credentials {
+        api_id: 1234,
+        api_hash: secret_hash.clone(),
+        phone: "+491234567890",
+    })
+    assert summary.contains("api_id=1234")
+    assert summary.contains("<redacted>")
+    assert !summary.contains(secret_hash)
+    assert !summary.contains("1234567890")
+}
+
+test "login walks credentials phone code password to signed in" {
+    let machine = new_machine()
+    assert machine.state is .Unconfigured
+    let state = start_with_credentials(mut machine, tdrive.core.Credentials {
+        api_id: 42,
+        api_hash: "0123456789abcdef0123456789abcdef",
+    })?
+    assert state is .WaitingPhone
+    assert request_code(mut machine, "+491701234567", "12345", 100) is .Ok(.WaitingCode)
+    require_password(mut machine, "favorite pet", "correct horse")?
+    let wrong = submit_code(mut machine, "99999", 110)
+    assert wrong is .Err(.WrongCode { remaining: 4 })
+    assert machine.state is .WaitingCode
+    assert submit_code(mut machine, "12345", 120) is .Ok(.WaitingPassword)
+    let rejected = submit_password(mut machine, "wrong horse", 130)
+    assert rejected is .Err(.PasswordMismatch { remaining: 4 })
+    assert machine.state is .WaitingPassword
+    set_user(mut machine, tdrive.core.User { id: 9, display_name: "Ada" })
+    assert submit_password(mut machine, "correct horse", 140) is .Ok(.SignedIn)
+    assert machine.state is .SignedIn
+    assert machine.user.display_name == "Ada"
+    assert machine.signed_in_at == 140
+    assert machine.code_digest.is_empty()
+    assert machine.password_digest.is_empty()
+}
+
+test "login without 2FA signs in directly" {
+    let machine = new_machine()
+    let _ = start_with_credentials(mut machine, tdrive.core.Credentials {
+        api_id: 42,
+        api_hash: "0123456789abcdef0123456789abcdef",
+    })?
+    assert request_code(mut machine, "491701234567", "777", 0) is .Ok(.WaitingCode)
+    assert submit_code(mut machine, "777", 10) is .Ok(.SignedIn)
+    assert machine.state is .SignedIn
+}
+
+test "code expiry, resend cooldown and attempt limits" {
+    let machine = new_machine()
+    let _ = start_with_credentials(mut machine, tdrive.core.Credentials {
+        api_id: 42,
+        api_hash: "0123456789abcdef0123456789abcdef",
+    })?
+    let _ = request_code(mut machine, "+491701234567", "12345", 0)?
+    let too_soon = resend_code(mut machine, "54321", 10)
+    assert too_soon is .Err(.ResendTooSoon { remaining_seconds: 20 })
+    assert resend_code(mut machine, "54321", 30) is .Ok(.WaitingCode)
+    assert machine.code_resends == 1
+    assert submit_code(mut machine, "12345", 40) is .Err(.WrongCode { remaining: 4 })
+    assert submit_code(mut machine, "54321", 50) is .Ok(.SignedIn)
+}
+
+test "expired code fails and can be resent" {
+    let machine = new_machine()
+    let _ = start_with_credentials(mut machine, tdrive.core.Credentials {
+        api_id: 42,
+        api_hash: "0123456789abcdef0123456789abcdef",
+    })?
+    let _ = request_code(mut machine, "+491701234567", "111", 0)?
+    assert submit_code(mut machine, "111", CODE_TTL_SECONDS) is .Err(.CodeExpired)
+    assert machine.state is .Failed
+    assert machine.error_code == "code_expired"
+    assert resend_code(mut machine, "222", CODE_TTL_SECONDS + 1) is .Ok(.WaitingCode)
+    assert submit_code(mut machine, "222", CODE_TTL_SECONDS + 2) is .Ok(.SignedIn)
+}
+
+test "repeated wrong codes exhaust attempts and retry returns to phone" {
+    let machine = new_machine()
+    let _ = start_with_credentials(mut machine, tdrive.core.Credentials {
+        api_id: 42,
+        api_hash: "0123456789abcdef0123456789abcdef",
+    })?
+    let _ = request_code(mut machine, "+491701234567", "111", 0)?
+    let i: u32 = 0
+    while i < MAX_CODE_ATTEMPTS - 1 {
+        let err = submit_code(mut machine, "000", 10 + i.to_i64())
+        assert err is .Err(.WrongCode(_))
+        i += 1
+    }
+    assert submit_code(mut machine, "000", 100) is .Err(.TooManyAttempts)
+    assert machine.state is .Failed
+    assert retry_after_failure(mut machine) is .Ok(.WaitingPhone)
+    assert machine.state is .WaitingPhone
+}
+
+test "resend rejects an invalid phone and empty code" {
+    let machine = new_machine()
+    let _ = start_with_credentials(mut machine, tdrive.core.Credentials {
+        api_id: 42,
+        api_hash: "0123456789abcdef0123456789abcdef",
+    })?
+    assert request_code(mut machine, "not-a-phone", "111", 0) is .Err(.InvalidPhone)
+    assert request_code(mut machine, "+491701234567", "", 0) is .Err(.InvalidInput(_))
+    assert machine.state is .WaitingPhone
+}
+
+test "events and messages contain no secret material" {
+    let names = [
+        event_name(.CodeRequired),
+        event_name(.CodeInvalid),
+        event_name(.PasswordRequired),
+        event_name(.LoginSuccess),
+        event_name(.LoginError),
+    ]
+    for name in names {
+        assert !name.contains("0123456789abcdef")
+        assert !name.contains("12345")
+    }
+    let message = message(AuthError.WrongPassword)
+    assert !message.contains("0123456789abcdef")
+}

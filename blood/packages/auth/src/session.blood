@@ -1,0 +1,438 @@
+//! Saved-session validation, restore and the local logout cleanup contract.
+//!
+//! A session record stores a digest of the session token and the owning
+//! account. Restore signs in without prompting. Logout drains pending work and
+//! clears the session and local journal; a failed cleanup remains pending so
+//! the caller can retry it, and an undeleted biometric enrollment blocks
+//! completion instead of being silently forgotten.
+
+namespace tdrive.auth
+
+pub const SESSION_TTL_SECONDS: i64 = 30 * 24 * 60 * 60
+
+pub struct SessionRecord {
+    pub account_id: i64 = 0
+    pub user: tdrive.core.User = tdrive.core.User {}
+    pub token_digest: str = ""
+    pub saved_at: i64 = 0
+    pub expires_at: i64 = 0
+    pub generation: u64 = 0
+}
+
+pub struct SessionStore {
+    pub saved: Option<SessionRecord> = .None
+    pub active_account_id: i64 = 0
+    pub generation: u64 = 0
+}
+
+pub enum SessionValidation {
+    Restored(SessionRecord)
+    NoSession
+    Expired
+    Invalid
+    AccountMismatch
+}
+
+pub fn save_session(
+    mut store: SessionStore,
+    account_id: i64,
+    user: tdrive.core.User,
+    token: str,
+    now: i64,
+    ttl_seconds: i64,
+) -> Result<SessionRecord, AuthError> {
+    if account_id <= 0 {
+        return .Err(AuthError.InvalidInput("session account id must be positive"))
+    }
+    if token.is_empty() {
+        return .Err(AuthError.InvalidInput("session token must not be empty"))
+    }
+    if ttl_seconds <= 0 {
+        return .Err(AuthError.InvalidInput("session lifetime must be positive"))
+    }
+    store.generation += 1
+    store.active_account_id = account_id
+    let record = SessionRecord {
+        account_id,
+        user: user.clone(),
+        token_digest: sha256_hex(token),
+        saved_at: now,
+        expires_at: now + ttl_seconds,
+        generation: store.generation,
+    }
+    store.saved = .Some(record.clone())
+    .Ok(record)
+}
+
+pub fn validate_session(store: SessionStore, now: i64, expected_account_id: i64) -> SessionValidation {
+    let .Some(record) = store.saved else {
+        return .NoSession
+    }
+    if record.account_id <= 0 || !is_valid_digest(record.token_digest) {
+        return .Invalid
+    }
+    if record.expires_at <= record.saved_at || now >= record.expires_at {
+        return .Expired
+    }
+    if expected_account_id > 0 && record.account_id != expected_account_id {
+        return .AccountMismatch
+    }
+    .Restored(record.clone())
+}
+
+pub fn is_valid_digest(digest: str) -> bool {
+    if digest.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < digest.len() {
+        let b = digest.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_lower = b >= 'a' && b <= 'f'
+        if !is_digit && !is_lower {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn restore_session(
+    mut machine: AuthMachine,
+    store: SessionStore,
+    now: i64,
+    expected_account_id: i64,
+) -> SessionValidation {
+    let outcome = validate_session(store, now, expected_account_id)
+    if outcome is .Restored(record) {
+        machine.state = .SignedIn
+        machine.user = record.user.clone()
+        machine.signed_in_at = now
+        machine.code_digest = ""
+        machine.password_digest = ""
+        machine.password_attempts = 0
+        machine.password_required = false
+        machine.error_code = ""
+    }
+    outcome
+}
+
+pub fn clear_session(mut store: SessionStore) {
+    store.saved = .None
+    store.active_account_id = 0
+    store.generation += 1
+}
+
+pub fn switch_account(mut store: SessionStore, account_id: i64) -> bool {
+    let cleared = store.saved is .Some(record) && record.account_id != account_id
+    if cleared {
+        store.saved = .None
+        store.generation += 1
+    }
+    store.active_account_id = account_id
+    cleared
+}
+
+pub fn session_matches(record: SessionRecord, account_id: i64, generation: u64) -> bool {
+    record.account_id == account_id && record.generation == generation && account_id > 0
+}
+
+pub struct LocalJournal {
+    pub entries: Vec<str> = []
+    pub cleared_count: u32 = 0
+}
+
+pub fn journal_add(mut journal: LocalJournal, entry: str) {
+    journal.entries.push(entry.clone())
+}
+
+pub fn journal_len(journal: LocalJournal) -> u64 {
+    journal.entries.len()
+}
+
+@derive(Copy)
+pub struct PendingWork {
+    pub pending_tasks: u64 = 0
+    pub active_transfer: bool = false
+}
+
+pub fn drain_pending_work(mut work: PendingWork) -> u64 {
+    let drained = work.pending_tasks
+    work.pending_tasks = 0
+    work.active_transfer = false
+    drained
+}
+
+@derive(Copy, Eq)
+pub enum LogoutPhase {
+    Idle
+    Draining
+    Clearing
+    Done
+    Failed
+}
+
+@derive(Copy)
+pub struct LogoutOptions {
+    pub fail_session_clear: bool = false
+    pub fail_journal_clear: bool = false
+    pub fail_biometric_delete: bool = false
+}
+
+pub struct LogoutReport {
+    pub phase: LogoutPhase = .Idle
+    pub account_id: i64 = 0
+    pub drained_work: u64 = 0
+    pub session_cleared: bool = false
+    pub journal_cleared: bool = false
+    pub biometric_deleted: bool = false
+    pub cleanup_pending: bool = false
+    pub retryable: bool = false
+    pub attempts: u32 = 0
+    pub last_error: str = ""
+}
+
+pub fn begin_logout(
+    mut journal: LocalJournal,
+    mut store: SessionStore,
+    mut policy: VaultPolicy,
+    mut biometric: BiometricState,
+    mut work: PendingWork,
+    options: LogoutOptions,
+) -> LogoutReport {
+    let report = LogoutReport {
+        phase: .Clearing,
+        account_id: store.active_account_id,
+        attempts: 1,
+    }
+    policy.cancel_epoch += 1
+    biometric.cancellation_epoch += 1
+    report.drained_work = drain_pending_work(mut work)
+    report.phase = .Clearing
+    clear_logout_steps(mut journal, mut store, mut biometric, mut report, options)
+    report
+}
+
+priv fn clear_logout_steps(
+    mut journal: LocalJournal,
+    mut store: SessionStore,
+    mut biometric: BiometricState,
+    mut report: LogoutReport,
+    options: LogoutOptions,
+) {
+    if !report.session_cleared {
+        if options.fail_session_clear {
+            report.last_error = "session cleanup failed"
+        } else {
+            clear_session(mut store)
+            report.session_cleared = true
+        }
+    }
+    if !report.journal_cleared {
+        if options.fail_journal_clear {
+            report.last_error = "journal cleanup failed"
+        } else {
+            let cleared = journal.entries.len().to_u32()
+            journal.entries.clear()
+            journal.cleared_count += cleared
+            report.journal_cleared = true
+        }
+    }
+    if !report.biometric_deleted && (biometric.enrolled || biometric.delete_pending) {
+        if options.fail_biometric_delete {
+            biometric.delete_pending = true
+            biometric.delete_failures += 1
+            report.last_error = "biometric enrollment cleanup failed"
+        } else {
+            biometric.enrolled = false
+            biometric.delete_pending = false
+            report.biometric_deleted = true
+        }
+    }
+    let complete = report.session_cleared && report.journal_cleared && !biometric.enrolled && !biometric.delete_pending
+    if complete {
+        report.phase = .Done
+        report.cleanup_pending = false
+        report.retryable = false
+        report.last_error = ""
+    } else {
+        report.phase = .Failed
+        report.cleanup_pending = true
+        report.retryable = true
+    }
+}
+
+pub fn retry_logout_cleanup(
+    mut journal: LocalJournal,
+    mut store: SessionStore,
+    mut policy: VaultPolicy,
+    mut biometric: BiometricState,
+    mut report: LogoutReport,
+    options: LogoutOptions,
+) -> LogoutReport {
+    if !report.cleanup_pending {
+        return report.clone()
+    }
+    report.attempts += 1
+    report.last_error = ""
+    clear_logout_steps(mut journal, mut store, mut biometric, mut report, options)
+    report.phase = if report.cleanup_pending { .Failed } else { .Done }
+    report.clone()
+}
+
+test "save and restore signs in without prompting" {
+    let store = SessionStore {}
+    let user = tdrive.core.User { id: 9, display_name: "Ada" }
+    let record = save_session(mut store, 9, user, "session-token", 100, SESSION_TTL_SECONDS)?
+    assert record.account_id == 9
+    assert record.token_digest != "session-token"
+    assert record.token_digest.len() == 64
+    assert record.expires_at == 100 + SESSION_TTL_SECONDS
+    let machine = new_machine()
+    let outcome = restore_session(mut machine, store, 200, 9)
+    assert outcome is .Restored(_)
+    assert machine.state is .SignedIn
+    assert machine.user.display_name == "Ada"
+    assert machine.code_digest.is_empty()
+    assert !machine.password_required
+    assert machine.signed_in_at == 200
+}
+
+test "session validation rejects missing expired invalid and other-account records" {
+    let empty = SessionStore {}
+    assert validate_session(empty, 0, 0) is .NoSession
+    let store = SessionStore {}
+    let user = tdrive.core.User { id: 9, display_name: "Ada" }
+    let record = save_session(mut store, 9, user, "token", 100, 100)?
+    assert validate_session(store, record.expires_at, 9) is .Expired
+    assert validate_session(store, 150, 10) is .AccountMismatch
+    let broken = SessionStore { saved: .Some(SessionRecord {
+        account_id: 9,
+        token_digest: "short",
+        saved_at: 0,
+        expires_at: 100,
+    }) }
+    assert validate_session(broken, 10, 9) is .Invalid
+    let negative = SessionStore { saved: .Some(SessionRecord {
+        account_id: 0,
+        token_digest: record.token_digest.clone(),
+        saved_at: 0,
+        expires_at: 100,
+    }) }
+    assert validate_session(negative, 10, 0) is .Invalid
+}
+
+test "session scoping tracks the owning account and generation" {
+    let store = SessionStore {}
+    let user = tdrive.core.User { id: 9, display_name: "Ada" }
+    let record = save_session(mut store, 9, user, "token", 100, 1000)?
+    assert session_matches(record, 9, record.generation)
+    assert !session_matches(record, 10, record.generation)
+    assert !session_matches(record, 9, record.generation + 1)
+    assert !switch_account(mut store, 9)
+    assert store.saved is .Some(_)
+    assert switch_account(mut store, 10)
+    assert store.saved is .None
+    let next = save_session(mut store, 10, user, "token-2", 200, 1000)?
+    assert next.generation == record.generation + 2
+    assert next.token_digest != record.token_digest
+}
+
+test "logout drains work and clears session and local journal" {
+    let store = SessionStore {}
+    let user = tdrive.core.User { id: 9, display_name: "Ada" }
+    let _ = save_session(mut store, 9, user, "token", 100, 1000)?
+    let journal = LocalJournal {}
+    journal_add(mut journal, "pending-write-1")
+    journal_add(mut journal, "pending-write-2")
+    let policy = VaultPolicy { personal_drive_id: 100, account_id: 9 }
+    let biometric = BiometricState {}
+    let work = PendingWork { pending_tasks: 3, active_transfer: true }
+    let report = begin_logout(mut journal, mut store, mut policy, mut biometric, mut work, LogoutOptions {})
+    assert report.phase is .Done
+    assert report.drained_work == 3
+    assert work.pending_tasks == 0
+    assert !work.active_transfer
+    assert report.session_cleared && report.journal_cleared
+    assert !report.cleanup_pending && !report.retryable
+    assert store.saved is .None
+    assert journal_len(journal) == 0
+    assert journal.cleared_count == 2
+    assert policy.cancel_epoch == 1
+    assert biometric.cancellation_epoch == 1
+}
+
+test "failed logout cleanup stays retryable and clears on retry" {
+    let store = SessionStore {}
+    let user = tdrive.core.User { id: 9, display_name: "Ada" }
+    let _ = save_session(mut store, 9, user, "token", 100, 1000)?
+    let journal = LocalJournal {}
+    journal_add(mut journal, "pending-write")
+    let policy = VaultPolicy {}
+    let biometric = BiometricState {}
+    let work = PendingWork { pending_tasks: 1 }
+    let report = begin_logout(
+        mut journal,
+        mut store,
+        mut policy,
+        mut biometric,
+        mut work,
+        LogoutOptions { fail_journal_clear: true },
+    )
+    assert report.phase is .Failed
+    assert report.session_cleared
+    assert !report.journal_cleared
+    assert report.cleanup_pending
+    assert report.retryable
+    assert journal_len(journal) == 1
+    let retried = retry_logout_cleanup(
+        mut journal,
+        mut store,
+        mut policy,
+        mut biometric,
+        mut report,
+        LogoutOptions {},
+    )
+    assert retried.phase is .Done
+    assert retried.session_cleared && retried.journal_cleared
+    assert !retried.cleanup_pending && !retried.retryable
+    assert retried.attempts == 2
+    assert journal_len(journal) == 0
+}
+
+test "failed biometric deletion blocks logout cleanup until retried" {
+    let store = SessionStore {}
+    let user = tdrive.core.User { id: 9, display_name: "Ada" }
+    let _ = save_session(mut store, 9, user, "token", 100, 1000)?
+    let journal = LocalJournal {}
+    let policy = VaultPolicy {}
+    let biometric = BiometricState { enrolled: true, available: true }
+    let work = PendingWork {}
+    let report = begin_logout(
+        mut journal,
+        mut store,
+        mut policy,
+        mut biometric,
+        mut work,
+        LogoutOptions { fail_biometric_delete: true },
+    )
+    assert report.phase is .Failed
+    assert !report.biometric_deleted
+    assert biometric.delete_pending
+    assert biometric.delete_failures == 1
+    assert report.cleanup_pending
+    assert report.retryable
+    assert biometric.delete_pending
+    let retried = retry_logout_cleanup(
+        mut journal,
+        mut store,
+        mut policy,
+        mut biometric,
+        mut report,
+        LogoutOptions {},
+    )
+    assert retried.phase is .Done
+    assert retried.biometric_deleted
+    assert !biometric.delete_pending
+    assert !retried.cleanup_pending
+}

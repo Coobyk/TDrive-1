@@ -1,0 +1,187 @@
+//! Data types shared by the remote metadata sync engine.
+//!
+//! The engine is a pure state machine: callers feed it pages, differences,
+//! live updates, apply results and errors, and it answers with effects that
+//! describe what to fetch, project, persist or wait for. Nothing here touches
+//! storage or the network.
+
+namespace tdrive.sync
+
+/// Account and drive identity for one sync stream. A page computed for another
+/// scope (for example after a drive switch) is rejected instead of applied.
+@derive(Copy, Eq)
+pub struct Scope {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+}
+
+/// The phase the engine is currently in.
+@derive(Copy, Eq)
+pub enum Phase {
+    Idle
+    Counting
+    InitialApplying
+    Difference
+    Rebuilding
+    WaitingRetry
+    Failed
+}
+
+/// Which source an apply batch came from.
+@derive(Copy, Eq)
+pub enum ApplyKind {
+    Initial
+    Difference
+    Live
+}
+
+/// Why an update or page was refused.
+@derive(Copy, Eq)
+pub enum RejectReason {
+    StaleScope
+    StaleGeneration
+    Duplicate
+    OutOfOrder
+    Gap
+    Busy
+    NotReady
+    Cancelled
+}
+
+/// One parsed remote operation as observed from Telegram.
+pub struct SyncEntry {
+    pub msg_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub timestamp: i64 = 0
+    pub raw_hash: str = ""
+    pub op: tdrive.core.Operation = tdrive.core.Operation {}
+}
+
+/// A page returned while planning or applying a full history scan. The fetcher
+/// returns messages with `min_id <= msg_id < cursor` when `cursor > 0`; a
+/// `cursor == 0` request starts at the newest history. Only an empty page ends
+/// the counting pass.
+pub struct HistoryPage {
+    pub scan_id: u64 = 0
+    pub scope: Scope = Scope {}
+    pub entries: Vec<SyncEntry> = []
+}
+
+/// A Telegram channel-difference page. `base_pts` is the cursor the server
+/// computed the difference from, so a mismatch signals a gap.
+pub struct DifferencePage {
+    pub scope: Scope = Scope {}
+    pub base_pts: i64 = 0
+    pub pts: i64 = 0
+    pub entries: Vec<SyncEntry> = []
+    pub deleted_ids: Vec<i64> = []
+    pub final_page: bool = false
+    pub too_long: bool = false
+}
+
+/// One ordered live update delivered for the bound drive.
+pub struct LiveUpdate {
+    pub scope: Scope = Scope {}
+    pub entry: SyncEntry = SyncEntry {}
+}
+
+/// What kind of fetch the integration should perform.
+@derive(Copy, Eq)
+pub enum FetchKind {
+    History
+    Difference
+}
+
+/// One fetch request emitted by the engine.
+pub struct FetchRequest {
+    pub scan_id: u64 = 0
+    pub scope: Scope = Scope {}
+    pub kind: FetchKind = .History
+    /// Exclusive upper bound for a history page; 0 starts at the newest.
+    pub cursor: i64 = 0
+    pub min_id: i64 = 0
+    pub pts: i64 = 0
+    pub limit: u32 = 100
+}
+
+/// Channel fields to persist alongside an applied batch or state change.
+pub struct PersistState {
+    pub scope: Scope = Scope {}
+    pub last_synced_msg: i64 = 0
+    pub pts: i64 = 0
+    pub initial_sync_done: bool = false
+    pub personal_backfill_done: bool = false
+    pub needs_projection_rebuild: bool = false
+}
+
+/// Evidence that one message identity was observed with two raw hashes. The
+/// first observed operation stays canonical; the later hash is only recorded.
+pub struct TamperEvidence {
+    pub scope: Scope = Scope {}
+    pub msg_id: i64 = 0
+    pub existing_hash: str = ""
+    pub observed_hash: str = ""
+    pub detected_at: i64 = 0
+}
+
+/// One page or batch of operations the sink must project atomically. The
+/// embedded `persist` state commits in the same transaction: watermarks move
+/// only when the projection lands.
+pub struct ApplyBatch {
+    pub batch_id: u64 = 0
+    pub scan_id: u64 = 0
+    pub scope: Scope = Scope {}
+    pub kind: ApplyKind = .Initial
+    pub entries: Vec<SyncEntry> = []
+    pub deleted_ids: Vec<i64> = []
+    pub through_msg_id: i64 = 0
+    pub new_pts: i64 = 0
+    pub pending_repair: bool = false
+    pub persist: PersistState = PersistState {}
+}
+
+/// Backoff schedule notice for a transient fetch failure.
+pub struct RetryWait {
+    pub scope: Scope = Scope {}
+    pub retry_at: i64 = 0
+    pub attempt: u32 = 0
+    pub delay_ms: i64 = 0
+}
+
+/// A rejected page, update or result.
+pub struct Rejected {
+    pub scope: Scope = Scope {}
+    pub msg_id: i64 = 0
+    pub reason: RejectReason = .NotReady
+}
+
+/// Everything the engine asks the integration to do.
+pub enum SyncEffect {
+    Fetch(FetchRequest)
+    Apply(ApplyBatch)
+    Rebuild { scope: Scope, scan_id: u64 }
+    Persist(PersistState)
+    Wait(RetryWait)
+    Tamper(TamperEvidence)
+    Rejected(Rejected)
+}
+
+/// The sink's answer to an `Apply` effect.
+pub struct ApplyResult {
+    pub batch_id: u64 = 0
+    pub scope: Scope = Scope {}
+    pub ok: bool = false
+    pub overlap: bool = false
+    pub error: tdrive.core.Error = tdrive.core.Error.Io("")
+}
+
+test "default sync models are inert" {
+    let scope = Scope {}
+    assert scope.account_id == 0 && scope.drive_id == 0
+    let batch = ApplyBatch {}
+    assert batch.entries.len() == 0
+    assert batch.kind is .Initial
+    let state = PersistState {}
+    assert !state.initial_sync_done
+    assert !state.personal_backfill_done
+}

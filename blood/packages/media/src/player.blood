@@ -1,0 +1,420 @@
+//! Player session state, track selection, speed and picture fit, and the
+//! bounded per-file resume book.
+
+namespace tdrive.media
+
+pub const MIN_SPEED: f64 = 0.25
+pub const MAX_SPEED: f64 = 4.0
+pub const DEFAULT_SPEED: f64 = 1.0
+pub const MAX_SECONDS: f64 = 1_000_000_000_000.0
+pub const MAX_RESUME_ENTRIES: u64 = 500
+pub const MAX_TRACKS: u64 = 128
+pub const MAX_TRACK_LABEL_BYTES: u64 = 128
+
+@derive(Copy, Eq)
+pub enum PictureFit {
+    Fit
+    Fill
+    Original
+    Ratio16x9
+    Ratio4x3
+}
+
+@derive(Copy, Eq)
+pub enum TrackKind {
+    Audio
+    Subtitle
+}
+
+pub struct Track {
+    pub id: u32 = 0
+    pub kind: TrackKind = .Audio
+    pub title: str = ""
+    pub language: str = ""
+    pub codec: str = ""
+    pub selected: bool = false
+    pub default: bool = false
+    pub forced: bool = false
+}
+
+pub struct PlayerState {
+    pub speed: f64 = DEFAULT_SPEED
+    pub audio_track: Option<u32> = .None
+    pub subtitle_track: Option<u32> = .None
+    pub picture_fit: PictureFit = .Fit
+    pub duration: f64 = 0.0
+    pub position: f64 = 0.0
+    pub ended: bool = false
+    pub loading: bool = false
+    pub playing: bool = false
+}
+
+pub fn clamp_speed(rate: f64) -> f64 {
+    if rate.is_nan() {
+        return DEFAULT_SPEED
+    }
+    if rate < MIN_SPEED {
+        MIN_SPEED
+    } else if rate > MAX_SPEED {
+        MAX_SPEED
+    } else {
+        rate
+    }
+}
+
+pub fn sanitize_seconds(value: f64) -> f64 {
+    if value.is_nan() || value < 0.0 || value > MAX_SECONDS {
+        0.0
+    } else {
+        value
+    }
+}
+
+pub fn watched_fraction(position: f64, duration: f64) -> f64 {
+    let pos = sanitize_seconds(position)
+    let dur = sanitize_seconds(duration)
+    if dur <= 0.0 {
+        return 0.0
+    }
+    let ratio = pos / dur
+    if ratio < 0.0 {
+        0.0
+    } else if ratio > 1.0 {
+        1.0
+    } else {
+        ratio
+    }
+}
+
+pub fn PlayerState.new() -> PlayerState {
+    PlayerState {}
+}
+
+pub fn PlayerState.set_speed(mut state: PlayerState, rate: f64) -> f64 {
+    let clamped = clamp_speed(rate)
+    state.speed = clamped
+    clamped
+}
+
+pub fn PlayerState.select_audio(mut state: PlayerState, id: u32) -> bool {
+    if id == 0 {
+        return false
+    }
+    state.audio_track = .Some(id)
+    true
+}
+
+pub fn PlayerState.select_subtitle(mut state: PlayerState, id: u32) -> bool {
+    if id == 0 {
+        return false
+    }
+    state.subtitle_track = .Some(id)
+    true
+}
+
+pub fn PlayerState.clear_subtitle(mut state: PlayerState) {
+    state.subtitle_track = .None
+}
+
+pub fn PlayerState.set_picture_fit(mut state: PlayerState, fit: PictureFit) {
+    state.picture_fit = fit
+}
+
+pub fn PlayerState.set_duration(mut state: PlayerState, duration: f64) -> f64 {
+    let clean = sanitize_seconds(duration)
+    state.duration = clean
+    if clean > 0.0 && state.position > clean {
+        state.position = clean
+    }
+    clean
+}
+
+/// Clamps a seek target to the known duration. Seeking also clears a finished
+/// state so replaying works without reopening the session.
+pub fn PlayerState.seek(mut state: PlayerState, target: f64) -> f64 {
+    let clamped = sanitize_seconds(target)
+    if state.duration > 0.0 && clamped > state.duration {
+        clamped = state.duration
+    }
+    state.position = clamped
+    if state.duration == 0.0 || clamped < state.duration {
+        state.ended = false
+    }
+    clamped
+}
+
+pub fn PlayerState.observe(mut state: PlayerState, position: f64, duration: f64, loading: bool) {
+    let _ = state.set_duration(duration)
+    let clean_position = sanitize_seconds(position)
+    let clamped = if state.duration > 0.0 && clean_position > state.duration { state.duration } else { clean_position }
+    state.position = clamped
+    state.loading = loading
+}
+
+pub fn PlayerState.finish(mut state: PlayerState) {
+    state.ended = true
+    state.playing = false
+    state.loading = false
+    if state.duration > 0.0 {
+        state.position = state.duration
+    }
+}
+
+pub fn PlayerState.progress(state: PlayerState) -> f64 {
+    watched_fraction(state.position, state.duration)
+}
+
+priv fn clean_track_text(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() <= MAX_TRACK_LABEL_BYTES {
+        return trimmed.clone()
+    }
+    let cut = trimmed.floor_char_boundary(MAX_TRACK_LABEL_BYTES)
+    "${trimmed[0..cut]}"
+}
+
+/// Bounds, deduplicates and sanitizes track metadata for the picker.
+pub fn normalize_tracks(input: Vec<Track>) -> Vec<Track> {
+    let out: Vec<Track> = []
+    for track in input {
+        if track.id == 0 {
+            continue
+        }
+        let duplicate = false
+        for existing in out {
+            if existing.id == track.id && existing.kind == track.kind {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            continue
+        }
+        out.push(Track {
+            id: track.id
+            kind: track.kind
+            title: clean_track_text(track.title)
+            language: clean_track_text(track.language)
+            codec: clean_track_text(track.codec)
+            selected: track.selected
+            default: track.default
+            forced: track.forced
+        })
+        if out.len() >= MAX_TRACKS {
+            break
+        }
+    }
+    out
+}
+
+/// Stable per-drive details key. Invalid identities return `None` so records
+/// never leak across accounts or files.
+pub fn drive_resume_key(account_id: i64, channel_id: i64, file_id: i64, revision: i64) -> Option<str> {
+    if account_id <= 0 || channel_id == 0 || file_id <= 0 || revision < 0 {
+        return .None
+    }
+    .Some("drive|$account_id|$channel_id|$file_id|$revision")
+}
+
+/// Stable per-source details key. A source identity must carry the same
+/// account suffix the caller then keys the record with.
+pub fn source_resume_key(account_id: i64, source_identity: str, file_id: i64, revision: i64) -> Option<str> {
+    if account_id <= 0 || file_id <= 0 || revision < 0 {
+        return .None
+    }
+    if source_identity.is_empty() || source_identity.len() > 128 {
+        return .None
+    }
+    let prefix = "source:$account_id:"
+    if !source_identity.starts_with(prefix) {
+        return .None
+    }
+    .Some("$source_identity|$file_id|$revision")
+}
+
+pub struct ResumeEntry {
+    pub key: str = ""
+    pub position: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub watched: f64 = 0.0
+}
+
+pub struct ResumeBook {
+    priv entries: Vec<ResumeEntry> = []
+    pub max_entries: u64 = MAX_RESUME_ENTRIES
+}
+
+pub fn ResumeBook.new(max_entries: u64) -> ResumeBook {
+    let limit = if max_entries == 0 { MAX_RESUME_ENTRIES } else { max_entries }
+    ResumeBook { max_entries: limit }
+}
+
+pub fn ResumeBook.load(book: ResumeBook, key: str) -> Option<ResumeEntry> {
+    for entry in book.entries {
+        if entry.key == key {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Saves a resume point and its watched fraction. A position at or before zero
+/// clears the record; bounded storage keeps the newest entries.
+pub fn ResumeBook.save(mut book: ResumeBook, key: str, position: f64, duration: f64) -> Option<ResumeEntry> {
+    if key.is_empty() || key.len() > 512 {
+        return .None
+    }
+    let dur = sanitize_seconds(duration)
+    let pos = sanitize_seconds(position)
+    let clamped = if dur > 0.0 && pos > dur { dur } else { pos }
+    if clamped <= 0.0 {
+        let _ = book.remove(key)
+        return .None
+    }
+    let watched = watched_fraction(clamped, dur)
+    let entry = ResumeEntry {
+        key: key.clone()
+        position: clamped
+        duration: dur
+        watched: watched
+    }
+    let kept: Vec<ResumeEntry> = []
+    for existing in book.entries {
+        if existing.key != key {
+            kept.push(existing.clone())
+        }
+    }
+    kept.push(entry.clone())
+    let limit = if book.max_entries == 0 { MAX_RESUME_ENTRIES } else { book.max_entries }
+    if kept.len() > limit {
+        let drop = kept.len() - limit
+        let tail: Vec<ResumeEntry> = []
+        let i: u64 = drop
+        while i < kept.len() {
+            tail.push(kept[i].clone())
+            i += 1
+        }
+        book.entries = tail
+    } else {
+        book.entries = kept
+    }
+    .Some(entry)
+}
+
+/// Natural completion clears the saved position instead of leaving a resume
+/// point at the very end of the file.
+pub fn ResumeBook.finish(mut book: ResumeBook, key: str) -> bool {
+    book.remove(key)
+}
+
+pub fn ResumeBook.remove(mut book: ResumeBook, key: str) -> bool {
+    let before = book.entries.len()
+    book.entries.retain { entry => entry.key != key }
+    book.entries.len() != before
+}
+
+pub fn ResumeBook.watched(book: ResumeBook, key: str) -> f64 {
+    let .Some(entry) = book.load(key) else {
+        return 0.0
+    }
+    entry.watched
+}
+
+pub fn ResumeBook.count(book: ResumeBook) -> u64 {
+    book.entries.len()
+}
+
+test "speed and seek inputs are clamped" {
+    let player = PlayerState.new()
+    assert player.set_speed(1.5) == 1.5
+    assert player.set_speed(100.0) == MAX_SPEED
+    assert player.set_speed(-2.0) == MIN_SPEED
+    assert player.set_speed(0.0 / 0.0) == DEFAULT_SPEED
+    let _ = player.set_duration(100.0)
+    assert player.seek(150.0) == 100.0
+    assert player.seek(-5.0) == 0.0
+    assert player.position == 0.0
+    let unknown = PlayerState.new()
+    assert unknown.seek(12.0) == 12.0
+    assert unknown.position == 12.0
+}
+
+test "track selection and picture fit are validated" {
+    let player = PlayerState.new()
+    assert player.select_audio(2)
+    assert !player.select_audio(0)
+    assert player.audio_track is .Some(2)
+    assert player.select_subtitle(4)
+    assert !player.select_subtitle(0)
+    assert player.subtitle_track is .Some(4)
+    player.clear_subtitle()
+    assert player.subtitle_track is .None
+    player.set_picture_fit(.Ratio16x9)
+    assert player.picture_fit is .Ratio16x9
+}
+
+test "playback finish and watched fraction" {
+    let player = PlayerState.new()
+    player.observe(30.0, 100.0, false)
+    assert player.progress() == 0.3
+    player.finish()
+    assert player.ended
+    assert player.position == 100.0
+    assert player.progress() == 1.0
+    assert player.seek(10.0) == 10.0
+    assert !player.ended
+    assert watched_fraction(20.0, 0.0) == 0.0
+    assert watched_fraction(50.0, 100.0) == 0.5
+    assert watched_fraction(500.0, 100.0) == 1.0
+    assert watched_fraction(-3.0, 100.0) == 0.0
+}
+
+test "resume book saves per file and bounds entries" {
+    let book = ResumeBook.new(3)
+    let saved = book.save("drive|1|10|42|2", 30.0, 100.0) ?? ResumeEntry {}
+    assert saved.position == 30.0
+    assert saved.watched == 0.3
+    assert book.watched("drive|1|10|42|2") == 0.3
+    assert (book.load("drive|1|10|42|2") ?? ResumeEntry {}).position == 30.0
+    // Over-long positions clamp to the duration.
+    let end = book.save("drive|1|10|42|2", 500.0, 100.0) ?? ResumeEntry {}
+    assert end.position == 100.0
+    assert end.watched == 1.0
+    // Natural completion clears the resume point.
+    assert book.finish("drive|1|10|42|2")
+    assert book.load("drive|1|10|42|2") is .None
+    assert book.save("", 10.0, 100.0) is .None
+    // Zero duration keeps position but has no watched fraction.
+    let unknown = book.save("k", 12.0, 0.0) ?? ResumeEntry {}
+    assert unknown.position == 12.0
+    assert unknown.watched == 0.0
+    // Bounded storage drops the oldest entries.
+    for i in 0..10 {
+        let _ = book.save("entry-$i", 10.0 + i.to_f64(), 100.0)
+    }
+    assert book.count() == 3
+    assert book.load("entry-0") is .None
+    assert book.load("entry-9") is .Some(_)
+}
+
+test "resume keys separate accounts, drives and sources" {
+    let key = drive_resume_key(7, 10, 42, 2) ?? ""
+    assert key == "drive|7|10|42|2"
+    assert drive_resume_key(0, 10, 42, 2) is .None
+    assert drive_resume_key(7, 0, 42, 2) is .None
+    assert source_resume_key(7, "source:7:channel:99", 42, 2) is .Some(_)
+    assert source_resume_key(7, "source:8:channel:99", 42, 2) is .None
+    assert source_resume_key(7, "", 42, 2) is .None
+}
+
+test "track metadata is deduplicated and bounded" {
+    let tracks: Vec<Track> = [
+        Track { id: 1, kind: .Audio, title: "  Main  ", language: "en" }
+        Track { id: 1, kind: .Audio, title: "duplicate" }
+        Track { id: 1, kind: .Subtitle, title: "English" }
+        Track { id: 0, kind: .Audio, title: "invalid" }
+    ]
+    let normalized = normalize_tracks(tracks)
+    assert normalized.len() == 2
+    assert normalized[0].title == "Main"
+    assert normalized[1].kind is .Subtitle
+}

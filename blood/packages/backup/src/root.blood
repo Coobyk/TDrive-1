@@ -1,0 +1,20 @@
+//! Photo and video backup for TDrive.
+//!
+//! Entry points:
+//! - `discover` filters a bounded scan snapshot into deterministic candidates.
+//! - `Ledger` stores one versioned JSON document per account and drive, with
+//!   dedupe, content-change detection and restart recovery.
+//! - `Queue` claims uploads, applies retry backoff and concurrency limits, and
+//!   builds scoped encrypted `UploadRequest` handoffs.
+//!
+//! See `src/api.md` for the public surface.
+
+namespace tdrive.backup
+
+pub fn backup_ready() -> bool {
+    true
+}
+
+test "backup package is ready" {
+    assert backup_ready()
+}

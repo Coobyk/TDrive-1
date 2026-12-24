@@ -1,0 +1,452 @@
+//! Save to My Drive / Copy to My Drive eligibility.
+//!
+//! A copied file is pinned to the selected managed revision (or loose raw
+//! document identity) and to its source account and shared drive. The checks
+//! run once when the selection is prepared and again against live membership
+//! and protection state immediately before each Telegram send.
+
+namespace tdrive.shared
+
+pub const SHARED_COPY_PEER_KIND: str = "shared-drive"
+pub const MANAGED_IDENTITY: str = "managed"
+pub const RAW_IDENTITY_PREFIX: str = "raw:"
+pub const MAX_TELEGRAM_MSG_ID: i64 = 2_147_483_647
+
+@derive(Copy, Eq)
+pub enum CopyDenial {
+    NotSharedDrive
+    InvalidAccount
+    InvalidSource
+    ManagedRevisionMissing
+    RawIdentityInvalid
+    AccountMismatch
+    DestinationUnavailable
+    NotMyDrive
+    MembershipDenied
+    NativePhoto
+    NoDocument
+    InternalPart
+    Protected
+    Restricted
+    NoForwards
+    Ephemeral
+    PaidMedia
+    VaultEncrypted
+    LegacyEncryptedLoose
+    LegacyMultipartLoose
+    ChangedSource
+    SenderNotOwner
+}
+
+pub fn CopyDenial.code(d: CopyDenial) -> str {
+    match d {
+        .NotSharedDrive => "copy_not_shared_drive"
+        .InvalidAccount => "copy_invalid_account"
+        .InvalidSource => "copy_invalid_source"
+        .ManagedRevisionMissing => "copy_managed_revision_missing"
+        .RawIdentityInvalid => "copy_raw_identity_invalid"
+        .AccountMismatch => "copy_account_mismatch"
+        .DestinationUnavailable => "copy_destination_unavailable"
+        .NotMyDrive => "copy_not_my_drive"
+        .MembershipDenied => "copy_membership_denied"
+        .NativePhoto => "copy_native_photo"
+        .NoDocument => "copy_no_document"
+        .InternalPart => "copy_internal_part"
+        .Protected => "copy_protected"
+        .Restricted => "copy_restricted"
+        .NoForwards => "copy_no_forwards"
+        .Ephemeral => "copy_ephemeral"
+        .PaidMedia => "copy_paid_media"
+        .VaultEncrypted => "copy_vault_encrypted"
+        .LegacyEncryptedLoose => "copy_legacy_encrypted_loose"
+        .LegacyMultipartLoose => "copy_legacy_multipart_loose"
+        .ChangedSource => "copy_changed_source"
+        .SenderNotOwner => "copy_sender_not_owner",
+    }
+}
+
+pub fn CopyDenial.message(d: CopyDenial) -> str {
+    match d {
+        .NotSharedDrive => "Telegram does not allow this attachment to be saved"
+        .InvalidAccount => "copy selection is missing its account"
+        .InvalidSource => "This attachment cannot be copied"
+        .ManagedRevisionMissing => "This attachment changed. Refresh the source and choose the file again"
+        .RawIdentityInvalid => "This attachment changed. Refresh the source and choose the file again"
+        .AccountMismatch => "the copy destination belongs to another account"
+        .DestinationUnavailable => "The destination folder is no longer available"
+        .NotMyDrive => "copies can only be saved to My Drive"
+        .MembershipDenied => "you no longer have access to this shared drive"
+        .NativePhoto => "Telegram does not allow this attachment to be saved"
+        .NoDocument => "Telegram does not allow this attachment to be saved"
+        .InternalPart => "This attachment is an internal part of a larger file"
+        .Protected => "Telegram does not allow this attachment to be saved"
+        .Restricted => "Telegram does not allow this attachment to be saved"
+        .NoForwards => "Telegram does not allow this attachment to be saved"
+        .Ephemeral => "Telegram does not allow this attachment to be saved"
+        .PaidMedia => "Telegram does not allow this attachment to be saved"
+        .VaultEncrypted => "encrypted files cannot be copied to another drive"
+        .LegacyEncryptedLoose => "encrypted shared files must be managed before copying"
+        .LegacyMultipartLoose => "multipart shared files must be managed before copying"
+        .ChangedSource => "This attachment changed. Refresh the source and choose the file again"
+        .SenderNotOwner => "Only the uploader can manage this file in a shared drive",
+    }
+}
+
+/// Selected source persisted with a copy job. `managed` pins a logical
+/// revision; a loose attachment pins its raw message identity instead.
+pub struct CopySelection {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub file_id: str = ""
+    pub revision: i64 = 0
+    pub msg_id: i64 = 0
+    pub identity: str = ""
+    pub managed: bool = true
+}
+
+pub fn valid_raw_identity(identity: str) -> bool {
+    if !identity.starts_with(RAW_IDENTITY_PREFIX) {
+        return false
+    }
+    let hash = identity[4..identity.len()]
+    if hash.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < hash.len() {
+        let b = hash.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let lower = b >= 'a' && b <= 'f'
+        if !digit && !lower {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_copy_selection(sel: CopySelection) -> Result<(), CopyDenial> {
+    if sel.account_id <= 0 {
+        return .Err(.InvalidAccount)
+    }
+    if sel.drive_id <= 0 || sel.file_id.is_empty() || sel.msg_id <= 0 || sel.msg_id > MAX_TELEGRAM_MSG_ID {
+        return .Err(.InvalidSource)
+    }
+    if sel.managed {
+        if sel.revision <= 0 || sel.identity != MANAGED_IDENTITY {
+            return .Err(.ManagedRevisionMissing)
+        }
+        return .Ok(())
+    }
+    if sel.revision != 0 || !valid_raw_identity(sel.identity) {
+        return .Err(.RawIdentityInvalid)
+    }
+    .Ok(())
+}
+
+/// The personal drive receiving a copy.
+pub struct CopyTarget {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub parent_id: str = "/"
+    pub personal: bool = false
+    pub parent_exists: bool = true
+}
+
+/// Live media facts attached to the selected source message.
+pub struct CopyMedia {
+    pub native_photo: bool = false
+    pub has_media: bool = true
+    pub has_document: bool = true
+    pub document_id: i64 = 0
+    pub size: u64 = 0
+    pub encrypted: bool = false
+    pub vault_encrypted: bool = false
+    pub multipart: bool = false
+    pub internal_part: bool = false
+    pub part_index: u32 = 0
+    pub part_count: u32 = 1
+    pub protected: bool = false
+    pub restricted: bool = false
+    pub no_forwards: bool = false
+    pub ttl_seconds: i64 = 0
+    pub auto_delete_seconds: i64 = 0
+    pub paid: bool = false
+    pub photo_size_type: str = ""
+    pub sender_id: i64 = 0
+    pub actor_id: i64 = 0
+}
+
+/// Everything checked at copy preparation and rechecked before a send.
+pub struct CopyContext {
+    pub source: CopySelection = CopySelection {}
+    pub target: CopyTarget = CopyTarget {}
+    pub media: CopyMedia = CopyMedia {}
+    pub source_shared: bool = true
+    pub member_can_read: bool = true
+    pub live_managed: bool = true
+    pub live_revision: i64 = 0
+    pub live_document_id: i64 = 0
+    pub live_size: u64 = 0
+    pub claim_loose_source: bool = true
+}
+
+/// Returns `None` when the copy is allowed, or the first denial in a stable
+/// order. Rejection reasons are operation codes, never display text.
+pub fn copy_forbidden(ctx: CopyContext) -> Option<CopyDenial> {
+    match validate_copy_selection(ctx.source) {
+        .Ok(_) => {}
+        .Err(denial) => return .Some(denial),
+    }
+    if !ctx.source_shared {
+        return .Some(.NotSharedDrive)
+    }
+    if ctx.target.account_id <= 0 || ctx.target.account_id != ctx.source.account_id {
+        return .Some(.AccountMismatch)
+    }
+    if ctx.target.drive_id <= 0 || !ctx.target.personal || ctx.target.drive_id == ctx.source.drive_id {
+        return .Some(.NotMyDrive)
+    }
+    if !ctx.target.parent_exists {
+        return .Some(.DestinationUnavailable)
+    }
+    if !ctx.member_can_read {
+        return .Some(.MembershipDenied)
+    }
+    let media = ctx.media
+    if media.native_photo {
+        return .Some(.NativePhoto)
+    }
+    if !media.has_media || !media.has_document || media.document_id <= 0 || media.size == 0 || !media.photo_size_type.is_empty() {
+        return .Some(.NoDocument)
+    }
+    if media.internal_part || media.part_index > 0 || media.part_count > 1 {
+        return .Some(.InternalPart)
+    }
+    if media.protected {
+        return .Some(.Protected)
+    }
+    if media.restricted {
+        return .Some(.Restricted)
+    }
+    if media.no_forwards {
+        return .Some(.NoForwards)
+    }
+    if media.ttl_seconds != 0 || media.auto_delete_seconds != 0 {
+        return .Some(.Ephemeral)
+    }
+    if media.paid {
+        return .Some(.PaidMedia)
+    }
+    if media.vault_encrypted {
+        return .Some(.VaultEncrypted)
+    }
+    if !ctx.source.managed {
+        if media.encrypted {
+            return .Some(.LegacyEncryptedLoose)
+        }
+        if media.multipart {
+            return .Some(.LegacyMultipartLoose)
+        }
+        if ctx.claim_loose_source && (media.sender_id <= 0 || media.actor_id <= 0 || media.sender_id != media.actor_id) {
+            return .Some(.SenderNotOwner)
+        }
+    }
+    if ctx.live_document_id <= 0 || ctx.live_document_id != media.document_id || ctx.live_size != media.size {
+        return .Some(.ChangedSource)
+    }
+    if ctx.source.managed && (ctx.live_revision <= 0 || ctx.live_revision != ctx.source.revision) {
+        return .Some(.ChangedSource)
+    }
+    .None
+}
+
+pub fn copy_allowed(ctx: CopyContext) -> bool {
+    copy_forbidden(ctx) is .None
+}
+
+/// Re-runs every check with the live membership and protection state. The
+/// worker calls this inside the write admission immediately before a send.
+pub fn recheck_copy_for_send(
+    ctx: CopyContext,
+    live_member_can_read: bool,
+    live_protected: bool,
+) -> Result<(), CopyDenial> {
+    let refreshed = CopyContext {
+        source: ctx.source.clone(),
+        target: ctx.target.clone(),
+        media: CopyMedia {
+            native_photo: ctx.media.native_photo,
+            has_media: ctx.media.has_media,
+            has_document: ctx.media.has_document,
+            document_id: ctx.media.document_id,
+            size: ctx.media.size,
+            encrypted: ctx.media.encrypted,
+            vault_encrypted: ctx.media.vault_encrypted,
+            multipart: ctx.media.multipart,
+            internal_part: ctx.media.internal_part,
+            part_index: ctx.media.part_index,
+            part_count: ctx.media.part_count,
+            protected: live_protected,
+            restricted: ctx.media.restricted,
+            no_forwards: ctx.media.no_forwards,
+            ttl_seconds: ctx.media.ttl_seconds,
+            auto_delete_seconds: ctx.media.auto_delete_seconds,
+            paid: ctx.media.paid,
+            photo_size_type: ctx.media.photo_size_type.clone(),
+            sender_id: ctx.media.sender_id,
+            actor_id: ctx.media.actor_id,
+        },
+        source_shared: ctx.source_shared,
+        member_can_read: live_member_can_read,
+        live_managed: ctx.live_managed,
+        live_revision: ctx.live_revision,
+        live_document_id: ctx.live_document_id,
+        live_size: ctx.live_size,
+        claim_loose_source: ctx.claim_loose_source,
+    }
+    match copy_forbidden(refreshed) {
+        .Some(denial) => .Err(denial),
+        .None => .Ok(()),
+    }
+}
+
+priv fn base_context() -> CopyContext {
+    CopyContext {
+        source: CopySelection {
+            account_id: 7,
+            drive_id: 300,
+            file_id: "f:100",
+            revision: 2,
+            msg_id: 41,
+            identity: MANAGED_IDENTITY,
+            managed: true,
+        },
+        target: CopyTarget {
+            account_id: 7,
+            drive_id: 900,
+            parent_id: "/Saved",
+            personal: true,
+            parent_exists: true,
+        },
+        media: CopyMedia {
+            document_id: 5001,
+            size: 4096,
+            sender_id: 7,
+            actor_id: 7,
+        },
+        live_revision: 2,
+        live_document_id: 5001,
+        live_size: 4096,
+    }
+}
+
+test "a managed shared revision can be saved to My Drive" {
+    let ctx = base_context()
+    assert copy_allowed(ctx)
+    assert copy_forbidden(ctx) is .None
+    assert recheck_copy_for_send(ctx, true, false) is .Ok(_)
+    assert CopyDenial.NativePhoto.code() == "copy_native_photo"
+}
+
+test "copy selection validates managed revision and raw identity" {
+    let managed = base_context().source
+    assert validate_copy_selection(managed) is .Ok(_)
+    let no_revision = CopySelection { account_id: 7, drive_id: 300, file_id: "f:100", msg_id: 41, identity: MANAGED_IDENTITY }
+    assert validate_copy_selection(no_revision) is .Err(.ManagedRevisionMissing)
+    let bad_account = CopySelection { account_id: 0, drive_id: 300, file_id: "f:100", msg_id: 41, identity: MANAGED_IDENTITY, revision: 1 }
+    assert validate_copy_selection(bad_account) is .Err(.InvalidAccount)
+    let loose = CopySelection {
+        account_id: 7,
+        drive_id: 300,
+        file_id: "f:100",
+        msg_id: 41,
+        identity: "raw:0000000000000000000000000000000000000000000000000000000000000000",
+        managed: false,
+    }
+    assert validate_copy_selection(loose) is .Ok(_)
+    assert valid_raw_identity("raw:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !valid_raw_identity("raw:xyz")
+    let bad_loose = CopySelection { identity: "raw:short", managed: false, account_id: 7, drive_id: 300, file_id: "f:100", msg_id: 41 }
+    assert validate_copy_selection(bad_loose) is .Err(.RawIdentityInvalid)
+}
+
+test "copy eligibility rejects unsupported content classes" {
+    let ctx = base_context()
+    ctx.media.native_photo = true
+    assert copy_forbidden(ctx) is .Some(.NativePhoto)
+    ctx.media.native_photo = false
+    ctx.media.has_media = false
+    assert copy_forbidden(ctx) is .Some(.NoDocument)
+    ctx.media.has_media = true
+    ctx.media.internal_part = true
+    assert copy_forbidden(ctx) is .Some(.InternalPart)
+    ctx.media.internal_part = false
+    ctx.media.part_count = 2
+    assert copy_forbidden(ctx) is .Some(.InternalPart)
+    ctx.media.part_count = 1
+    ctx.media.protected = true
+    assert copy_forbidden(ctx) is .Some(.Protected)
+    ctx.media.protected = false
+    ctx.media.restricted = true
+    assert copy_forbidden(ctx) is .Some(.Restricted)
+    ctx.media.restricted = false
+    ctx.media.no_forwards = true
+    assert copy_forbidden(ctx) is .Some(.NoForwards)
+    ctx.media.no_forwards = false
+    ctx.media.ttl_seconds = 30
+    assert copy_forbidden(ctx) is .Some(.Ephemeral)
+    ctx.media.ttl_seconds = 0
+    ctx.media.paid = true
+    assert copy_forbidden(ctx) is .Some(.PaidMedia)
+    ctx.media.paid = false
+    ctx.media.vault_encrypted = true
+    assert copy_forbidden(ctx) is .Some(.VaultEncrypted)
+}
+
+test "legacy encrypted and multipart loose files are rejected" {
+    let ctx = base_context()
+    ctx.source.managed = false
+    ctx.source.revision = 0
+    ctx.source.identity = "raw:0000000000000000000000000000000000000000000000000000000000000000"
+    ctx.media.encrypted = true
+    assert copy_forbidden(ctx) is .Some(.LegacyEncryptedLoose)
+    ctx.media.encrypted = false
+    ctx.media.multipart = true
+    assert copy_forbidden(ctx) is .Some(.LegacyMultipartLoose)
+    ctx.media.multipart = false
+    ctx.media.sender_id = 99
+    assert copy_forbidden(ctx) is .Some(.SenderNotOwner)
+    ctx.media.sender_id = 7
+    assert copy_allowed(ctx)
+}
+
+test "copy scope, destination and revision drift are rejected" {
+    let ctx = base_context()
+    ctx.source_shared = false
+    assert copy_forbidden(ctx) is .Some(.NotSharedDrive)
+    ctx.source_shared = true
+    ctx.target.account_id = 8
+    assert copy_forbidden(ctx) is .Some(.AccountMismatch)
+    ctx.target.account_id = 7
+    ctx.target.personal = false
+    assert copy_forbidden(ctx) is .Some(.NotMyDrive)
+    ctx.target.personal = true
+    ctx.target.parent_exists = false
+    assert copy_forbidden(ctx) is .Some(.DestinationUnavailable)
+    ctx.target.parent_exists = true
+    ctx.member_can_read = false
+    assert copy_forbidden(ctx) is .Some(.MembershipDenied)
+    ctx.member_can_read = true
+    ctx.live_revision = 3
+    assert copy_forbidden(ctx) is .Some(.ChangedSource)
+    ctx.live_revision = 2
+    ctx.live_document_id = 5002
+    assert copy_forbidden(ctx) is .Some(.ChangedSource)
+    ctx.live_document_id = 5001
+    ctx.live_size = 8192
+    assert copy_forbidden(ctx) is .Some(.ChangedSource)
+    ctx.live_size = 4096
+    assert recheck_copy_for_send(ctx, false, false) is .Err(.MembershipDenied)
+    assert recheck_copy_for_send(ctx, true, true) is .Err(.Protected)
+}

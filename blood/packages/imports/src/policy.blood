@@ -1,0 +1,195 @@
+//! Import ignore policy, archive classification and safe relative paths.
+//!
+//! Mirrors backend/services/file/import_policy.go: the keep/ignore decision is
+//! deliberately conservative so ambiguous output folders (build, dist, target,
+//! vendor) are still imported, while generated caches and OS sidecars are
+//! pruned.
+
+namespace tdrive.imports
+
+@derive(Copy, Eq)
+pub enum ArchiveKind {
+    Zip
+    Tar
+    TarGz
+}
+
+/// Classify a selected path by its supported archive extension (case-insensitive).
+pub fn classify_archive(path: str) -> Option<ArchiveKind> {
+    let lower = std.text.lower(path)
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return .Some(.TarGz)
+    }
+    if lower.ends_with(".zip") {
+        return .Some(.Zip)
+    }
+    if lower.ends_with(".tar") {
+        return .Some(.Tar)
+    }
+    .None
+}
+
+pub fn is_archive(path: str) -> bool {
+    classify_archive(path) is .Some(_)
+}
+
+/// The folder name an extracted archive imports into: its base name without the
+/// archive extension (e.g. `backup.tar.gz` -> `backup`).
+pub fn archive_folder_name(path: str) -> str {
+    let base = archive_base_name(path)
+    let lower = std.text.lower(base)
+    if lower.ends_with(".tar.gz") {
+        let stem: str = base[0..base.len() - 7].clone()
+        return stem
+    }
+    if lower.ends_with(".tgz") || lower.ends_with(".tar") || lower.ends_with(".zip") {
+        let stem: str = base[0..base.len() - 4].clone()
+        return stem
+    }
+    base
+}
+
+priv fn archive_base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        let c = path.byte(i - 1)
+        if c == '/' || c == '\\' {
+            break
+        }
+        i -= 1
+    }
+    let part = path[i..path.len()]
+    part.clone()
+}
+
+/// Conservative ignore policy for generated or OS-sidecar names.
+pub fn is_ignored_import_name(name: str, directory: bool) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(name)
+    if lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || lower == ".localized" {
+        return true
+    }
+    if lower.starts_with("._") {
+        return true
+    }
+    if directory {
+        if lower == ".cache" || lower == ".git" || lower == ".hg" || lower == ".mypy_cache" || lower == ".nox" || lower == ".pytest_cache" || lower == ".ruff_cache" || lower == ".svn" || lower == ".tox" || lower == ".venv" || lower == "__macosx" || lower == "__pycache__" || lower == "node_modules" {
+            return true
+        }
+    }
+    lower.ends_with(".pyc") || lower.ends_with(".pyo") || lower.ends_with(".tsbuildinfo")
+}
+
+/// The first excluded path prefix. Callers use the prefix as a set key so one
+/// pruned cache tree counts as one ignored entry, even when an archive lists
+/// every descendant separately.
+pub fn ignored_archive_root(rel_path: str, entry_is_dir: bool) -> Option<str> {
+    let segments = rel_path.split("/")
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < segments.len() {
+        let part = segments[i]
+        if !part.is_empty() && part != "." {
+            kept.push(part.clone())
+            let directory = i + 1 < segments.len() || entry_is_dir
+            if is_ignored_import_name(part, directory) {
+                return .Some(std.text.join(kept, "/"))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn is_ignored_archive_path(rel_path: str, entry_is_dir: bool) -> bool {
+    ignored_archive_root(rel_path, entry_is_dir) is .Some(_)
+}
+
+/// Normalize an archive member name to a safe, forward-slash relative path.
+/// Returns `.None` for absolute paths (POSIX or drive-letter), any `..` segment
+/// and empty names; the caller skips such entries (zip-slip protection).
+pub fn sanitize_archive_path(name: str) -> Option<str> {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.len() >= 2 && trimmed.byte(1) == ':' {
+        let first = trimmed.byte(0)
+        if (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') {
+            return .None
+        }
+    }
+    if trimmed.byte(0) == '/' || trimmed.byte(0) == '\\' {
+        return .None
+    }
+    let normalized = std.text.replace_ascii_byte(trimmed, '\\', '/')
+    let parts = normalized.split("/")
+    let kept: Vec<str> = []
+    for part in parts {
+        let segment = part.clone()
+        if segment.is_empty() || segment == "." {
+            continue
+        }
+        if segment == ".." {
+            return .None
+        }
+        kept.push(segment)
+    }
+    if kept.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(kept, "/"))
+}
+
+test "archive classification is case-insensitive" {
+    assert classify_archive("a/b/ZIP") is .None
+    assert classify_archive("backup.zip") is .Some(.Zip)
+    assert classify_archive("backup.tar") is .Some(.Tar)
+    assert classify_archive("backup.TAR.GZ") is .Some(.TarGz)
+    assert classify_archive("backup.tgz") is .Some(.TarGz)
+    assert is_archive("x.zip")
+    assert !is_archive("x.txt")
+}
+
+test "archive folder names strip supported extensions" {
+    assert archive_folder_name("backup.tar.gz") == "backup"
+    assert archive_folder_name("/tmp/Backup.TGZ") == "Backup"
+    assert archive_folder_name("photos.zip") == "photos"
+    assert archive_folder_name("archive.rar") == "archive.rar"
+}
+
+test "archive paths reject traversal and absolute names" {
+    assert sanitize_archive_path("../evil.txt") is .None
+    assert sanitize_archive_path("a/../../evil.txt") is .None
+    assert sanitize_archive_path("/etc/passwd") is .None
+    assert sanitize_archive_path("C:\\Windows\\x") is .None
+    assert sanitize_archive_path("a\\b\\\\c.txt") is .Some("a/b/c.txt")
+    assert sanitize_archive_path("./nested/./x.txt") is .Some("nested/x.txt")
+    assert sanitize_archive_path("") is .None
+    assert sanitize_archive_path(".") is .None
+}
+
+test "ignore policy preserves legitimate output folders" {
+    assert is_ignored_import_name(".GIT", true)
+    assert is_ignored_import_name("node_modules", true)
+    assert is_ignored_import_name("BYTECODE.PYC", false)
+    assert is_ignored_import_name(".DS_Store", false)
+    assert is_ignored_import_name("._sidecar", false)
+    assert !is_ignored_import_name("build", true)
+    assert !is_ignored_import_name("dist", true)
+    assert !is_ignored_import_name("target", true)
+    assert !is_ignored_import_name("vendor", true)
+    assert !is_ignored_import_name(" .git", true)
+    assert !is_ignored_import_name("node_modules ", true)
+    assert !is_ignored_import_name("cache.json", false)
+}
+
+test "ignored archive roots collapse a pruned tree" {
+    assert ignored_archive_root("project/.git/objects/ab", false) is .Some("project/.git")
+    assert ignored_archive_root("node_modules/pkg/index.js", false) is .Some("node_modules")
+    assert ignored_archive_root("cache.json", false) is .None
+    assert is_ignored_archive_path("Project/x.pyc", false)
+    assert !is_ignored_archive_path("Project/build/keep.txt", false)
+}

@@ -1,0 +1,6 @@
+//! TDrive shared drives: membership and scope safety, invite joins, personal
+//! drive setup, per-drive encryption policy and Copy to My Drive receipts.
+
+namespace tdrive.shared
+
+pub const PACKAGE_VERSION: str = "0.1.0"

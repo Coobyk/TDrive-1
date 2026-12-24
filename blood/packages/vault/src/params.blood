@@ -1,0 +1,360 @@
+//! Bounded Argon2id parameters and strict JSON metadata for the vault.
+//!
+//! The JSON string is stored beside a wrapped master key. Parsing is strict:
+//! at most 1,024 bytes, unknown and duplicate fields are rejected, trailing
+//! JSON documents are rejected, and legacy records that omit `kdf` select
+//! Argon2id. Serialization is deterministic.
+//!
+//! Bounds are checked before any Argon2id derivation so hostile metadata cannot
+//! multiply memory or CPU cost: memory is 16-256 MiB, iterations 1-10, lanes
+//! 1-16, salt length 16-64 bytes and the derived key length is exactly 32.
+
+namespace tdrive.vault
+
+/// Maximum serialized KDF parameter metadata accepted from untrusted storage.
+pub const MAX_KDF_PARAMS_JSON_BYTES: u64 = 1024
+
+pub const MIN_MEMORY_KIB: u32 = 16 * 1024
+pub const MAX_MEMORY_KIB: u32 = 256 * 1024
+pub const MIN_ITERATIONS: u32 = 1
+pub const MAX_ITERATIONS: u32 = 10
+pub const MIN_PARALLELISM: u32 = 1
+pub const MAX_PARALLELISM: u32 = 16
+pub const MIN_SALT_LEN: u32 = 16
+pub const MAX_SALT_LEN: u32 = 64
+pub const KEY_LEN: u32 = 32
+
+/// Argon2id key-derivation parameters. Defaults target interactive unlock
+/// (64 MiB, three iterations, four lanes) with a 16-byte salt and 32-byte KEK.
+@derive(Copy, Eq)
+pub struct KdfParams {
+    pub memory_kib: u32 = 65_536
+    pub iterations: u32 = 3
+    pub parallelism: u32 = 4
+    pub key_len: u32 = 32
+    pub salt_len: u32 = 16
+}
+
+pub fn KdfParams.default() -> KdfParams {
+    KdfParams {}
+}
+
+pub fn KdfParams.is_valid(p: KdfParams) -> bool {
+    p.memory_kib >= MIN_MEMORY_KIB && p.memory_kib <= MAX_MEMORY_KIB
+        && p.iterations >= MIN_ITERATIONS && p.iterations <= MAX_ITERATIONS
+        && p.parallelism >= MIN_PARALLELISM && p.parallelism <= MAX_PARALLELISM
+        && p.key_len == KEY_LEN
+        && p.salt_len >= MIN_SALT_LEN && p.salt_len <= MAX_SALT_LEN
+}
+
+pub fn KdfParams.validate(p: KdfParams) fails { tdrive.core.Error } {
+    if !p.is_valid() {
+        fail tdrive.core.Error.InvalidInput("invalid KDF parameters")
+    }
+}
+
+/// Deterministic JSON form. Field order and escaping are fixed so two equal
+/// parameter sets always serialize to identical bytes.
+pub fn KdfParams.encode(p: KdfParams) -> str {
+    let out: str = ""
+    out.push("{\"kdf\":\"argon2id\",\"memory\":")
+    out.push_u64(p.memory_kib.to_u64())
+    out.push(",\"time\":")
+    out.push_u64(p.iterations.to_u64())
+    out.push(",\"parallelism\":")
+    out.push_u64(p.parallelism.to_u64())
+    out.push(",\"key_len\":")
+    out.push_u64(p.key_len.to_u64())
+    out.push(",\"salt_len\":")
+    out.push_u64(p.salt_len.to_u64())
+    out.push("}")
+    out
+}
+
+/// Parses strict KDF metadata. A missing `kdf` field keeps legacy records
+/// readable and selects Argon2id; an explicit empty, null or other KDF is
+/// rejected with `not_supported`.
+pub fn KdfParams.parse(json: str) -> KdfParams fails { tdrive.core.Error } {
+    if json.len() > MAX_KDF_PARAMS_JSON_BYTES {
+        fail tdrive.core.Error.InvalidInput("KDF parameters exceed 1024 bytes")
+    }
+    let src = std.bytes.of_str(json)
+    let parsed: Result<KdfParams, tdrive.core.Error> = try {
+        parse_params_object(src)?
+    } catch {
+        std.json.Bad { .. } => Result.Err(tdrive.core.Error.InvalidInput("malformed KDF parameters")),
+    }
+    match parsed {
+        .Ok(params) => params,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn parse_params_object(src: [u8]) -> Result<KdfParams, tdrive.core.Error> fails { std.json.Bad } {
+    let probe = std.json.Cursor.new(src)
+    if probe.kind()? != .Object {
+        return .Err(tdrive.core.Error.InvalidInput("KDF parameters must be a JSON object"))
+    }
+
+    let iter = std.json.Cursor.new(src)
+    let memory: u64 = 0
+    let time: u64 = 0
+    let parallelism: u64 = 0
+    let key_len: u64 = 0
+    let salt_len: u64 = 0
+    let saw_memory = false
+    let saw_time = false
+    let saw_parallelism = false
+    let saw_key_len = false
+    let saw_salt_len = false
+    let saw_kdf = false
+    let done = false
+
+    while !done {
+        let next = iter.next_field()?
+        if next is .Some(field) {
+            let key = field.key_str()?
+            if key == "kdf" {
+                if saw_kdf {
+                    return .Err(tdrive.core.Error.InvalidInput("duplicate KDF parameter"))
+                }
+                saw_kdf = true
+                let kind = field.value.kind()?
+                if kind == .Null {
+                    return .Err(tdrive.core.Error.NotSupported)
+                }
+                if kind != .Str {
+                    return .Err(tdrive.core.Error.InvalidInput("invalid kdf field"))
+                }
+                let name = field.value.as_str()?
+                if name != "argon2id" {
+                    return .Err(tdrive.core.Error.NotSupported)
+                }
+            } else if key == "memory" {
+                if saw_memory {
+                    return .Err(tdrive.core.Error.InvalidInput("duplicate KDF parameter"))
+                }
+                saw_memory = true
+                memory = field.value.as_u64()?
+            } else if key == "time" {
+                if saw_time {
+                    return .Err(tdrive.core.Error.InvalidInput("duplicate KDF parameter"))
+                }
+                saw_time = true
+                time = field.value.as_u64()?
+            } else if key == "parallelism" {
+                if saw_parallelism {
+                    return .Err(tdrive.core.Error.InvalidInput("duplicate KDF parameter"))
+                }
+                saw_parallelism = true
+                parallelism = field.value.as_u64()?
+            } else if key == "key_len" {
+                if saw_key_len {
+                    return .Err(tdrive.core.Error.InvalidInput("duplicate KDF parameter"))
+                }
+                saw_key_len = true
+                key_len = field.value.as_u64()?
+            } else if key == "salt_len" {
+                if saw_salt_len {
+                    return .Err(tdrive.core.Error.InvalidInput("duplicate KDF parameter"))
+                }
+                saw_salt_len = true
+                salt_len = field.value.as_u64()?
+            } else {
+                return .Err(tdrive.core.Error.InvalidInput("unknown KDF parameter"))
+            }
+        } else {
+            done = true
+        }
+    }
+
+    let checker = std.json.Cursor.new(src)
+    checker.skip_value()?
+    if !checker.at_end() {
+        return .Err(tdrive.core.Error.InvalidInput("trailing data in KDF parameters"))
+    }
+
+    let max_u32: u64 = 4_294_967_295
+    if memory > max_u32 || time > max_u32 || parallelism > max_u32 || key_len > max_u32 || salt_len > max_u32 {
+        return .Err(tdrive.core.Error.InvalidInput("invalid KDF parameters"))
+    }
+
+    let params = KdfParams {
+        memory_kib: memory.to_u32(),
+        iterations: time.to_u32(),
+        parallelism: parallelism.to_u32(),
+        key_len: key_len.to_u32(),
+        salt_len: salt_len.to_u32(),
+    }
+    if !params.is_valid() {
+        return .Err(tdrive.core.Error.InvalidInput("invalid KDF parameters"))
+    }
+    .Ok(params)
+}
+
+/// Derives a 32-byte KEK with Argon2id. Bounds and salt shape are validated
+/// before the derived memory cost is allocated.
+pub fn derive_kek(password: str, salt: [u8], params: KdfParams) -> [u8; 32] fails { tdrive.core.Error } {
+    params.validate()?
+    if salt.len() != params.salt_len.to_u64()
+        || salt.len() < MIN_SALT_LEN.to_u64()
+        || salt.len() > MAX_SALT_LEN.to_u64() {
+        fail tdrive.core.Error.InvalidInput("invalid KDF salt")
+    }
+    let out: [u8; 32] = [0; 32]
+    let password_bytes = std.bytes.of_str(password)
+    try {
+        std.crypto.argon2id_into(
+            password_bytes,
+            salt,
+            params.memory_kib,
+            params.iterations,
+            params.parallelism,
+            mut out,
+        )?
+    } catch {
+        _ => fail tdrive.core.Error.InvalidInput("Argon2id derivation failed"),
+    }
+    out
+}
+
+/// Fast parameters used by tests (16 MiB, one iteration, one lane).
+priv fn fast_params() -> KdfParams {
+    KdfParams {
+        memory_kib: 16_384,
+        iterations: 1,
+        parallelism: 1,
+        key_len: 32,
+        salt_len: 16,
+    }
+}
+
+priv fn parse_params_result(json: str) -> Result<KdfParams, tdrive.core.Error> {
+    try {
+        Result.Ok(KdfParams.parse(json)?)
+    } catch {
+        tdrive.core.Error.InvalidInput(message) => Result.Err(tdrive.core.Error.InvalidInput(message)),
+        tdrive.core.Error.NotSupported => Result.Err(tdrive.core.Error.NotSupported),
+        _ => Result.Err(tdrive.core.Error.Protocol("unexpected KDF parse failure")),
+    }
+}
+
+test "default KDF parameters are bounded and serialize deterministically" {
+    let params = KdfParams.default()
+    assert params.is_valid()
+    assert params.memory_kib == 65_536
+    assert params.iterations == 3
+    assert params.parallelism == 4
+    assert params.key_len == 32
+    assert params.salt_len == 16
+    let encoded = params.encode()
+    assert encoded == "{\"kdf\":\"argon2id\",\"memory\":65536,\"time\":3,\"parallelism\":4,\"key_len\":32,\"salt_len\":16}"
+    assert encoded == params.encode()
+    let parsed = KdfParams.parse(encoded)?
+    assert parsed == params
+}
+
+test "legacy KDF metadata without kdf selects argon2id" {
+    let parsed = KdfParams.parse("{\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}")?
+    assert parsed.is_valid()
+    assert parsed.memory_kib == 16_384
+    assert parsed.iterations == 1
+    assert parsed.parallelism == 1
+    assert parsed.encode().contains("\"kdf\":\"argon2id\"")
+    let spaced = KdfParams.parse("  {\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}  ")?
+    assert spaced.memory_kib == 16_384
+}
+
+test "strict KDF JSON rejects unknown, duplicate and trailing input" {
+    let unknown = parse_params_result("{\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16,\"surprise\":true}")
+    assert unknown.is_err()
+    let duplicate = parse_params_result("{\"memory\":16384,\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}")
+    assert duplicate.is_err()
+    let trailing = parse_params_result("{\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}{}")
+    assert trailing.is_err()
+    let array = parse_params_result("[]")
+    assert array.is_err()
+    let malformed = parse_params_result("{not json}")
+    assert malformed.is_err()
+
+    let padded: str = "{\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}"
+    let pad_index: u64 = 0
+    while pad_index < MAX_KDF_PARAMS_JSON_BYTES {
+        padded.push(" ")
+        pad_index += 1
+    }
+    assert parse_params_result(padded).is_err()
+}
+
+test "strict KDF JSON rejects unsupported and out-of-bounds parameters" {
+    let unsupported = parse_params_result("{\"kdf\":\"scrypt\",\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}")
+    if unsupported is .Err(err) {
+        assert err.code() == "not_supported"
+    } else {
+        assert false
+    }
+    let empty_kdf = parse_params_result("{\"kdf\":\"\",\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}")
+    if empty_kdf is .Err(err) {
+        assert err.code() == "not_supported"
+    } else {
+        assert false
+    }
+    let null_kdf = parse_params_result("{\"kdf\":null,\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}")
+    if null_kdf is .Err(err) {
+        assert err.code() == "not_supported"
+    } else {
+        assert false
+    }
+    assert parse_params_result("{\"memory\":0,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}").is_err()
+    assert parse_params_result("{\"memory\":4294967295,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}").is_err()
+    assert parse_params_result("{\"memory\":16384,\"time\":0,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}").is_err()
+    assert parse_params_result("{\"memory\":16384,\"time\":11,\"parallelism\":1,\"key_len\":32,\"salt_len\":16}").is_err()
+    assert parse_params_result("{\"memory\":16384,\"time\":1,\"parallelism\":0,\"key_len\":32,\"salt_len\":16}").is_err()
+    assert parse_params_result("{\"memory\":16384,\"time\":1,\"parallelism\":17,\"key_len\":32,\"salt_len\":16}").is_err()
+    assert parse_params_result("{\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":64,\"salt_len\":16}").is_err()
+    assert parse_params_result("{\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":15}").is_err()
+    assert parse_params_result("{\"memory\":16384,\"time\":1,\"parallelism\":1,\"key_len\":32,\"salt_len\":65}").is_err()
+}
+
+test "KDF bounds are rejected before derivation" {
+    let huge = KdfParams {
+        memory_kib: 4_294_967_295,
+        iterations: 1,
+        parallelism: 1,
+        key_len: 32,
+        salt_len: 16,
+    }
+    assert !huge.is_valid()
+    let rejected: Option<[u8; 32]> = try {
+        Option.Some(derive_kek("password", b"0123456789abcdef", huge)?)
+    } catch {
+        _ => Option.None,
+    }
+    assert rejected.is_none()
+
+    let too_many_iterations = KdfParams {
+        memory_kib: 16_384,
+        iterations: 100,
+        parallelism: 1,
+        key_len: 32,
+        salt_len: 16,
+    }
+    assert !too_many_iterations.is_valid()
+
+    let wrong_salt: Option<[u8; 32]> = try {
+        Option.Some(derive_kek("password", b"short", fast_params())?)
+    } catch {
+        _ => Option.None,
+    }
+    assert wrong_salt.is_none()
+}
+
+test "Argon2id keystream derivation is deterministic and password bound" {
+    let salt: [u8; 16] = b"0123456789abcdef"
+    let key_a = derive_kek("correct horse battery staple", salt, fast_params())?
+    let key_b = derive_kek("correct horse battery staple", salt, fast_params())?
+    let key_c = derive_kek("wrong horse battery staple", salt, fast_params())?
+    assert key_a == key_b
+    assert key_a != key_c
+    assert std.crypto.ct_eq(key_a, key_b)
+}

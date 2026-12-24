@@ -1,0 +1,564 @@
+//! Backup queue: claiming, retry backoff, concurrency and handoff scoping.
+//!
+//! One queue belongs to one `BackupScope`. Claims produce an `UploadRequest`
+//! carrying the account, drive, encryption policy and destination folder, so
+//! a drive switch cannot redirect an operation that is already in flight.
+//! Pause blocks new claims but waits for active work to finish. Restart
+//! recovery resumes staged work and holds uncertain uploads for an explicit
+//! retry.
+
+namespace tdrive.backup
+
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 8
+pub const DEFAULT_BASE_BACKOFF_SECS: i64 = 60
+pub const DEFAULT_MAX_BACKOFF_SECS: i64 = 3600
+pub const DEFAULT_CONCURRENCY: u32 = 2
+
+pub struct QueueOptions {
+    pub max_attempts: u32 = DEFAULT_MAX_ATTEMPTS
+    pub base_backoff_secs: i64 = DEFAULT_BASE_BACKOFF_SECS
+    pub max_backoff_secs: i64 = DEFAULT_MAX_BACKOFF_SECS
+    pub concurrency: u32 = DEFAULT_CONCURRENCY
+}
+
+pub struct Queue {
+    pub options: QueueOptions = QueueOptions {}
+    pub active: Vec<str> = []
+}
+
+pub struct UploadRequest {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub item_id: str = ""
+    pub source_path: str = ""
+    pub relative_path: str = ""
+    pub relative_dir: str = ""
+    pub size: u64 = 0
+    pub modified_at: i64 = 0
+    pub content_hash: str = ""
+    pub encrypt: bool = true
+    pub destination_parent_id: str = ""
+    pub destination_folder: str = ""
+    pub attempt: u32 = 1
+    pub staged_path: str = ""
+}
+
+pub fn UploadRequest.valid(req: UploadRequest) -> bool {
+    req.account_id != 0 && req.drive_id > 0 && !req.item_id.is_empty() && req.encrypt
+}
+
+pub fn UploadRequest.belongs_to(req: UploadRequest, scope: BackupScope) -> bool {
+    scope.account_id == req.account_id && scope.drive_id == req.drive_id
+}
+
+@derive(Eq)
+pub enum UploadOutcome {
+    Receipt { remote_id: str, remote_message_id: i64 }
+    Failed { error: str, retryable: bool }
+    Uncertain { error: str }
+    NotStarted { error: str }
+}
+
+@derive(Copy, Eq)
+pub enum StepOutcome {
+    Idle
+    Processed
+    Blocked
+}
+
+@derive(Copy, Eq)
+pub enum CancelOutcome {
+    Cancelled
+    InFlightHeld
+    NotFound
+    NotCancellable
+}
+
+pub struct EnqueueSummary {
+    pub added: u64 = 0
+    pub changed: u64 = 0
+    pub unchanged: u64 = 0
+    pub duplicates: u64 = 0
+    pub ignored: u64 = 0
+}
+
+pub struct RestartState {
+    pub ledger: Ledger = Ledger {}
+    pub queue: Queue = Queue {}
+    pub report: RecoveryReport = RecoveryReport {}
+}
+
+pub fn Queue.new(options: QueueOptions) -> Queue {
+    Queue { options: options.clone() }
+}
+
+pub fn Queue.active_count(q: Queue) -> u64 {
+    q.active.len()
+}
+
+pub fn Queue.is_settled(q: Queue) -> bool {
+    q.active.len() == 0
+}
+
+pub fn Queue.has_capacity(q: Queue) -> bool {
+    q.active.len() < q.options.concurrency.to_u64()
+}
+
+priv fn contains_id(ids: [str], item_id: str) -> bool {
+    for id in ids {
+        if id == item_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_active(mut q: Queue, item_id: str) {
+    let kept: Vec<str> = []
+    for id in q.active {
+        if id != item_id {
+            kept.push(id.clone())
+        }
+    }
+    q.active = kept
+}
+
+pub fn Queue.enqueue(mut q: Queue, mut l: Ledger, candidates: [tdrive.core.BackupItem], now: i64) -> EnqueueSummary {
+    let summary = EnqueueSummary {}
+    for candidate in candidates {
+        if !l.scope.valid() {
+            summary.ignored += 1
+            continue
+        }
+        let outcome = l.enqueue_item(candidate, now)
+        match outcome {
+            .Added => summary.added += 1
+            .Changed => summary.changed += 1
+            .Unchanged => summary.unchanged += 1
+            .DuplicateContent => summary.duplicates += 1
+            .IgnoredSize => summary.ignored += 1
+            .RejectedScope => summary.ignored += 1
+        }
+    }
+    summary
+}
+
+/// Pause blocks new claims. Active uploads are left alone so the caller can
+/// wait for `Queue.is_settled` before stopping or restarting.
+pub fn Queue.pause(mut q: Queue, mut l: Ledger) {
+    l.manual_paused = true
+}
+
+pub fn Queue.resume(mut q: Queue, mut l: Ledger) {
+    l.manual_paused = false
+}
+
+pub fn Queue.claim(mut q: Queue, mut l: Ledger, policy: UploadPolicy, now: i64) -> Result<Option<UploadRequest>, tdrive.core.Error> {
+    policy.validate()?
+    if !l.scope.valid() {
+        return .Err(tdrive.core.Error.InvalidInput("backup ledger scope is invalid"))
+    }
+    if l.manual_paused {
+        return .Ok(.None)
+    }
+    if !q.has_capacity() {
+        return .Ok(.None)
+    }
+    let i: u64 = 0
+    while i < l.records.len() {
+        let state = l.records[i].state.clone()
+        let eligible = if state == "discovered" || state == "staged" {
+            true
+        } else if state == "failed" {
+            if l.records[i].attempts >= q.options.max_attempts {
+                l.records[i].state = "paused".clone()
+                l.records[i].last_error = "retry attempts exhausted".clone()
+                l.records[i].next_retry_at = 0
+                l.records[i].updated_at = now
+                false
+            } else {
+                l.records[i].next_retry_at <= now
+            }
+        } else {
+            false
+        }
+        if !eligible {
+            i += 1
+            continue
+        }
+        let item_id = l.records[i].id.clone()
+        l.records[i].state = "uploading".clone()
+        l.records[i].updated_at = now
+        if !contains_id(q.active, item_id) {
+            q.active.push(item_id.clone())
+        }
+        let request = UploadRequest {
+            account_id: l.scope.account_id,
+            drive_id: l.scope.drive_id,
+            item_id: item_id,
+            source_path: l.records[i].source_path.clone(),
+            relative_path: l.records[i].relative_path.clone(),
+            relative_dir: l.records[i].relative_dir.clone(),
+            size: l.records[i].size,
+            modified_at: l.records[i].modified_at,
+            content_hash: l.records[i].content_hash.clone(),
+            encrypt: policy.encrypt,
+            destination_parent_id: policy.destination_parent_id.clone(),
+            destination_folder: policy.destination_folder.clone(),
+            attempt: l.records[i].attempts + 1,
+            staged_path: l.records[i].staged_path.clone()
+        }
+        return .Ok(.Some(request))
+    }
+    .Ok(.None)
+}
+
+/// Apply the outcome of one upload attempt. `NotStarted` returns the item to
+/// the queue without spending its retry budget; `Uncertain` holds it for an
+/// explicit retry because a send may have been accepted.
+pub fn Queue.complete(mut q: Queue, mut l: Ledger, item_id: str, outcome: UploadOutcome, now: i64) -> bool {
+    remove_active(mut q, item_id)
+    let .Some(idx) = l.find_item(item_id) else {
+        return false
+    }
+    match outcome {
+        .Receipt { remote_id, remote_message_id } => {
+            l.records[idx].state = "uploaded".clone()
+            l.records[idx].remote_id = remote_id.clone()
+            l.records[idx].remote_message_id = remote_message_id
+            l.records[idx].last_error = "".clone()
+            l.records[idx].next_retry_at = 0
+            l.records[idx].uncertain = false
+            l.records[idx].staged_path = "".clone()
+            l.records[idx].updated_at = now
+        }
+        .Failed { error, retryable } => {
+            let attempts = l.records[idx].attempts + 1
+            l.records[idx].attempts = attempts
+            l.records[idx].last_error = error.clone()
+            l.records[idx].uncertain = false
+            l.records[idx].updated_at = now
+            if retryable && attempts < q.options.max_attempts {
+                l.records[idx].state = "failed".clone()
+                l.records[idx].next_retry_at = now + backoff_delay_secs(q.options.base_backoff_secs, q.options.max_backoff_secs, attempts)
+            } else {
+                l.records[idx].state = "paused".clone()
+                l.records[idx].next_retry_at = 0
+            }
+        }
+        .Uncertain { error } => {
+            l.records[idx].attempts += 1
+            l.records[idx].state = "paused".clone()
+            l.records[idx].uncertain = true
+            l.records[idx].last_error = error.clone()
+            l.records[idx].next_retry_at = 0
+            l.records[idx].updated_at = now
+        }
+        .NotStarted { error } => {
+            if l.records[idx].staged_path.is_empty() {
+                l.records[idx].state = "discovered".clone()
+            } else {
+                l.records[idx].state = "staged".clone()
+            }
+            l.records[idx].last_error = error.clone()
+            l.records[idx].uncertain = false
+            l.records[idx].updated_at = now
+        }
+    }
+    true
+}
+
+/// Explicit retry resets failed, held or cancelled items, including their
+/// attempt counters. Known-uploaded and in-flight items are left untouched.
+pub fn Queue.retry_item(mut q: Queue, mut l: Ledger, item_id: str, now: i64) -> bool {
+    let .Some(idx) = l.find_item(item_id) else {
+        return false
+    }
+    let state = l.records[idx].state.clone()
+    if state == "uploaded" || state == "uploading" {
+        return false
+    }
+    l.records[idx].state = if l.records[idx].staged_path.is_empty() { "discovered".clone() } else { "staged".clone() }
+    l.records[idx].attempts = 0
+    l.records[idx].last_error = "".clone()
+    l.records[idx].next_retry_at = 0
+    l.records[idx].uncertain = false
+    l.records[idx].updated_at = now
+    true
+}
+
+/// Cancel queued work, or hold an in-flight upload as uncertain. A held
+/// uncertain upload requires an explicit retry instead of a blind resend.
+pub fn Queue.cancel_item(mut q: Queue, mut l: Ledger, item_id: str, now: i64) -> CancelOutcome {
+    let .Some(idx) = l.find_item(item_id) else {
+        return .NotFound
+    }
+    let state = l.records[idx].state.clone()
+    if state == "uploading" {
+        l.records[idx].state = "paused".clone()
+        l.records[idx].uncertain = true
+        l.records[idx].last_error = "cancelled during upload; remote outcome uncertain".clone()
+        l.records[idx].next_retry_at = 0
+        l.records[idx].updated_at = now
+        remove_active(mut q, item_id)
+        return .InFlightHeld
+    }
+    if state == "discovered" || state == "staged" || state == "failed" {
+        l.records[idx].state = "skipped".clone()
+        l.records[idx].last_error = "cancelled".clone()
+        l.records[idx].uncertain = false
+        l.records[idx].next_retry_at = 0
+        l.records[idx].updated_at = now
+        remove_active(mut q, item_id)
+        return .Cancelled
+    }
+    if state == "paused" && !l.records[idx].uncertain {
+        l.records[idx].state = "skipped".clone()
+        l.records[idx].last_error = "cancelled".clone()
+        l.records[idx].next_retry_at = 0
+        l.records[idx].updated_at = now
+        return .Cancelled
+    }
+    .NotCancellable
+}
+
+pub fn backoff_delay_secs(base: i64, max: i64, attempts: u32) -> i64 {
+    if base <= 0 {
+        return 0
+    }
+    let cap = if max < base { base } else { max }
+    if attempts <= 1 {
+        return base
+    }
+    let delay = base
+    let i: u32 = 1
+    while i < attempts && delay < cap {
+        if delay > cap / 2 {
+            delay = cap
+        } else {
+            delay *= 2
+        }
+        i += 1
+    }
+    if delay > cap { cap } else { delay }
+}
+
+/// Rebuild queue state after process restart given a loaded ledger. Staged
+/// work stays claimable; a leftover upload is held as uncertain and an
+/// exhausted failure becomes paused.
+pub fn restart_state(l: Ledger, options: QueueOptions, now: i64) -> RestartState {
+    let restored = l.clone()
+    let report = restored.recover(now)
+    let i: u64 = 0
+    while i < restored.records.len() {
+        if restored.records[i].state == "failed" && restored.records[i].attempts >= options.max_attempts {
+            restored.records[i].state = "paused".clone()
+            restored.records[i].last_error = "retry attempts exhausted".clone()
+            restored.records[i].next_retry_at = 0
+            restored.records[i].updated_at = now
+        }
+        i += 1
+    }
+    RestartState {
+        ledger: restored,
+        queue: Queue { options: options.clone() },
+        report: report
+    }
+}
+
+/// Claim one item, hand it to the uploader callback and record the outcome.
+pub fn Queue.run_step(mut q: Queue, mut l: Ledger, policy: UploadPolicy, now: i64, upload: UploadRequest -> UploadOutcome) -> StepOutcome {
+    let maybe = match q.claim(mut l, policy, now) {
+        .Ok(value) => value,
+        .Err(_) => return .Blocked
+    }
+    let .Some(request) = maybe else {
+        return .Idle
+    }
+    let item_id = request.item_id.clone()
+    let outcome = upload(request)
+    let _ = q.complete(mut l, item_id, outcome, now)
+    .Processed
+}
+
+priv fn photo_candidate(index: u64, hash: str) -> tdrive.core.BackupItem {
+    let name = "photo$index.jpg"
+    tdrive.core.BackupItem {
+        id: "id:$index",
+        source_path: "/p/$name",
+        relative_path: "p/$name",
+        size: 10 + index,
+        modified_at: 100 + index.to_i64(),
+        content_hash: hash.clone()
+    }
+}
+
+test "queue enqueues and respects pause and concurrency" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions { concurrency: 1 })
+    let candidates: Vec<tdrive.core.BackupItem> = [photo_candidate(1, "h1"), photo_candidate(2, "h2")]
+    let summary = q.enqueue(mut l, candidates, 100)
+    assert summary.added == 2
+    l.manual_paused = true
+    assert q.claim(mut l, UploadPolicy {}, 100)?.is_none()
+    l.manual_paused = false
+    let first = q.claim(mut l, UploadPolicy {}, 100)?
+    assert first.is_some()
+    let .Some(req) = first else { assert false; return }
+    assert req.account_id == 1
+    assert req.drive_id == 10
+    assert req.encrypt
+    assert req.destination_folder == "Photo backup"
+    assert q.active_count() == 1
+    assert !q.has_capacity()
+    assert q.claim(mut l, UploadPolicy {}, 100)?.is_none()
+    let done = q.complete(mut l, req.item_id, UploadOutcome.Receipt { remote_id: "f:1", remote_message_id: 42 }, 101)
+    assert done
+    assert q.is_settled()
+    let second = q.claim(mut l, UploadPolicy {}, 102)?
+    assert second.is_some()
+}
+
+test "queue pause waits for active upload and resume clears pause" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions {})
+    let _ = q.enqueue(mut l, [photo_candidate(1, "h1"), photo_candidate(2, "h2")], 100)
+    let .Some(req) = q.claim(mut l, UploadPolicy {}, 100)? else { assert false; return }
+    q.pause(mut l)
+    assert l.manual_paused
+    assert !q.is_settled()
+    let _ = q.complete(mut l, req.item_id, UploadOutcome.Receipt { remote_id: "f:1", remote_message_id: 1 }, 101)
+    assert q.is_settled()
+    assert q.claim(mut l, UploadPolicy {}, 102)?.is_none()
+    q.resume(mut l)
+    assert !l.manual_paused
+    assert q.claim(mut l, UploadPolicy {}, 103)?.is_some()
+}
+
+test "queue retries failures with exponential backoff and limits" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions { max_attempts: 3, base_backoff_secs: 60, max_backoff_secs: 100, concurrency: 2 })
+    let _ = q.enqueue(mut l, [photo_candidate(1, "h1")], 100)
+    let .Some(req) = q.claim(mut l, UploadPolicy {}, 100)? else { assert false; return }
+    let _ = q.complete(mut l, req.item_id, UploadOutcome.Failed { error: "network".clone(), retryable: true }, 101)
+    assert l.records[0].state == "failed"
+    assert l.records[0].attempts == 1
+    assert l.records[0].next_retry_at == 161
+    assert q.claim(mut l, UploadPolicy {}, 160)?.is_none()
+    let .Some(retry) = q.claim(mut l, UploadPolicy {}, 161)? else { assert false; return }
+    assert retry.attempt == 2
+    let _ = q.complete(mut l, retry.item_id, UploadOutcome.Failed { error: "network".clone(), retryable: true }, 162)
+    assert l.records[0].attempts == 2
+    assert l.records[0].next_retry_at == 262
+    let .Some(last) = q.claim(mut l, UploadPolicy {}, 262)? else { assert false; return }
+    let _ = q.complete(mut l, last.item_id, UploadOutcome.Failed { error: "network".clone(), retryable: true }, 263)
+    assert l.records[0].attempts == 3
+    assert l.records[0].state == "paused"
+    assert l.records[0].next_retry_at == 0
+    assert q.claim(mut l, UploadPolicy {}, 5000)?.is_none()
+    assert q.retry_item(mut l, "id:1", 5001)
+    assert l.records[0].attempts == 0
+    assert l.records[0].state == "discovered"
+}
+
+test "queue holds uncertain uploads and does not blindly retry" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions {})
+    let _ = q.enqueue(mut l, [photo_candidate(1, "h1")], 100)
+    let .Some(req) = q.claim(mut l, UploadPolicy {}, 100)? else { assert false; return }
+    let _ = q.complete(mut l, req.item_id, UploadOutcome.Uncertain { error: "timeout".clone() }, 101)
+    assert l.records[0].state == "paused"
+    assert l.records[0].uncertain
+    assert l.records[0].attempts == 1
+    assert q.is_settled()
+    assert q.claim(mut l, UploadPolicy {}, 10000)?.is_none()
+    assert q.retry_item(mut l, "id:1", 10001)
+    assert l.records[0].state == "discovered"
+    assert !l.records[0].uncertain
+    assert l.records[0].attempts == 0
+}
+
+test "queue cancellation returns a pre-send item without spending attempts" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions {})
+    let _ = q.enqueue(mut l, [photo_candidate(1, "h1"), photo_candidate(2, "h2")], 100)
+    let .Some(req) = q.claim(mut l, UploadPolicy {}, 100)? else { assert false; return }
+    let _ = q.complete(mut l, req.item_id, UploadOutcome.NotStarted { error: "cancelled".clone() }, 101)
+    assert l.records[0].state == "discovered"
+    assert l.records[0].attempts == 0
+    assert q.cancel_item(mut l, "id:2", 102) is .Cancelled
+    assert l.records[1].state == "skipped"
+    assert q.cancel_item(mut l, "missing", 102) is .NotFound
+}
+
+test "queue cancel during upload holds the item as uncertain" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions {})
+    let _ = q.enqueue(mut l, [photo_candidate(1, "h1")], 100)
+    let _ = q.claim(mut l, UploadPolicy {}, 100)?
+    assert q.cancel_item(mut l, "id:1", 101) is .InFlightHeld
+    assert l.records[0].state == "paused"
+    assert l.records[0].uncertain
+    assert q.is_settled()
+    assert q.cancel_item(mut l, "id:1", 102) is .NotCancellable
+}
+
+test "queue restart resumes staged and holds uncertain uploads" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let _ = l.enqueue_item(photo_candidate(1, "h1"), 100)
+    let _ = l.enqueue_item(photo_candidate(2, "h2"), 100)
+    l.records[0].state = "uploading".clone()
+    l.records[1].state = "staged".clone()
+    let restarted = restart_state(l, QueueOptions { concurrency: 1 }, 200)
+    assert restarted.report.uploading_held_uncertain == 1
+    assert restarted.report.staged_resumed == 1
+    assert restarted.ledger.records[0].state == "paused"
+    assert restarted.ledger.records[0].uncertain
+    assert restarted.queue.is_settled()
+    let claimed = restarted.queue.claim(mut restarted.ledger, UploadPolicy {}, 201)?
+    assert claimed.is_some()
+    let .Some(req) = claimed else { assert false; return }
+    assert req.item_id == "id:2"
+}
+
+test "upload handoff stays pinned to its account and drive" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions {})
+    let _ = q.enqueue(mut l, [photo_candidate(1, "h1")], 100)
+    let .Some(req) = q.claim(mut l, UploadPolicy { destination_folder: "Photo backup/Phone".clone() }, 100)? else { assert false; return }
+    assert req.valid()
+    assert req.belongs_to(BackupScope { account_id: 1, drive_id: 10 })
+    assert !req.belongs_to(BackupScope { account_id: 1, drive_id: 11 })
+    assert req.destination_folder == "Photo backup/Phone"
+}
+
+test "queue rejects an unencrypted photo backup policy" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions {})
+    let _ = q.enqueue(mut l, [photo_candidate(1, "h1")], 100)
+    let bad = q.claim(mut l, UploadPolicy { encrypt: false }, 100)
+    assert bad.is_err()
+    assert l.records[0].state == "discovered"
+}
+
+test "backoff caps at the configured maximum" {
+    assert backoff_delay_secs(60, 3600, 0) == 60
+    assert backoff_delay_secs(60, 3600, 1) == 60
+    assert backoff_delay_secs(60, 3600, 2) == 120
+    assert backoff_delay_secs(60, 3600, 3) == 240
+    assert backoff_delay_secs(60, 100, 3) == 100
+    assert backoff_delay_secs(0, 100, 3) == 0
+}
+
+test "queue run_step uses the uploader callback" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 10 })
+    let q = Queue.new(QueueOptions {})
+    let _ = q.enqueue(mut l, [photo_candidate(1, "h1")], 100)
+    let result = q.run_step(mut l, UploadPolicy {}, 101, { req => {
+        UploadOutcome.Receipt { remote_id: "f:9", remote_message_id: req.size.to_i64() }
+    } })
+    assert result is .Processed
+    assert l.records[0].state == "uploaded"
+    assert l.records[0].remote_id == "f:9"
+    assert q.run_step(mut l, UploadPolicy {}, 102, { req => UploadOutcome.NotStarted { error: "noop".clone() } }) is .Idle
+}

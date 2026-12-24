@@ -1,0 +1,15 @@
+Package {
+    name: "tdrive_engine"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } }
+        Dep { name: "projection", source: .Path { path: "../projection" } }
+        Dep { name: "uploads", source: .Path { path: "../uploads" } }
+        Dep { name: "downloads", source: .Path { path: "../downloads" } }
+        Dep { name: "crypto_stream", source: .Path { path: "../crypto_stream" } }
+        Dep { name: "vault", source: .Path { path: "../vault" } }
+        Dep { name: "gallery", source: .Path { path: "../gallery" } }
+        Dep { name: "backup", source: .Path { path: "../backup" } }
+        Dep { name: "media", source: .Path { path: "../media" } }
+    ]
+}

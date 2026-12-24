@@ -1,0 +1,10 @@
+//! High-level Telegram client boundary for TDrive.
+//!
+//! The package is transport-agnostic: `Transport` is a pluggable Blood service,
+//! request/response models are pure values, and every retry, scoping, limit and
+//! pagination decision is a deterministic function so sync, projection and the
+//! store can drive it without a live Telegram connection.
+
+namespace tdrive.tg_client
+
+pub fn package_ready() -> bool { true }

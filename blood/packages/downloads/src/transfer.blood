@@ -1,0 +1,426 @@
+//! Chunked, resumable download loop over a caller-supplied byte source.
+//!
+//! The loop never loads more than one bounded chunk. Each verified chunk is
+//! handed to a writer, the checkpoint advances only after the write succeeds,
+//! and a failed chunk is retried only when its error class is retryable. The
+//! final length and optional BLAKE3 checksum are verified before completion.
+
+namespace tdrive.downloads
+
+pub const DEFAULT_CHUNK_BYTES: u64 = 262_144
+pub const MAX_CHUNK_BYTES: u64 = 4_194_304
+pub const MAX_FETCH_RETRIES: u32 = 3
+
+/// A caller-supplied remote byte source. Reads are random access so a resumed
+/// transfer starts directly at the checkpoint offset.
+pub trait ByteSource {
+    fn read_range(mut x: r#Self, offset: u64, length: u64) -> Vec<u8> fails { tdrive.core.Error }
+}
+
+/// Destination for verified chunks. A filesystem-backed implementation writes
+/// at `offset`; an in-memory implementation appends in order.
+pub trait ChunkWriter {
+    fn write_chunk(mut x: r#Self, offset: u64, data: [u8]) fails { tdrive.core.Error }
+}
+
+/// Progress clock and delivery. The observer owns wall-clock access so tests
+/// stay deterministic and speed accounting follows the caller's time source.
+pub trait FetchObserver {
+    fn now_ms(mut x: r#Self) -> u64
+    fn on_progress(mut x: r#Self, progress: tdrive.core.TransferProgress)
+    fn cancelled(mut x: r#Self) -> bool
+}
+
+@derive(Copy, Eq)
+pub struct Checkpoint {
+    pub offset: u64 = 0
+    pub chunk_index: u64 = 0
+    pub complete: bool = false
+}
+
+pub struct FetchOptions {
+    pub id: str = ""
+    pub name: str = ""
+    pub total_bytes: u64 = 0
+    pub expected_hash: str = ""
+    pub chunk_bytes: u64 = DEFAULT_CHUNK_BYTES
+    pub max_retries: u32 = MAX_FETCH_RETRIES
+}
+
+pub struct FetchReport {
+    pub progress: tdrive.core.TransferProgress = tdrive.core.TransferProgress {}
+    pub checkpoint: Checkpoint = Checkpoint {}
+    pub digest: str = ""
+    pub hash_verified: bool = false
+    pub complete: bool = false
+    pub error: Option<tdrive.core.Error> = .None
+}
+
+/// Bound the per-iteration working set. A zero request selects the default;
+/// oversized requests are clamped rather than rejected so callers cannot
+/// accidentally lift the memory ceiling.
+pub fn effective_chunk_bytes(requested: u64) -> u64 {
+    if requested == 0 {
+        DEFAULT_CHUNK_BYTES
+    } else if requested > MAX_CHUNK_BYTES {
+        MAX_CHUNK_BYTES
+    } else {
+        requested
+    }
+}
+
+pub fn compute_speed_bps(bytes_done: u64, start_ms: u64, now_ms: u64) -> u64 {
+    if now_ms <= start_ms {
+        0
+    } else {
+        bytes_done * 1000 / (now_ms - start_ms)
+    }
+}
+
+priv fn fail_report(mut report: FetchReport, error: tdrive.core.Error) {
+    report.complete = false
+    report.progress.error = error.message()
+    report.progress.retryable = error_retryable(error)
+    report.progress.status = if error is .Cancelled { .Cancelled } else { .Failed }
+    report.error = .Some(error.clone())
+}
+
+/// Fetch a file in bounded chunks. On success the report's checkpoint is
+/// complete and the optional expected BLAKE3 hash matched. On a retryable
+/// failure the report keeps the last verified offset so the caller can resume;
+/// the writer must already hold the bytes below that offset.
+pub fn fetch_chunks<S: ByteSource, W: ChunkWriter, O: FetchObserver>(
+    mut source: S,
+    mut writer: W,
+    options: FetchOptions,
+    start: Checkpoint,
+    mut observer: O,
+) -> FetchReport {
+    let report = FetchReport {}
+    report.progress.id = options.id.clone()
+    report.progress.direction = .Download
+    report.progress.status = .Running
+    report.progress.name = options.name.clone()
+    report.progress.bytes_total = options.total_bytes
+    report.checkpoint = start
+    if start.offset > options.total_bytes {
+        fail_report(mut report, .InvalidInput("checkpoint offset exceeds the expected length"))
+        return report
+    }
+
+    let chunk_bytes = effective_chunk_bytes(options.chunk_bytes)
+    let start_ms = observer.now_ms()
+    let hasher = std.hash.Blake3.new()
+    let hash_ok = start.offset == 0
+    let offset = start.offset
+    let chunk_index = start.chunk_index
+    let done = false
+
+    while offset < options.total_bytes && !done {
+        if observer.cancelled() {
+            fail_report(mut report, .Cancelled)
+            done = true
+            break
+        }
+        let remaining = options.total_bytes - offset
+        let want = if remaining < chunk_bytes { remaining } else { chunk_bytes }
+        let attempt: u32 = 0
+        while attempt <= options.max_retries {
+            let outcome = try { source.read_range(offset, want)? }
+            if outcome is .Ok(data) {
+                if data.len() == 0 {
+                    fail_report(mut report, verification_error("source ended before the expected length"))
+                    done = true
+                    break
+                }
+                if data.len() > want {
+                    fail_report(mut report, verification_error("source returned more bytes than requested"))
+                    done = true
+                    break
+                }
+                let written = try { writer.write_chunk(offset, data)? }
+                if written is .Err(write_error) {
+                    fail_report(mut report, write_error)
+                    done = true
+                    break
+                }
+                if hash_ok {
+                    hasher.update(data)
+                }
+                offset += data.len()
+                chunk_index += 1
+                break
+            }
+            let read_error = match outcome {
+                .Err(e) => e
+                .Ok(_) => tdrive.core.Error.Io("unreachable")
+            }
+            if read_error is .Cancelled {
+                fail_report(mut report, read_error)
+                done = true
+                break
+            }
+            if !error_retryable(read_error) || attempt >= options.max_retries {
+                fail_report(mut report, read_error)
+                done = true
+                break
+            }
+            attempt += 1
+            report.progress.retries += 1
+        }
+        if done {
+            break
+        }
+        report.checkpoint.offset = offset
+        report.checkpoint.chunk_index = chunk_index
+        report.progress.bytes_done = offset
+        let now_ms = observer.now_ms()
+        report.progress.speed_bps = compute_speed_bps(offset, start_ms, now_ms)
+        observer.on_progress(report.progress)
+    }
+
+    if !done && offset == options.total_bytes {
+        report.checkpoint.complete = true
+        report.complete = true
+        if hash_ok {
+            let digest = tdrive.core.hex_encode(hasher.finish())
+            report.digest = digest.clone()
+            if !options.expected_hash.trim().is_empty() {
+                let expected = ascii_lower(options.expected_hash.trim())
+                if expected != digest {
+                    fail_report(mut report, verification_error("downloaded content checksum mismatch"))
+                } else {
+                    report.hash_verified = true
+                }
+            }
+        }
+    }
+
+    if report.error is .None {
+        report.progress.status = .Done
+    }
+    report.progress.speed_bps = compute_speed_bps(report.progress.bytes_done, start_ms, observer.now_ms())
+    if report.error is .Some(error) {
+        report.progress.error = error.message()
+        report.progress.retryable = error_retryable(error)
+    }
+    report
+}
+
+/// Exercise-only byte source. `failure_queue` scripts one failure per read;
+/// `truncate_at` simulates an early EOF and `cancel_at` a cancellation.
+pub struct MemorySource {
+    pub data: Vec<u8> = []
+    pub failure_queue: Vec<FailureKind> = []
+    pub cursor: u32 = 0
+    pub reads: u64 = 0
+    pub max_request: u64 = 0
+    pub truncate_at: Option<u64> = .None
+    pub cancel_at: Option<u64> = .None
+}
+
+pub fn MemorySource.new(data: Vec<u8>) -> MemorySource {
+    MemorySource { data: data.clone() }
+}
+
+priv fn failure_to_error(kind: FailureKind) -> tdrive.core.Error {
+    match kind {
+        .Cancelled => .Cancelled
+        .Timeout => .Timeout
+        .Network => .Io("network read failed")
+        .NotFound => .NotFound
+        .NotFile => .InvalidInput("not a file")
+        .EmptyDocument => .EmptyFile
+        .Disk => .Io("disk read failed")
+        .DestinationExists => .Conflict("destination exists")
+        .DestinationChanged => .Conflict("destination changed")
+        .Verification => .Protocol("verification failed")
+        .TooLarge => .TooLarge
+        .InvalidInput => .InvalidInput("invalid input")
+        .Unsupported => .NotSupported
+    }
+}
+
+impl ByteSource for MemorySource {
+    fn read_range(mut s: MemorySource, offset: u64, length: u64) -> Vec<u8> fails { tdrive.core.Error } {
+        s.reads += 1
+        if length > s.max_request {
+            s.max_request = length
+        }
+        if s.cancel_at is .Some(at) && offset >= at {
+            fail tdrive.core.Error.Cancelled
+        }
+        if s.cursor < s.failure_queue.len() {
+            let kind = s.failure_queue[s.cursor.to_u64()]
+            s.cursor += 1
+            fail failure_to_error(kind)
+        }
+        let end = if s.truncate_at is .Some(at) {
+            if offset >= at { offset } else if at < offset + length { at } else { offset + length }
+        } else {
+            offset + length
+        }
+        let data_len = s.data.len()
+        let capped = if end > data_len { data_len } else { end }
+        let out: Vec<u8> = []
+        let i = offset
+        while i < capped {
+            out.push(s.data[i])
+            i += 1
+        }
+        out
+    }
+}
+
+/// In-memory writer that enforces sequential chunk writes.
+pub struct MemoryWriter {
+    pub written: Vec<u8> = []
+    pub chunks: u64 = 0
+}
+
+impl ChunkWriter for MemoryWriter {
+    fn write_chunk(mut w: MemoryWriter, offset: u64, data: [u8]) fails { tdrive.core.Error } {
+        if offset != w.written.len() {
+            fail tdrive.core.Error.InvalidInput("chunk write is out of order")
+        }
+        for byte in data {
+            w.written.push(byte)
+        }
+        w.chunks += 1
+    }
+}
+
+/// Deterministic observer for tests: each event advances the clock.
+pub struct RecordingObserver {
+    pub now: u64 = 0
+    pub step_ms: u64 = 1
+    pub event_limit: u32 = 0
+    pub events: Vec<tdrive.core.TransferProgress> = []
+}
+
+impl FetchObserver for RecordingObserver {
+    fn now_ms(mut o: RecordingObserver) -> u64 {
+        o.now
+    }
+
+    fn on_progress(mut o: RecordingObserver, progress: tdrive.core.TransferProgress) {
+        o.events.push(progress.clone())
+        o.now += o.step_ms
+    }
+
+    fn cancelled(mut o: RecordingObserver) -> bool {
+        o.event_limit > 0 && o.events.len().to_u32() >= o.event_limit
+    }
+}
+
+/// Observer that discards progress and never cancels.
+pub struct NoObserver {}
+
+impl FetchObserver for NoObserver {
+    fn now_ms(mut o: NoObserver) -> u64 { 0 }
+    fn on_progress(mut o: NoObserver, progress: tdrive.core.TransferProgress) {}
+    fn cancelled(mut o: NoObserver) -> bool { false }
+}
+
+test "chunked fetch verifies length and checksum with bounded requests" {
+    let payload: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let expected = tdrive.core.hex_encode(std.hash.blake3(payload))
+    let source = MemorySource.new(payload.clone())
+    let writer = MemoryWriter {}
+    let observer = RecordingObserver { step_ms: 10 }
+    let options = FetchOptions {
+        id: "job-1",
+        name: "a.bin",
+        total_bytes: 10,
+        expected_hash: expected,
+        chunk_bytes: 4,
+        max_retries: 2
+    }
+    let report = fetch_chunks(mut source, mut writer, options, Checkpoint {}, mut observer)
+    assert report.complete
+    assert report.hash_verified
+    assert report.error is .None
+    assert report.checkpoint.offset == 10
+    assert report.checkpoint.complete
+    assert report.progress.status is .Done
+    assert report.progress.bytes_done == 10
+    assert observer.events.len() == 3
+    assert writer.written.len() == 10
+    assert writer.chunks == 3
+    assert source.max_request <= 4
+}
+
+test "chunked fetch retries retryable reads and fails non-retryable ones" {
+    let payload: Vec<u8> = [1u8, 2, 3, 4]
+    let transient = MemorySource {
+        data: payload.clone(),
+        failure_queue: [.Network, .Network]
+    }
+    let writer = MemoryWriter {}
+    let options = FetchOptions { total_bytes: 4, chunk_bytes: 2, max_retries: 2 }
+    let report = fetch_chunks(mut transient, mut writer, options, Checkpoint {}, mut NoObserver {})
+    assert report.complete
+    assert report.progress.retries == 2
+    assert writer.written.len() == 4
+
+    let fatal = MemorySource { data: payload.clone(), failure_queue: [.Verification] }
+    let writer2 = MemoryWriter {}
+    let options2 = FetchOptions { total_bytes: 4, chunk_bytes: 2, max_retries: 2 }
+    let report2 = fetch_chunks(mut fatal, mut writer2, options2, Checkpoint {}, mut NoObserver {})
+    assert !report2.complete
+    assert report2.error is .Some(e) && classify_error(e) is .Verification
+    assert report2.progress.retries == 0
+}
+
+test "chunked fetch rejects short reads and checksum mismatches" {
+    let short = MemorySource { data: [1u8, 2], truncate_at: .Some(2) }
+    let writer = MemoryWriter {}
+    let options = FetchOptions { total_bytes: 4, chunk_bytes: 2 }
+    let report = fetch_chunks(mut short, mut writer, options, Checkpoint {}, mut NoObserver {})
+    assert !report.complete
+    assert report.error is .Some(e) && classify_error(e) is .Verification
+
+    let payload: Vec<u8> = [1u8, 2, 3, 4]
+    let mismatch = MemorySource.new(payload.clone())
+    let writer2 = MemoryWriter {}
+    let options2 = FetchOptions {
+        total_bytes: 4,
+        expected_hash: "0000",
+        chunk_bytes: 2
+    }
+    let report2 = fetch_chunks(mut mismatch, mut writer2, options2, Checkpoint {}, mut NoObserver {})
+    assert !report2.complete
+    assert report2.error is .Some(e) && classify_error(e) is .Verification
+}
+
+test "chunked fetch stops on cancellation and resumes from the checkpoint" {
+    let payload: Vec<u8> = [1u8, 2, 3, 4, 5, 6]
+    let first_source = MemorySource.new(payload.clone())
+    let first_writer = MemoryWriter {}
+    let observer = RecordingObserver { event_limit: 2 }
+    let options = FetchOptions { total_bytes: 6, chunk_bytes: 2, max_retries: 0 }
+    let first = fetch_chunks(mut first_source, mut first_writer, options, Checkpoint {}, mut observer)
+    assert !first.complete
+    assert first.error is .Some(e) && classify_error(e) is .Cancelled
+    assert first.progress.status is .Cancelled
+    assert first.checkpoint.offset == 4
+    assert first_writer.written.len() == 4
+
+    let second_source = MemorySource.new(payload.clone())
+    let second_writer = MemoryWriter { written: first_writer.written.clone(), chunks: 2 }
+    let options2 = FetchOptions { total_bytes: 6, chunk_bytes: 2, max_retries: 0 }
+    let second = fetch_chunks(mut second_source, mut second_writer, options2, first.checkpoint, mut NoObserver {})
+    assert second.complete
+    assert second.checkpoint.offset == 6
+    assert !second.hash_verified
+    assert second_writer.written.len() == 6
+    assert second_writer.written[0] == 1 && second_writer.written[5] == 6
+}
+
+test "chunk size is clamped to the memory ceiling" {
+    assert effective_chunk_bytes(0) == DEFAULT_CHUNK_BYTES
+    assert effective_chunk_bytes(MAX_CHUNK_BYTES + 1) == MAX_CHUNK_BYTES
+    assert effective_chunk_bytes(128) == 128
+    assert compute_speed_bps(2000, 1000, 2000) == 2000
+    assert compute_speed_bps(2000, 1000, 1000) == 0
+}

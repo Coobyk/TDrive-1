@@ -1,0 +1,20 @@
+//! Entry point for the native TDrive desktop shell.
+
+namespace tdrive_ui
+
+fn apply(mut s: tdrive_ui.state.State, move msg: tdrive_ui.state.Msg, mut _cmds: ui.Cmds<tdrive_ui.state.Msg>) {
+    let _effects = tdrive_ui.state.update(mut s, move msg)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.app.run(
+            "TDrive",
+            1280.0,
+            820.0,
+            tdrive_ui.sample.sample_state(),
+            tdrive_ui.view.draw,
+            apply,
+        )
+    }
+}

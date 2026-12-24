@@ -1,0 +1,622 @@
+namespace tdrive.crypto_stream
+
+//! TDrive v1 encrypted file stream.
+//!
+//! Layout (all offsets zero based, little-endian integers):
+//!
+//! ```text
+//! 0   5  magic "TDRV1"
+//! 5   1  version (1)
+//! 6  16  random per-file salt
+//! 22  8  plaintext chunk size (1_048_576)
+//! 30 34  reserved, must be zero
+//! 64 ... chunks: ciphertext followed by a 16-byte Poly1305 tag
+//! ```
+//!
+//! The per-file key is HKDF-SHA256(salt, master_key, info = "tdrive/file/v1").
+//! Each chunk uses ChaCha20-Poly1305 with a 96-bit nonce
+//! `salt[0..4] || chunk_index_be64` and AAD `header(64) || chunk_index_be64`.
+//! An empty plaintext is encoded as the 64-byte header only (no chunks).
+//! Streams whose stored length does not fit whole chunks plus tags are
+//! rejected; every touched chunk is authenticated before any plaintext is
+//! released.
+
+/// Stream magic bytes.
+pub const MAGIC: [u8; 5] = b"TDRV1"
+
+/// Current stream format version.
+pub const VERSION: u8 = 1
+
+/// Fixed header size in bytes.
+pub const HEADER_BYTES: u64 = 64
+
+/// Plaintext chunk size used by v1 encrypted streams.
+pub const CHUNK_BYTES: u64 = tdrive.core.CHUNK_BYTES
+
+/// Authentication tag appended to every encrypted chunk.
+pub const TAG_BYTES: u64 = tdrive.core.CHUNK_TAG_BYTES
+
+/// Key length for the stream master key and derived file key.
+pub const KEY_BYTES: u64 = 32
+
+/// Per-file salt length.
+pub const SALT_BYTES: u64 = 16
+
+/// ChaCha20-Poly1305 nonce length.
+pub const NONCE_BYTES: u64 = 12
+
+/// HKDF domain label for per-file key derivation.
+pub const KEY_INFO: str = "tdrive/file/v1"
+
+/// Parsed, validated stream header.
+@derive(Copy, Eq)
+pub struct Header {
+    pub salt: [u8; 16]
+    pub chunk_size: u64
+}
+
+/// Builds the 64-byte header for a fresh file with `salt`.
+pub fn encode_header(salt: [u8; 16]) -> [u8; 64] {
+    let header: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < 5 {
+        header[i] = MAGIC[i]
+        i += 1
+    }
+    header[5] = VERSION
+    i = 0
+    while i < SALT_BYTES {
+        header[6 + i] = salt[i]
+        i += 1
+    }
+    let k: u64 = 0
+    while k < 8 {
+        header[22 + k] = (CHUNK_BYTES >> (k * 8)).to_u8()
+        k += 1
+    }
+    header
+}
+
+/// Validates a stream header and returns its salt and chunk size.
+pub fn parse_header(stream: [u8]) -> Header fails { tdrive.core.Error } {
+    if stream.len() < HEADER_BYTES {
+        fail tdrive.core.Error.InvalidInput("encrypted stream header is truncated")
+    }
+    let i: u64 = 0
+    while i < 5 {
+        if stream[i] != MAGIC[i] {
+            fail tdrive.core.Error.InvalidInput("not a TDrive encrypted stream")
+        }
+        i += 1
+    }
+    if stream[5] != VERSION {
+        fail tdrive.core.Error.InvalidInput("unsupported encrypted stream version")
+    }
+    let salt: [u8; 16] = [0; 16]
+    i = 0
+    while i < SALT_BYTES {
+        salt[i] = stream[6 + i]
+        i += 1
+    }
+    let chunk_size: u64 = 0
+    let k: u64 = 0
+    while k < 8 {
+        chunk_size |= stream[22 + k].to_u64() << (k * 8)
+        k += 1
+    }
+    if chunk_size != CHUNK_BYTES {
+        fail tdrive.core.Error.InvalidInput("unsupported encrypted stream chunk size")
+    }
+    let reserved: u64 = 30
+    while reserved < HEADER_BYTES {
+        if stream[reserved] != 0 {
+            fail tdrive.core.Error.InvalidInput("encrypted stream header reserved bytes are nonzero")
+        }
+        reserved += 1
+    }
+    Header { salt: salt, chunk_size: chunk_size }
+}
+
+/// Derives the 32-byte per-file key from the master key and file salt.
+pub fn derive_file_key(master_key: [u8; 32], salt: [u8; 16]) -> [u8; 32] fails { tdrive.core.Error } {
+    let prk = std.crypto.hkdf_sha256_extract(salt, master_key)
+    let okm: [u8; 32] = [0; 32]
+    let ok: bool = try {
+        std.crypto.hkdf_sha256_expand_into(prk, b"tdrive/file/v1", mut okm)?
+        true
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => false
+    }
+    if !ok {
+        fail tdrive.core.Error.InvalidInput("file key derivation failed")
+    }
+    okm
+}
+
+/// Deterministic 96-bit nonce for one chunk: salt prefix plus big-endian index.
+pub fn chunk_nonce(salt: [u8; 16], chunk_index: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    nonce[0] = salt[0]
+    nonce[1] = salt[1]
+    nonce[2] = salt[2]
+    nonce[3] = salt[3]
+    let j: u64 = 0
+    while j < 8 {
+        nonce[4 + j] = (chunk_index >> (56 - j * 8)).to_u8()
+        j += 1
+    }
+    nonce
+}
+
+/// Associated data for one chunk: the full 64-byte header plus chunk index.
+pub fn chunk_aad(header: [u8; 64], chunk_index: u64) -> [u8; 72] {
+    let aad: [u8; 72] = [0; 72]
+    let i: u64 = 0
+    while i < HEADER_BYTES {
+        aad[i] = header[i]
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 8 {
+        aad[64 + j] = (chunk_index >> (56 - j * 8)).to_u8()
+        j += 1
+    }
+    aad
+}
+
+/// Stored byte offset of a plaintext offset inside the encrypted stream.
+pub fn stored_offset(plain_offset: u64) -> u64 {
+    tdrive.core.stored_offset(plain_offset)
+}
+
+/// Plaintext length implied by a structurally valid stored stream.
+pub fn plaintext_size(stored: [u8]) -> u64 fails { tdrive.core.Error } {
+    let _ = parse_header(stored)?
+    let body = stored.len() - HEADER_BYTES
+    if body == 0 {
+        return 0
+    }
+    let stride = CHUNK_BYTES + TAG_BYTES
+    let full = body / stride
+    let remainder = body % stride
+    if remainder == 0 {
+        return full * CHUNK_BYTES
+    }
+    if remainder <= TAG_BYTES {
+        fail tdrive.core.Error.InvalidInput("encrypted stream chunk is truncated")
+    }
+    full * CHUNK_BYTES + (remainder - TAG_BYTES)
+}
+
+priv fn header_array(stored: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < HEADER_BYTES {
+        out[i] = stored[i]
+        i += 1
+    }
+    out
+}
+
+priv fn open_chunk(
+    file_key: [u8; 32],
+    salt: [u8; 16],
+    header: [u8; 64],
+    chunk_index: u64,
+    sealed: [u8],
+) -> Vec<u8> fails { tdrive.core.Error } {
+    if sealed.len() < TAG_BYTES {
+        fail tdrive.core.Error.InvalidInput("encrypted stream chunk is truncated")
+    }
+    let nonce = chunk_nonce(salt, chunk_index)
+    let aad = chunk_aad(header, chunk_index)
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - TAG_BYTES)
+    let ok: bool = try {
+        std.crypto.chacha20_poly1305_open(file_key, nonce, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag => false
+        std.crypto.AeadOpenError.InputTooLong => false
+    }
+    if !ok {
+        fail tdrive.core.Error.WrongPassword
+    }
+    out.into_vec()
+}
+
+/// Encrypts a complete plaintext buffer into a v1 encrypted stream.
+pub fn encrypt_all(plain: [u8], master_key: [u8; 32], salt: [u8; 16]) -> Vec<u8> fails { tdrive.core.Error } {
+    let header = encode_header(salt)
+    let file_key = derive_file_key(master_key, salt)?
+    let out = std.bytes.Bytes.with_capacity(tdrive.core.encrypted_stored_size(plain.len()))
+    out.push_bytes(header)
+    if plain.len() > 0 {
+        let last_index = (plain.len() - 1) / CHUNK_BYTES
+        let index: u64 = 0
+        while index <= last_index {
+            let start = index * CHUNK_BYTES
+            let end = if start + CHUNK_BYTES < plain.len() { start + CHUNK_BYTES } else { plain.len() }
+            let nonce = chunk_nonce(salt, index)
+            let aad = chunk_aad(header, index)
+            let ok: bool = try {
+                std.crypto.chacha20_poly1305_seal(file_key, nonce, aad, plain[start..end], mut out)?
+                true
+            } catch {
+                std.crypto.AeadSealError.InputTooLong => false
+            }
+            if !ok {
+                fail tdrive.core.Error.TooLarge
+            }
+            index += 1
+        }
+    }
+    out.into_vec()
+}
+
+/// Decrypts and authenticates every chunk of a stored v1 stream.
+pub fn decrypt_all(stored: [u8], master_key: [u8; 32]) -> Vec<u8> fails { tdrive.core.Error } {
+    let header = parse_header(stored)?
+    let total = plaintext_size(stored)?
+    let file_key = derive_file_key(master_key, header.salt)?
+    let header_bytes = header_array(stored)
+    let out = std.bytes.Bytes.with_capacity(total)
+    if total > 0 {
+        let last_index = (total - 1) / CHUNK_BYTES
+        let index: u64 = 0
+        while index <= last_index {
+            let chunk_start_plain = index * CHUNK_BYTES
+            let chunk_plain_len = if index == last_index { total - chunk_start_plain } else { CHUNK_BYTES }
+            let offset = HEADER_BYTES + index * (CHUNK_BYTES + TAG_BYTES)
+            let sealed_len = chunk_plain_len + TAG_BYTES
+            if offset + sealed_len > stored.len() {
+                fail tdrive.core.Error.InvalidInput("encrypted stream is truncated")
+            }
+            let opened = open_chunk(file_key, header.salt, header_bytes, index, stored[offset..offset + sealed_len])?
+            out.push_bytes(opened)
+            index += 1
+        }
+    }
+    out.into_vec()
+}
+
+/// Decrypts only the chunks intersecting `[start, start + len)`.
+/// Requests beyond EOF return the available bytes.
+pub fn read_range(
+    stored: [u8],
+    start: u64,
+    len: u64,
+    master_key: [u8; 32],
+) -> Vec<u8> fails { tdrive.core.Error } {
+    let header = parse_header(stored)?
+    let total = plaintext_size(stored)?
+    if len == 0 || start >= total {
+        return Vec.new()
+    }
+    let want = if len > total - start { total - start } else { len }
+    let end = start + want
+    let file_key = derive_file_key(master_key, header.salt)?
+    let header_bytes = header_array(stored)
+    let last_index = (total - 1) / CHUNK_BYTES
+    let out = std.bytes.Bytes.with_capacity(want)
+    let first = start / CHUNK_BYTES
+    let final = (end - 1) / CHUNK_BYTES
+    let index = first
+    while index <= final {
+        let chunk_start_plain = index * CHUNK_BYTES
+        let chunk_plain_len = if index == last_index { total - chunk_start_plain } else { CHUNK_BYTES }
+        let offset = HEADER_BYTES + index * (CHUNK_BYTES + TAG_BYTES)
+        let sealed_len = chunk_plain_len + TAG_BYTES
+        if offset + sealed_len > stored.len() {
+            fail tdrive.core.Error.InvalidInput("encrypted stream is truncated")
+        }
+        let opened = open_chunk(file_key, header.salt, header_bytes, index, stored[offset..offset + sealed_len])?
+        let chunk_end_plain = chunk_start_plain + chunk_plain_len
+        let from = if start > chunk_start_plain { start - chunk_start_plain } else { 0 }
+        let to = if end < chunk_end_plain { end - chunk_start_plain } else { chunk_plain_len }
+        out.push_bytes(opened[from..to])
+        index += 1
+    }
+    out.into_vec()
+}
+
+/// Streaming chunk encoder. Produces the header once and seals chunks in order.
+pub struct ChunkEncoder {
+    header: [u8; 64]
+    file_key: [u8; 32]
+    salt: [u8; 16]
+    index: u64
+}
+
+pub fn ChunkEncoder.new(master_key: [u8; 32], salt: [u8; 16]) -> ChunkEncoder fails { tdrive.core.Error } {
+    let header = encode_header(salt)
+    let file_key = derive_file_key(master_key, salt)?
+    ChunkEncoder { header: header, file_key: file_key, salt: salt, index: 0 }
+}
+
+/// The stream header bytes to write before the first chunk.
+pub fn ChunkEncoder.header_bytes(enc: ChunkEncoder) -> [u8; 64] {
+    enc.header
+}
+
+/// Encrypts the next chunk. Sequential calls use increasing chunk indices.
+pub fn ChunkEncoder.encrypt(mut enc: ChunkEncoder, plain: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    if plain.len() > CHUNK_BYTES {
+        fail tdrive.core.Error.TooLarge
+    }
+    let nonce = chunk_nonce(enc.salt, enc.index)
+    let aad = chunk_aad(enc.header, enc.index)
+    let out = std.bytes.Bytes.with_capacity(plain.len() + TAG_BYTES)
+    let ok: bool = try {
+        std.crypto.chacha20_poly1305_seal(enc.file_key, nonce, aad, plain, mut out)?
+        true
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => false
+    }
+    if !ok {
+        fail tdrive.core.Error.TooLarge
+    }
+    enc.index += 1
+    out.into_vec()
+}
+
+/// Streaming chunk decoder for a validated header.
+pub struct ChunkDecoder {
+    header: [u8; 64]
+    file_key: [u8; 32]
+    salt: [u8; 16]
+    index: u64
+}
+
+pub fn ChunkDecoder.new(master_key: [u8; 32], header: [u8; 64]) -> ChunkDecoder fails { tdrive.core.Error } {
+    let parsed = parse_header(header)?
+    let file_key = derive_file_key(master_key, parsed.salt)?
+    ChunkDecoder { header: header, file_key: file_key, salt: parsed.salt, index: 0 }
+}
+
+/// Opens the next chunk in order. Authentication failure fails closed.
+pub fn ChunkDecoder.decrypt(mut dec: ChunkDecoder, sealed: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    let opened = open_chunk(dec.file_key, dec.salt, dec.header, dec.index, sealed)?
+    dec.index += 1
+    opened
+}
+
+priv fn test_salt() -> [u8; 16] {
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+}
+
+priv fn test_key() -> [u8; 32] {
+    [0x42; 32]
+}
+
+priv fn pattern_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(((i * 31 + 7) % 251).to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "header round trip and validation" {
+    let salt = test_salt()
+    let header = encode_header(salt)
+    assert header.len() == HEADER_BYTES
+    let parsed = parse_header(header)?
+    assert parsed.chunk_size == CHUNK_BYTES
+    assert same_bytes(parsed.salt, salt)
+
+    let bad_magic = encode_header(salt)
+    bad_magic[0] = 0
+    let magic_rejected = try { let _ = parse_header(bad_magic)?; false } catch { _ => true }
+    assert magic_rejected
+
+    let bad_version = encode_header(salt)
+    bad_version[5] = 2
+    let version_rejected = try { let _ = parse_header(bad_version)?; false } catch { _ => true }
+    assert version_rejected
+
+    let bad_chunk = encode_header(salt)
+    bad_chunk[24] = 0
+    let chunk_rejected = try { let _ = parse_header(bad_chunk)?; false } catch { _ => true }
+    assert chunk_rejected
+
+    let bad_reserved = encode_header(salt)
+    bad_reserved[63] = 1
+    let reserved_rejected = try { let _ = parse_header(bad_reserved)?; false } catch { _ => true }
+    assert reserved_rejected
+
+    let too_short = header[0..63]
+    let short_rejected = try { let _ = parse_header(too_short)?; false } catch { _ => true }
+    assert short_rejected
+}
+
+test "empty plaintext is header only" {
+    let salt = test_salt()
+    let key = test_key()
+    let stored = encrypt_all(b"", key, salt)?
+    assert stored.len() == HEADER_BYTES
+    assert stored.len() == tdrive.core.encrypted_stored_size(0)
+    let plain = decrypt_all(stored, key)?
+    assert plain.len() == 0
+    let range = read_range(stored, 0, 10, key)?
+    assert range.len() == 0
+}
+
+test "encrypted size matches core limits" {
+    let salt = test_salt()
+    let key = test_key()
+    let sizes: [u64; 6] = [0, 1, CHUNK_BYTES, CHUNK_BYTES + 1, CHUNK_BYTES * 2 + 7, CHUNK_BYTES * 3]
+    assert sizes.len() == 6
+    let i: u64 = 0
+    while i < sizes.len() {
+        let n = sizes[i]
+        let plain = pattern_bytes(n)
+        let stored = encrypt_all(plain, key, salt)?
+        assert stored.len() == tdrive.core.encrypted_stored_size(n)
+        let decoded = decrypt_all(stored, key)?
+        assert same_bytes(decoded, plain)
+        i += 1
+    }
+}
+
+test "key derivation and nonce determinism" {
+    let key = test_key()
+    let salt_a = test_salt()
+    let salt_b: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    let derived_a = derive_file_key(key, salt_a)?
+    let derived_a_again = derive_file_key(key, salt_a)?
+    let derived_b = derive_file_key(key, salt_b)?
+    assert same_bytes(derived_a, derived_a_again)
+    assert !same_bytes(derived_a, derived_b)
+
+    let n0 = chunk_nonce(salt_a, 0)
+    let n0_again = chunk_nonce(salt_a, 0)
+    let n1 = chunk_nonce(salt_a, 1)
+    assert same_bytes(n0, n0_again)
+    assert !same_bytes(n0, n1)
+
+    let plain = pattern_bytes(300)
+    let first = encrypt_all(plain, key, salt_a)?
+    let second = encrypt_all(plain, key, salt_a)?
+    assert same_bytes(first, second)
+}
+
+test "stored offset matches core arithmetic" {
+    assert stored_offset(0) == tdrive.core.stored_offset(0)
+    assert stored_offset(1) == tdrive.core.stored_offset(1)
+    assert stored_offset(CHUNK_BYTES - 1) == tdrive.core.stored_offset(CHUNK_BYTES - 1)
+    assert stored_offset(CHUNK_BYTES) == tdrive.core.stored_offset(CHUNK_BYTES)
+    assert stored_offset(3 * CHUNK_BYTES + 7) == tdrive.core.stored_offset(3 * CHUNK_BYTES + 7)
+    assert stored_offset(0) == HEADER_BYTES
+    assert stored_offset(CHUNK_BYTES) == HEADER_BYTES + CHUNK_BYTES + TAG_BYTES
+}
+
+test "cross chunk range reads" {
+    let salt = test_salt()
+    let key = test_key()
+    let n = CHUNK_BYTES * 2 + 100
+    let plain = pattern_bytes(n)
+    let stored = encrypt_all(plain, key, salt)?
+
+    let middle = read_range(stored, CHUNK_BYTES - 10, 25, key)?
+    assert middle.len() == 25
+    assert same_bytes(middle, plain[CHUNK_BYTES - 10..CHUNK_BYTES + 15])
+
+    let inside = read_range(stored, 10, 20, key)?
+    assert same_bytes(inside, plain[10..30])
+
+    let spanning = read_range(stored, CHUNK_BYTES * 2 - 5, 20, key)?
+    assert same_bytes(spanning, plain[CHUNK_BYTES * 2 - 5..CHUNK_BYTES * 2 + 15])
+
+    let tail = read_range(stored, n - 7, 100, key)?
+    assert tail.len() == 7
+    assert same_bytes(tail, plain[n - 7..n])
+
+    let past = read_range(stored, n, 10, key)?
+    assert past.len() == 0
+
+    let zero = read_range(stored, 0, 0, key)?
+    assert zero.len() == 0
+}
+
+test "tampering and wrong key fail closed" {
+    let salt = test_salt()
+    let key = test_key()
+    let other_key: [u8; 32] = [0x24; 32]
+    let plain = pattern_bytes(200)
+    let stored = encrypt_all(plain, key, salt)?
+
+    let wrong = try { let _ = decrypt_all(stored, other_key)?; false } catch { _ => true }
+    assert wrong
+
+    let bad_cipher = stored.clone()
+    bad_cipher[HEADER_BYTES + 1] ^= 0x80
+    let cipher_rejected = try { let _ = decrypt_all(bad_cipher, key)?; false } catch { _ => true }
+    assert cipher_rejected
+
+    let bad_tag = stored.clone()
+    bad_tag[stored.len() - 1] ^= 0x01
+    let tag_rejected = try { let _ = decrypt_all(bad_tag, key)?; false } catch { _ => true }
+    assert tag_rejected
+
+    let bad_header = stored.clone()
+    bad_header[6] ^= 0x01
+    let header_rejected = try { let _ = decrypt_all(bad_header, key)?; false } catch { _ => true }
+    assert header_rejected
+}
+
+test "range reads authenticate only touched chunks" {
+    let salt = test_salt()
+    let key = test_key()
+    let plain = pattern_bytes(CHUNK_BYTES + 300)
+    let stored = encrypt_all(plain, key, salt)?
+
+    let corrupt_second = stored.clone()
+    let second_chunk_offset = HEADER_BYTES + CHUNK_BYTES + TAG_BYTES
+    corrupt_second[second_chunk_offset] ^= 0x01
+
+    let first_chunk = read_range(corrupt_second, 0, 16, key)?
+    assert same_bytes(first_chunk, plain[0..16])
+
+    let broken = try { let _ = read_range(corrupt_second, CHUNK_BYTES, 16, key)?; false } catch { _ => true }
+    assert broken
+}
+
+test "truncated and misaligned streams are rejected" {
+    let salt = test_salt()
+    let key = test_key()
+    let plain = pattern_bytes(100)
+    let stored = encrypt_all(plain, key, salt)?
+
+    let short_body = stored[0..HEADER_BYTES + 10]
+    let rejected = try { let _ = decrypt_all(short_body, key)?; false } catch { _ => true }
+    assert rejected
+
+    let truncated = stored[0..stored.len() - 1]
+    let tail_rejected = try { let _ = decrypt_all(truncated, key)?; false } catch { _ => true }
+    assert tail_rejected
+}
+
+test "streaming encoder and decoder match encrypt_all" {
+    let salt = test_salt()
+    let key = test_key()
+    let n = CHUNK_BYTES + 17
+    let plain = pattern_bytes(n)
+
+    let enc = ChunkEncoder.new(key, salt)?
+    let header = enc.header_bytes()
+    let chunk0 = enc.encrypt(plain[0..CHUNK_BYTES])?
+    let chunk1 = enc.encrypt(plain[CHUNK_BYTES..n])?
+
+    let combined = std.bytes.Bytes.with_capacity(HEADER_BYTES + chunk0.len() + chunk1.len())
+    combined.push_bytes(header)
+    combined.push_bytes(chunk0)
+    combined.push_bytes(chunk1)
+    let streamed = combined.into_vec()
+
+    let whole = encrypt_all(plain, key, salt)?
+    assert same_bytes(streamed, whole)
+
+    let dec = ChunkDecoder.new(key, header)?
+    let decoded0 = dec.decrypt(chunk0)?
+    let decoded1 = dec.decrypt(chunk1)?
+    assert decoded0.len() == CHUNK_BYTES
+    assert decoded1.len() == 17
+    assert same_bytes(decoded0, plain[0..CHUNK_BYTES])
+    assert same_bytes(decoded1, plain[CHUNK_BYTES..n])
+}

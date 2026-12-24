@@ -1,0 +1,399 @@
+//! Download planning for one remote file or a complete folder tree.
+//!
+//! Planning is pure and deterministic. Every destination path is validated
+//! before any byte is fetched: remote paths must be absolute without `..`,
+//! relative tree paths must stay beneath the chosen folder root, and both
+//! depth and entry count are bounded. Sibling collisions are compared
+//! case-insensitively, matching the folder download contract.
+
+namespace tdrive.downloads
+
+pub const MAX_PLAN_ENTRIES: u64 = 100_000
+pub const MAX_PLAN_DEPTH: u64 = 64
+
+@derive(Copy, Eq)
+pub struct PlanLimits {
+    pub max_entries: u64 = MAX_PLAN_ENTRIES
+    pub max_depth: u64 = MAX_PLAN_DEPTH
+}
+
+@derive(Copy, Eq)
+pub enum DownloadKind {
+    File
+    Folder
+}
+
+@derive(Eq)
+pub struct TreeEntry {
+    pub relative_path: str = ""
+    pub size: u64 = 0
+    pub is_folder: bool = false
+}
+
+@derive(Eq)
+pub struct PlannedFile {
+    pub relative_path: str = ""
+    pub size: u64 = 0
+}
+
+@derive(Eq)
+pub struct DownloadPlan {
+    pub kind: DownloadKind = .Folder
+    pub root_name: str = ""
+    pub directories: Vec<str> = []
+    pub files: Vec<PlannedFile> = []
+    pub total_bytes: u64 = 0
+}
+
+pub enum DownloadTarget {
+    File { remote_path: str, size: u64 }
+    Folder { remote_path: str, entries: Vec<TreeEntry> }
+}
+
+priv fn has_unsafe_byte(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 0 || byte == '\\' || byte < 32 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_parent_segment(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_drive_prefix(path: str) -> bool {
+    path.len() >= 2 && path.byte(1) == ':'
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte >= 'A' && byte <= 'Z' {
+            out.push_byte(byte + 32)
+        } else {
+            out.push_byte(byte)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn canonical_key(path: str) -> str {
+    ascii_lower(path)
+}
+
+priv fn valid_path_segment(segment: str) -> bool {
+    !segment.is_empty() && segment != "." && segment != ".." && !has_unsafe_byte(segment)
+}
+
+/// Number of segments in a relative path after validating that every segment
+/// stays within the download root. Fails `InvalidInput` on traversal,
+/// absolute paths or empty segments.
+pub fn relative_path_depth(path: str, limits: PlanLimits) -> u64 fails { tdrive.core.Error } {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") || has_drive_prefix(path) {
+        fail tdrive.core.Error.InvalidInput("unsafe relative download path")
+    }
+    if has_unsafe_byte(path) {
+        fail tdrive.core.Error.InvalidInput("download path contains an unsafe character")
+    }
+    let parts = path.split("/")
+    for part in parts {
+        if !valid_path_segment(part) {
+            fail tdrive.core.Error.InvalidInput("unsafe relative download path segment")
+        }
+    }
+    let depth = parts.len()
+    if depth == 0 {
+        fail tdrive.core.Error.InvalidInput("empty relative download path")
+    }
+    if depth > limits.max_depth {
+        fail tdrive.core.Error.TooLarge
+    }
+    depth
+}
+
+/// Validate and canonicalize a remote path. Traversal is rejected before
+/// normalization, so `..` can never silently escape a drive root.
+pub fn safe_remote_path(path: str) -> str fails { tdrive.core.Error } {
+    let raw = path.trim()
+    if raw.is_empty() || has_unsafe_byte(raw) || has_parent_segment(raw) {
+        fail tdrive.core.Error.InvalidInput("unsafe remote download path")
+    }
+    if has_drive_prefix(raw) {
+        fail tdrive.core.Error.InvalidInput("remote download path must be absolute")
+    }
+    let normalized = tdrive.core.normalize_path(raw)
+    if normalized == "/" {
+        fail tdrive.core.Error.InvalidInput("remote download path has no file name")
+    }
+    let name = tdrive.core.base_name(normalized)
+    if !valid_path_segment(name) {
+        fail tdrive.core.Error.InvalidInput("remote download name is invalid")
+    }
+    normalized
+}
+
+priv fn add_total(current: u64, size: u64) -> u64 fails { tdrive.core.Error } {
+    if size > tdrive.core.MAX_FILE_BYTES {
+        fail tdrive.core.Error.TooLarge
+    }
+    if current > std.u64.MAX - size {
+        fail tdrive.core.Error.TooLarge
+    }
+    current + size
+}
+
+/// Plan a single remote file download. The remote path is validated and the
+/// final destination name is its base name.
+pub fn plan_file(remote_path: str, size: u64) -> DownloadPlan fails { tdrive.core.Error } {
+    let normalized = safe_remote_path(remote_path)?
+    if size > tdrive.core.MAX_FILE_BYTES {
+        fail tdrive.core.Error.TooLarge
+    }
+    let name = tdrive.core.base_name(normalized)
+    let files: Vec<PlannedFile> = [PlannedFile { relative_path: name.clone(), size: size }]
+    DownloadPlan {
+        kind: .File,
+        root_name: name,
+        directories: [],
+        files: files,
+        total_bytes: size
+    }
+}
+
+priv fn depth_of(path: str) -> u64 {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        0
+    } else {
+        parts.len()
+    }
+}
+
+priv fn parent_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            return path[0..i - 1].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+priv fn sort_tree_entries(mut entries: Vec<TreeEntry>) {
+    entries.sort_by { a, b => {
+        let da = depth_of(a.relative_path)
+        let db = depth_of(b.relative_path)
+        if da < db {
+            .Less
+        } else if da > db {
+            .Greater
+        } else {
+            std.text.cmp(a.relative_path, b.relative_path)
+        }
+    } }
+}
+
+/// Plan a folder download from a remote folder path and a snapshot of its
+/// descendants. Sibling names are ordered parent-first and lexicographically,
+/// so plans are deterministic across callers.
+pub fn plan_folder(remote_path: str, entries: [TreeEntry], limits: PlanLimits) -> DownloadPlan fails { tdrive.core.Error } {
+    let normalized = safe_remote_path(remote_path)?
+    let root_name = tdrive.core.base_name(normalized)
+    let plan = DownloadPlan {
+        kind: .Folder,
+        root_name: root_name,
+        directories: [],
+        files: [],
+        total_bytes: 0
+    }
+    if entries.len() > limits.max_entries {
+        fail tdrive.core.Error.TooLarge
+    }
+    let sorted: Vec<TreeEntry> = []
+    for entry in entries {
+        sorted.push(TreeEntry {
+            relative_path: entry.relative_path.clone(),
+            size: entry.size,
+            is_folder: entry.is_folder
+        })
+    }
+    sort_tree_entries(mut sorted)
+
+    let known_dirs = Set.new<str>()
+    known_dirs.insert("".clone())
+    let seen = Set.new<str>()
+    for entry in sorted {
+        let _depth = relative_path_depth(entry.relative_path, limits)?
+        let key = canonical_key(entry.relative_path)
+        if seen.contains(key.clone()) {
+            fail tdrive.core.Error.InvalidInput("duplicate download path")
+        }
+        seen.insert(key.clone())
+        let parent = parent_of(entry.relative_path)
+        let parent_key = canonical_key(parent)
+        if !known_dirs.contains(parent_key) {
+            fail tdrive.core.Error.InvalidInput("download entry has no planned parent directory")
+        }
+        if entry.is_folder {
+            known_dirs.insert(key)
+            plan.directories.push(entry.relative_path.clone())
+            continue
+        }
+        plan.total_bytes = add_total(plan.total_bytes, entry.size)?
+        plan.files.push(PlannedFile { relative_path: entry.relative_path.clone(), size: entry.size })
+    }
+    plan
+}
+
+/// Plan a download target. A file target carries its size; a folder target
+/// carries the snapshot of its descendants.
+pub fn plan_download(target: DownloadTarget, limits: PlanLimits) -> DownloadPlan fails { tdrive.core.Error } {
+    match target {
+        .File { remote_path, size } => plan_file(remote_path, size)?
+        .Folder { remote_path, entries } => plan_folder(remote_path, entries, limits)?
+    }
+}
+
+test "single file plan uses the validated remote name" {
+    let plan = plan_download(.File { remote_path: "//Photos//Trip.jpg", size: 42 }, PlanLimits {})?
+    assert plan.kind is .File
+    assert plan.root_name == "Trip.jpg"
+    assert plan.files.len() == 1
+    assert plan.files[0].relative_path == "Trip.jpg"
+    assert plan.total_bytes == 42
+}
+
+test "folder plan orders directories before files" {
+    let entries: Vec<TreeEntry> = [
+        TreeEntry { relative_path: "b.txt", size: 1 },
+        TreeEntry { relative_path: "z/deep/c.txt", size: 2 },
+        TreeEntry { relative_path: "a", size: 0, is_folder: true },
+        TreeEntry { relative_path: "z", size: 0, is_folder: true },
+        TreeEntry { relative_path: "z/deep", size: 0, is_folder: true },
+        TreeEntry { relative_path: "a/x.txt", size: 3 },
+    ]
+    let plan = plan_download(.Folder { remote_path: "/Docs/Project", entries: entries }, PlanLimits {})?
+    assert plan.kind is .Folder
+    assert plan.root_name == "Project"
+    assert plan.directories.len() == 3
+    assert plan.directories[0] == "a"
+    assert plan.directories[1] == "z"
+    assert plan.directories[2] == "z/deep"
+    assert plan.files.len() == 3
+    assert plan.files[0].relative_path == "b.txt"
+    assert plan.files[1].relative_path == "a/x.txt"
+    assert plan.files[2].relative_path == "z/deep/c.txt"
+    assert plan.total_bytes == 6
+}
+
+test "path safety rejects traversal absolute and duplicate entries" {
+    let traversal: Vec<TreeEntry> = [TreeEntry { relative_path: "../escape", size: 1 }]
+    let bad_traversal: bool = try {
+        let _ = plan_folder("/Docs/Project", traversal, PlanLimits {})?
+        false
+    } catch {
+        tdrive.core.Error.InvalidInput(_) => true
+        _ => false
+    }
+    assert bad_traversal
+
+    let absolute: Vec<TreeEntry> = [TreeEntry { relative_path: "/etc/passwd", size: 1 }]
+    let bad_absolute: bool = try {
+        let _ = plan_folder("/Docs/Project", absolute, PlanLimits {})?
+        false
+    } catch {
+        tdrive.core.Error.InvalidInput(_) => true
+        _ => false
+    }
+    assert bad_absolute
+
+    let duplicates: Vec<TreeEntry> = [
+        TreeEntry { relative_path: "Docs/file.txt", size: 1 },
+        TreeEntry { relative_path: "docs/file.txt", size: 1 },
+    ]
+    let bad_duplicate: bool = try {
+        let _ = plan_folder("/Root", duplicates, PlanLimits {})?
+        false
+    } catch {
+        tdrive.core.Error.InvalidInput(_) => true
+        _ => false
+    }
+    assert bad_duplicate
+
+    let bad_remote: bool = try {
+        let _ = safe_remote_path("/Docs/../Secret")?
+        false
+    } catch {
+        tdrive.core.Error.InvalidInput(_) => true
+        _ => false
+    }
+    assert bad_remote
+}
+
+test "folder plan bounds depth count and missing parents" {
+    let deep: Vec<TreeEntry> = [TreeEntry { relative_path: "a/b/c.txt", size: 1 }]
+    let too_deep: bool = try {
+        let _ = plan_folder("/Root", deep, PlanLimits { max_depth: 2 })?
+        false
+    } catch {
+        tdrive.core.Error.TooLarge => true
+        _ => false
+    }
+    assert too_deep
+
+    let many: Vec<TreeEntry> = [
+        TreeEntry { relative_path: "a.txt", size: 1 },
+        TreeEntry { relative_path: "b.txt", size: 1 },
+    ]
+    let too_many: bool = try {
+        let _ = plan_folder("/Root", many, PlanLimits { max_entries: 1 })?
+        false
+    } catch {
+        tdrive.core.Error.TooLarge => true
+        _ => false
+    }
+    assert too_many
+
+    let orphan: Vec<TreeEntry> = [TreeEntry { relative_path: "missing/file.txt", size: 1 }]
+    let bad_parent: bool = try {
+        let _ = plan_folder("/Root", orphan, PlanLimits {})?
+        false
+    } catch {
+        tdrive.core.Error.InvalidInput(_) => true
+        _ => false
+    }
+    assert bad_parent
+}
+
+test "file plan rejects oversized and nameless remote paths" {
+    let oversized: bool = try {
+        let _ = plan_file("/Docs/huge.bin", tdrive.core.MAX_FILE_BYTES + 1)?
+        false
+    } catch {
+        tdrive.core.Error.TooLarge => true
+        _ => false
+    }
+    assert oversized
+    let nameless: bool = try {
+        let _ = plan_file("/", 1)?
+        false
+    } catch {
+        tdrive.core.Error.InvalidInput(_) => true
+        _ => false
+    }
+    assert nameless
+}

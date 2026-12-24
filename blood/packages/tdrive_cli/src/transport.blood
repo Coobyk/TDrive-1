@@ -1,0 +1,254 @@
+//! Daemon RPC transport interface and the CLI execution step.
+//!
+//! The integration layer provides a `DaemonTransport` that talks to the local
+//! daemon. The pure router only builds `RpcCall` values; this file turns them
+//! into stdout/exit codes and applies best-effort local checks.
+
+namespace tdrive_cli
+
+/// Transport spoken by the CLI to the local daemon. The default layer reports
+/// that no transport is connected so the binary remains buildable on its own.
+pub service DaemonTransport default DaemonTransport.Unavailable {
+    fn call(call: RpcCall) -> Result<RpcReply, tdrive.core.Error>;
+}
+
+pub layer DaemonTransport.Unavailable: DaemonTransport {
+    fn call(call: RpcCall) -> Result<RpcReply, tdrive.core.Error> {
+        .Err(tdrive.core.Error.Unavailable("daemon transport is not connected"))
+    }
+}
+
+/// Deterministic test layer that echoes the RPC method.
+pub layer DaemonTransport.Fixed: DaemonTransport {
+    fn call(call: RpcCall) -> Result<RpcReply, tdrive.core.Error> {
+        .Ok(RpcReply {
+            data_json: "{\"method\":${json_quote(call.method)}}",
+            text: "ok: ${call.method}\n"
+        })
+    }
+}
+
+/// Deterministic test layer that returns raw bytes.
+pub layer DaemonTransport.Raw: DaemonTransport {
+    fn call(call: RpcCall) -> Result<RpcReply, tdrive.core.Error> {
+        .Ok(RpcReply { bytes: std.bytes.of_str("raw-bytes\n"), raw: true })
+    }
+}
+
+pub fn write_out(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn write_out_line(text: str) needs { std.sys.Stdio } {
+    write_out("$text\n")
+}
+
+pub fn write_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Write a CLI error in text or JSON form and return its exit code.
+pub fn report_error(e: CliError, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        write_stderr_line(CliError.envelope(e.clone()))
+    } else {
+        std.sys.Stdio.eprintln(e.message.clone())
+        if !e.hint.is_empty() {
+            std.sys.Stdio.eprintln(e.hint.clone())
+        }
+    }
+    exit_code(e.code.clone())
+}
+
+/// Best-effort local checks that must happen before an RPC: download
+/// no-clobber and JSON single-file `put`.
+pub fn check_local(route: Route) -> Option<CliError> needs { std.sys.Fs } {
+    if !route.clobber_check.is_empty() {
+        let exists = std.sys.Fs.exists(route.clobber_check.clone()) ?? false
+        if exists {
+            return .Some(CliError {
+                code: "conflict",
+                message: "local destination already exists: \"${route.clobber_check}\"",
+                hint: "Pass --yes to overwrite."
+            })
+        }
+    }
+    if !route.regular_file_check.is_empty() {
+        let found = true
+        let is_file = false
+        let _ = try {
+            let st = std.sys.Fs.stat(route.regular_file_check.clone())?
+            is_file = st.kind == .File
+            true
+        } catch {
+            _ => {
+                found = false
+                false
+            }
+        }
+        if !found {
+            return .Some(CliError {
+                code: "not_found",
+                message: "local file cannot be read: \"${route.regular_file_check}\""
+            })
+        }
+        if !is_file {
+            return .Some(CliError.invalid("JSON put requires one regular local file: \"${route.regular_file_check}\""))
+        }
+    }
+    .None
+}
+
+/// Execute a routed invocation, rendering local output, JSON envelopes, raw
+/// `cat` bytes, or the transport's error.
+pub fn execute(route: Route) -> u8 needs { DaemonTransport, std.sys.Stdio } {
+    let json = route.options.json
+    if route.command == .Help {
+        match help_text(route.help_topic.clone()) {
+            .Some(text) => {
+                write_out(text)
+                0
+            }
+            .None => report_error(CliError.invalid("unknown help topic \"${route.help_topic}\""), json)
+        }
+    } else if !route.local_json.is_empty() {
+        if json {
+            write_out_line(success_envelope(route.command_name.clone(), route.local_json.clone()))
+        } else {
+            write_out(route.text.clone())
+        }
+        0
+    } else {
+        match route.rpc.clone() {
+            .Some(call) => match DaemonTransport.call(call) {
+                .Ok(reply) => {
+                    if route.command == .Cat {
+                        write_bytes(reply.bytes)
+                    } else if json {
+                        let data = if reply.data_json.is_empty() { "null".clone() } else { reply.data_json.clone() }
+                        write_out_line(success_envelope(route.command_name.clone(), data))
+                    } else {
+                        write_out(reply.text)
+                    }
+                    0
+                }
+                .Err(e) => report_error(CliError.from_core(e), json)
+            },
+            .None => {
+                write_out(usage_text())
+                0
+            }
+        }
+    }
+}
+
+/// Scan argv for an early JSON request so parse failures use the JSON envelope.
+pub fn wants_json(argv: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if arg == "--" { return false }
+        if arg == "--json" || arg == "--output=json" { return true }
+        if arg == "--output" && i + 1 < argv.len() && argv[i + 1] == "json" { return true }
+        i += 1
+    }
+    false
+}
+
+/// Full CLI run for one argv (without argv[0]).
+pub fn run(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, DaemonTransport } {
+    let json = wants_json(argv.clone())
+    match route(argv) {
+        .Ok(rt) => {
+            match check_local(rt.clone()) {
+                .Some(e) => report_error(e, rt.options.json),
+                .None => execute(rt)
+            }
+        }
+        .Err(e) => report_error(e, json)
+    }
+}
+
+test "json success envelope and raw cat output" {
+    provide { DaemonTransport.Fixed, std.sys.Stdio.Capture } {
+        let rt = route(["ls", "/Photos", "--drive-id", "4", "--json"])?
+        let code = execute(rt)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"command\":\"ls\"")
+        assert out.contains("\"data\":{\"method\":\"ls\"}")
+    }
+}
+
+test "text output uses transport text" {
+    provide { DaemonTransport.Fixed, std.sys.Stdio.Capture } {
+        let rt = route(["whoami"])?
+        let code = execute(rt)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out == "ok: whoami\n"
+    }
+}
+
+test "unsupported json command reports exit 2" {
+    provide { std.sys.Fs.Empty, DaemonTransport.Fixed, std.sys.Stdio.Capture } {
+        let code = run(["cat", "/a", "--json"])
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("\"ok\":false")
+        assert err.contains("\"code\":\"unsupported\"")
+    }
+}
+
+test "parse failures use json envelope when requested" {
+    provide { std.sys.Fs.Empty, DaemonTransport.Fixed, std.sys.Stdio.Capture } {
+        let code = run(["--json", "ls", "/Photos", "--bogus"])
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("\"schema_version\":1")
+        assert err.contains("\"retryable\":false")
+    }
+}
+
+test "help writes usage text" {
+    provide { std.sys.Fs.Empty, DaemonTransport.Fixed, std.sys.Stdio.Capture } {
+        let code = run(["help", "version"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("tdrive version")
+    }
+}
+
+test "cat writes raw bytes without json" {
+    provide { DaemonTransport.Raw, std.sys.Stdio.Capture } {
+        let rt = route(["cat", "/file.bin"])?
+        let code = execute(rt)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out == "raw-bytes\n"
+    }
+}
+
+test "empty daemon data becomes null" {
+    provide { std.sys.Fs.Empty, DaemonTransport.Raw, std.sys.Stdio.Capture } {
+        let code = run(["whoami", "--json"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"data\":null")
+    }
+}

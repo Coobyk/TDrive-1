@@ -1,0 +1,284 @@
+//! Shared TDrive domain model.
+//!
+//! The types mirror the remote operation protocol, local namespace and
+//! presentation contracts of the Go implementation. Persistence and protocol
+//! packages may add wire envelopes, but these are the canonical shapes passed
+//! between the Blood services.
+
+namespace tdrive.core
+
+@derive(Copy, Eq)
+pub enum DriveKind {
+    Personal
+    Shared
+}
+
+@derive(Copy, Eq)
+pub enum OpType {
+    FileUpload
+    Mkdir
+    Rename
+    Move
+    Rmdir
+    Tomb
+    Meta
+    EncConfig
+    FilePart
+    FileManifest
+    FileCommit
+    FileReplace
+    FolderCommit
+    Relocate
+    TrashTree
+    HardDeleteTree
+    RestoreTree
+}
+
+pub fn OpType.wire(t: OpType) -> str {
+    match t {
+        .FileUpload => "f"
+        .Mkdir => "mkdir"
+        .Rename => "rename"
+        .Move => "move"
+        .Rmdir => "rmdir"
+        .Tomb => "tomb"
+        .Meta => "meta"
+        .EncConfig => "encfg"
+        .FilePart => "part"
+        .FileManifest => "manifest"
+        .FileCommit => "fcommit"
+        .FileReplace => "freplace"
+        .FolderCommit => "dcommit"
+        .Relocate => "relocate"
+        .TrashTree => "trash"
+        .HardDeleteTree => "harddel"
+        .RestoreTree => "untrash"
+    }
+}
+
+pub fn OpType.from_wire(value: str) -> Option<OpType> {
+    if value == "f" { return .Some(.FileUpload) }
+    if value == "mkdir" { return .Some(.Mkdir) }
+    if value == "rename" { return .Some(.Rename) }
+    if value == "move" { return .Some(.Move) }
+    if value == "rmdir" { return .Some(.Rmdir) }
+    if value == "tomb" { return .Some(.Tomb) }
+    if value == "meta" { return .Some(.Meta) }
+    if value == "encfg" { return .Some(.EncConfig) }
+    if value == "part" { return .Some(.FilePart) }
+    if value == "manifest" { return .Some(.FileManifest) }
+    if value == "fcommit" { return .Some(.FileCommit) }
+    if value == "freplace" { return .Some(.FileReplace) }
+    if value == "dcommit" { return .Some(.FolderCommit) }
+    if value == "relocate" { return .Some(.Relocate) }
+    if value == "trash" { return .Some(.TrashTree) }
+    if value == "harddel" { return .Some(.HardDeleteTree) }
+    if value == "untrash" { return .Some(.RestoreTree) }
+    .None
+}
+
+pub fn OpType.is_writable(t: OpType) -> bool {
+    match t {
+        .FileCommit | .FileReplace | .FolderCommit | .Relocate | .TrashTree | .HardDeleteTree | .RestoreTree => true
+        _ => false
+    }
+}
+
+/// A reference to the Telegram message(s) that hold a file's stored bytes.
+pub enum ContentRef {
+    Message(i64)
+    Multipart { upload_uuid: str, part_count: u32, content_hash: str }
+    None
+}
+
+/// One Telegram drive channel (personal or shared).
+pub struct Drive {
+    pub id: i64 = 0
+    pub access_hash: i64 = 0
+    pub title: str = ""
+    pub kind: DriveKind = .Personal
+    pub invite_link: str = ""
+    pub joined_at: i64 = 0
+    pub last_synced_msg: i64 = 0
+    pub last_viewed_msg: i64 = 0
+    pub has_unseen_content: bool = false
+    pub initial_sync_done: bool = false
+    pub personal_backfill_done: bool = false
+    pub needs_projection_rebuild: bool = false
+    pub pts: i64 = 0
+}
+
+pub struct Folder {
+    pub id: str = ""
+    pub drive_id: i64 = 0
+    pub name: str = ""
+    pub parent_id: str = ""
+    pub revision: i64 = 1
+    pub tombstoned: bool = false
+    pub deleted_at: i64 = 0
+    pub purge_after: i64 = 0
+}
+
+pub struct FileEntry {
+    pub id: str = ""
+    pub drive_id: i64 = 0
+    pub name: str = ""
+    pub parent_id: str = ""
+    pub size: u64 = 0
+    pub upload_time: i64 = 0
+    pub uploader_id: i64 = 0
+    pub revision: i64 = 1
+    pub encrypted: bool = false
+    pub plaintext_size: u64 = 0
+    pub content: ContentRef = .None
+    pub content_hash: str = ""
+    pub deleted_at: i64 = 0
+    pub purge_after: i64 = 0
+}
+
+pub struct Dirent {
+    pub drive_id: i64 = 0
+    pub parent_id: str = ""
+    pub object_id: str = ""
+    pub name: str = ""
+    pub is_folder: bool = false
+    pub revision: i64 = 1
+}
+
+pub struct FileRevision {
+    pub drive_id: i64 = 0
+    pub file_id: str = ""
+    pub revision: i64 = 0
+    pub size: u64 = 0
+    pub content_hash: str = ""
+    pub content_msg_id: i64 = 0
+    pub created_at: i64 = 0
+}
+
+/// One document that is part of a multipart upload. Parts stay out of the
+/// visible namespace and only the manifest becomes a file.
+pub struct FilePart {
+    pub drive_id: i64 = 0
+    pub upload_uuid: str = ""
+    pub part_index: u32 = 0
+    pub part_count: u32 = 0
+    pub msg_id: i64 = 0
+    pub size: u64 = 0
+    pub content_hash: str = ""
+    pub rendition: bool = false
+}
+
+pub struct Tombstone {
+    pub drive_id: i64 = 0
+    pub object_id: str = ""
+    pub deleted_at: i64 = 0
+    pub purge_after: i64 = 0
+    pub message_id: i64 = 0
+}
+
+/// A derived preview, thumbnail or transcoded rendition of a file.
+pub struct Rendition {
+    pub drive_id: i64 = 0
+    pub file_id: str = ""
+    pub kind: str = ""
+    pub msg_id: i64 = 0
+    pub content_hash: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub size: u64 = 0
+    pub upload_uuid: str = ""
+    pub part_count: u32 = 1
+}
+
+/// One remote operation as sent to / observed from Telegram.
+pub struct Operation {
+    pub op_type: OpType = .Mkdir
+    pub op_id: str = ""
+    pub channel_id: i64 = 0
+    pub msg_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub timestamp: i64 = 0
+    pub raw_hash: str = ""
+
+    pub obj: str = ""
+    pub parent: str = ""
+    pub name: str = ""
+    pub expected_revision: i64 = 0
+    pub expected_destination_revision: i64 = 0
+    pub overwrite: bool = false
+    pub destination_obj: str = ""
+    pub deleted_at: i64 = 0
+    pub purge_after: i64 = 0
+    pub retained_until: i64 = 0
+
+    pub content_msg_id: i64 = 0
+    pub content_hash: str = ""
+    pub file_size: u64 = 0
+    pub file_upload_time: i64 = 0
+
+    pub encrypted: bool = false
+    pub plaintext_size: u64 = 0
+    pub encryption_version: u32 = 0
+
+    pub upload_uuid: str = ""
+    pub part_index: u32 = 0
+    pub part_count: u32 = 0
+
+    pub kdf_salt: Vec<u8> = []
+    pub kdf_params_json: str = ""
+    pub wrapped_master_key: Vec<u8> = []
+    pub key_check: Vec<u8> = []
+    pub hint: str = ""
+    pub config_version: u32 = 0
+}
+
+/// Locks a remote message identity to its first observed raw header.
+pub struct ReplayEntry {
+    pub channel_id: i64 = 0
+    pub msg_id: i64 = 0
+    pub raw_hash: str = ""
+    pub op_id: str = ""
+    pub op_type: str = ""
+    pub actor_id: i64 = 0
+    pub timestamp: i64 = 0
+    pub accepted: bool = true
+    pub rejection: str = ""
+}
+
+/// The outcome of applying one operation.
+pub struct OpOutcome {
+    pub op_id: str = ""
+    pub channel_id: i64 = 0
+    pub msg_id: i64 = 0
+    pub accepted: bool = false
+    pub rejection: str = ""
+    pub object_id: str = ""
+    pub revision: i64 = 0
+}
+
+pub struct FolderContents {
+    pub folders: Vec<Folder> = []
+    pub files: Vec<FileEntry> = []
+}
+
+test "operation wire names round trip" {
+    assert OpType.FileUpload.wire() == "f"
+    assert OpType.RestoreTree.wire() == "untrash"
+    assert OpType.from_wire("manifest") is .Some(.FileManifest)
+    assert OpType.from_wire("nope") is .None
+    assert OpType.FileCommit.is_writable()
+    assert !OpType.Mkdir.is_writable()
+}
+
+test "content reference holds either message or multipart" {
+    let single = ContentRef.Message(42)
+    let multi = ContentRef.Multipart { upload_uuid: "u1", part_count: 3, content_hash: "h" }
+    match single {
+        .Message(id) => assert id == 42,
+        _ => assert false,
+    }
+    match multi {
+        .Multipart { part_count, .. } => assert part_count == 3,
+        _ => assert false,
+    }
+}

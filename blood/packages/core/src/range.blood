@@ -1,0 +1,112 @@
+//! Byte-range parsing for HTTP, WebDAV and media streaming.
+
+namespace tdrive.core
+
+@derive(Copy, Eq)
+pub struct ByteRange {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0 }
+}
+
+/// Parses a single `bytes=start-end` range. `end` is exclusive. A suffix range
+/// (`bytes=-n`) selects the last `n` bytes. Multiple ranges are rejected;
+/// callers that need coalescing can call this per range.
+priv fn index_of_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_digits(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for ch in s.chars() {
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        value = value * 10 + (ch - '0').to_u64()
+    }
+    .Some(value)
+}
+
+pub fn parse_range(header: str, total: u64) -> ByteRange fails { Error } {
+    if total == 0 {
+        fail Error.InvalidInput("empty resource")
+    }
+    let trimmed = header.trim()
+    if !trimmed.starts_with("bytes=") {
+        fail Error.InvalidInput("unsupported range unit")
+    }
+    let spec = trimmed[6..trimmed.len()]
+    if spec.contains(",") {
+        fail Error.NotSupported
+    }
+    let .Some(dash) = index_of_byte(spec, '-') else {
+        fail Error.InvalidInput("range needs -")
+    }
+    let left = spec[0..dash].trim()
+    let right = spec[dash + 1..spec.len()].trim()
+    if left.is_empty() {
+        if right.is_empty() {
+            fail Error.InvalidInput("empty range")
+        }
+        let .Some(suffix) = parse_digits(right) else {
+            fail Error.InvalidInput("bad suffix")
+        }
+        if suffix == 0 {
+            fail Error.InvalidInput("zero suffix")
+        }
+        let start = if suffix >= total { 0 } else { total - suffix }
+        return ByteRange { start: start, end: total }
+    }
+    let .Some(start) = parse_digits(left) else {
+        fail Error.InvalidInput("bad start")
+    }
+    if start >= total {
+        fail Error.InvalidInput("range starts past end")
+    }
+    let end = if right.is_empty() {
+        total
+    } else {
+        let .Some(inclusive) = parse_digits(right) else {
+            fail Error.InvalidInput("bad end")
+        }
+        if inclusive >= total - 1 { total } else { inclusive + 1 }
+    }
+    if end <= start {
+        fail Error.InvalidInput("empty range")
+    }
+    ByteRange { start: start, end: end }
+}
+
+pub fn range_header(r: ByteRange, total: u64) -> str {
+    "bytes ${r.start}-${r.end - 1}/$total"
+}
+
+test "range parsing" {
+    let whole = parse_range("bytes=0-", 100)?
+    assert whole.start == 0 && whole.end == 100
+    let middle = parse_range("bytes=10-19", 100)?
+    assert middle.start == 10 && middle.end == 20
+    let suffix = parse_range("bytes=-10", 100)?
+    assert suffix.start == 90 && suffix.end == 100
+    let one = parse_range("bytes=99-1000", 100)?
+    assert one.start == 99 && one.end == 100
+    let bad = parse_range("bytes=100-", 100) catch {
+        Error.InvalidInput(_) => ByteRange { start: 1, end: 1 }
+        _ => ByteRange { start: 2, end: 2 }
+    }
+    assert bad.start == 1
+    assert range_header(ByteRange { start: 10, end: 20 }, 100) == "bytes 10-19/100"
+}

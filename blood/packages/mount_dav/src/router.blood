@@ -1,0 +1,721 @@
+//! WebDAV method router: request parsing, authorization, dispatch and statuses.
+//!
+//! The router depends only on `Backend` and `SessionValidator`, so all method
+//! behavior is exercisable with in-memory implementations.
+
+namespace tdrive.mount_dav
+
+pub struct ServerConfig {
+    pub writable: bool = true
+    pub authority: str = ""
+    pub capability_path: str = ""
+    pub auth: AuthConfig = AuthConfig {}
+    pub max_control_body_bytes: u64 = 1_048_576
+}
+
+/// Handles one WebDAV request and returns the protocol response.
+pub fn handle<B: Backend, V: SessionValidator>(
+    mut backend: B,
+    validator: V,
+    config: ServerConfig,
+    request: Request,
+) -> Response {
+    let response = dispatch(mut backend, validator, config, request)
+    protocol_headers(mut response, config.writable)
+    response
+}
+
+priv fn dispatch<B: Backend, V: SessionValidator>(
+    mut backend: B,
+    validator: V,
+    config: ServerConfig,
+    request: Request,
+) -> Response {
+    let target = request.target
+    if target.is_empty() {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    if target == "*" {
+        if request.method is .Options {
+            return options_response()
+        }
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    if target.contains("?") || target.contains("#") {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    if !target.starts_with("/") {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    let path = strip_capability(target, config.capability_path) catch {
+        error => return error_response(error_status(error))
+    }
+    let auth = authenticate(request, config.auth, validator)
+    if !auth.allowed {
+        let response = error_response(STATUS_UNAUTHORIZED)
+        if !auth.challenge.is_empty() {
+            response.set_header("WWW-Authenticate", auth.challenge)
+        }
+        return response
+    }
+    if !Method.allowed(request.method, config.writable) {
+        let response = error_response(STATUS_METHOD_NOT_ALLOWED)
+        response.set_header("Allow", allow_header(config.writable))
+        return response
+    }
+    if request.method is .Put {
+        if request.body.len() > tdrive.core.MAX_FILE_BYTES {
+            return error_response(STATUS_INSUFFICIENT_STORAGE)
+        }
+    } else if request.body.len() > config.max_control_body_bytes {
+        return error_response(STATUS_CONTENT_TOO_LARGE)
+    }
+    if request.method is .Options {
+        return options_response()
+    }
+    if request.method is .Propfind {
+        return handle_propfind(backend, request, path, config)
+    }
+    if request.method is .Get || request.method is .Head {
+        return handle_get(backend, request, path)
+    }
+    if request.method is .Put {
+        return handle_put(mut backend, request, path)
+    }
+    if request.method is .Mkcol {
+        return handle_mkcol(mut backend, request, path)
+    }
+    if request.method is .Delete {
+        return handle_delete(mut backend, request, path)
+    }
+    if request.method is .Move {
+        return handle_move(mut backend, request, path, config)
+    }
+    if request.method is .Copy {
+        return handle_copy(mut backend, request, path, config)
+    }
+    if request.method is .Lock {
+        return handle_lock(mut backend, request, path)
+    }
+    if request.method is .Unlock {
+        return handle_unlock(mut backend, request, path)
+    }
+    error_response(STATUS_METHOD_NOT_ALLOWED)
+}
+
+priv fn options_response() -> Response {
+    let response = Response { status: STATUS_OK }
+    response.set_header("Content-Length", "0")
+    response
+}
+
+priv fn range_not_satisfiable(total: u64) -> Response {
+    let response = error_response(STATUS_RANGE_NOT_SATISFIABLE)
+    response.set_header("Content-Range", "bytes */$total")
+    response.set_header("Accept-Ranges", "bytes")
+    response
+}
+
+priv fn handle_propfind<B: Backend>(
+    backend: B,
+    request: Request,
+    path: str,
+    config: ServerConfig,
+) -> Response {
+    let depth_raw = request.header("Depth") ?? "".clone()
+    let depth_value = depth_raw.trim()
+    let depth: u64 = 0
+    let omit_root: bool = false
+    if depth_value == "0" {
+        depth = 0
+        omit_root = false
+    } else if depth_value == "1" {
+        depth = 1
+        omit_root = false
+    } else if depth_value == "1,noroot" {
+        depth = 1
+        omit_root = true
+    } else if depth_value == "" || depth_value == "infinity" || depth_value == "infinity,noroot" {
+        return error_response(STATUS_FORBIDDEN)
+    } else {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    let .Some(body_text) = request.body_text() else {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    let spec = parse_propfind(body_text) catch {
+        error => return error_response(error_status(error))
+    }
+    let root = backend.stat(path) catch {
+        error => return error_response(error_status(error))
+    }
+    let entries: Vec<Entry> = []
+    if !omit_root {
+        entries.push(root.clone())
+    }
+    if depth == 1 && root.is_dir {
+        let children = backend.list(path) catch {
+            error => return error_response(error_status(error))
+        }
+        for child in children {
+            entries.push(child.clone())
+        }
+    }
+    entries.sort_by { left, right => left.path.cmp(right.path) }
+    let locks = backend.locks()
+    let document = render_multistatus(entries, spec, config.capability_path, locks)
+    let body: Vec<u8> = std.bytes.of_str(document)
+    let length = body.len()
+    let response = Response { status: STATUS_MULTI_STATUS, body: body }
+    response.set_header("Content-Type", "application/xml; charset=utf-8")
+    response.set_header("Content-Length", "$length")
+    response
+}
+
+priv fn handle_get<B: Backend>(backend: B, request: Request, path: str) -> Response {
+    let entry = backend.stat(path) catch {
+        error => return error_response(error_status(error))
+    }
+    if entry.is_dir {
+        return error_response(STATUS_METHOD_NOT_ALLOWED)
+    }
+    let etag = entry_etag(entry)
+    if if_match_failed(request, true, etag) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if if_none_match_failed(request, true, etag) {
+        let response = Response { status: STATUS_NOT_MODIFIED }
+        response.set_header("ETag", etag)
+        return response
+    }
+    let range = tdrive.core.ByteRange { start: 0, end: entry.size }
+    let partial = false
+    if request.header("Range") is .Some(raw_range) {
+        let parsed = tdrive.core.parse_range(raw_range, entry.size) catch {
+            tdrive.core.Error.NotSupported => return range_not_satisfiable(entry.size)
+            _ => return range_not_satisfiable(entry.size)
+        }
+        range = parsed
+        partial = true
+    }
+    let body: Vec<u8> = if request.method is .Head {
+        []
+    } else if entry.size == 0 {
+        []
+    } else {
+        backend.read_range(path, range) catch {
+            error => return error_response(error_status(error))
+        }
+    }
+    let content_length = if partial { tdrive.core.ByteRange.len(range) } else { entry.size }
+    let response = Response {
+        status: if partial { STATUS_PARTIAL_CONTENT } else { STATUS_OK },
+        body: body,
+    }
+    response.set_header("ETag", etag)
+    response.set_header("Last-Modified", http_date(entry.modified))
+    response.set_header("Content-Type", entry_content_type(entry))
+    response.set_header("Accept-Ranges", "bytes")
+    response.set_header("Content-Length", "$content_length")
+    if partial {
+        response.set_header("Content-Range", tdrive.core.range_header(range, entry.size))
+    }
+    response
+}
+
+priv fn write_error_response(error: tdrive.core.Error) -> Response {
+    if error is .NotFound {
+        return error_response(STATUS_CONFLICT)
+    }
+    error_response(error_status(error))
+}
+
+priv fn optional_stat<B: Backend>(backend: B, path: str) -> Option<Entry> fails { tdrive.core.Error } {
+    let entry = backend.stat(path) catch {
+        tdrive.core.Error.NotFound => return .None
+        error => fail error
+    }
+    .Some(entry)
+}
+
+priv fn handle_put<B: Backend>(mut backend: B, request: Request, path: str) -> Response {
+    if path == "/" {
+        return error_response(STATUS_FORBIDDEN)
+    }
+    if request.header("Content-Length") is .Some(raw_length) {
+        let .Some(declared) = parse_u64_opt(raw_length) else {
+            return error_response(STATUS_BAD_REQUEST)
+        }
+        if declared != request.body.len() {
+            return error_response(STATUS_BAD_REQUEST)
+        }
+    }
+    if request.body.len() > tdrive.core.MAX_FILE_BYTES {
+        return error_response(STATUS_INSUFFICIENT_STORAGE)
+    }
+    let existing = optional_stat(backend, path) catch {
+        error => return error_response(error_status(error))
+    }
+    let exists = existing is .Some(_)
+    let existing_size: u64 = if existing is .Some(found) { found.size } else { 0 }
+    let existing_etag = if existing is .Some(found) { entry_etag(found) } else { "".clone() }
+    if if_match_failed(request, exists, existing_etag) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if if_none_match_failed(request, exists, existing_etag) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if request.header("Content-Range") is .Some(raw_range) {
+        let .Some(content_range) = parse_content_range(raw_range) else {
+            return error_response(STATUS_BAD_REQUEST)
+        }
+        if !exists {
+            return error_response(STATUS_NOT_FOUND)
+        }
+        let span = content_range.end - content_range.start + 1
+        if span != request.body.len() {
+            return error_response(STATUS_BAD_REQUEST)
+        }
+        if content_range.start != existing_size {
+            return error_response(STATUS_CONFLICT)
+        }
+        if content_range.total is .Some(total) && total != content_range.end + 1 {
+            return error_response(STATUS_CONFLICT)
+        }
+        if lock_conflict(backend.locks(), path, request, false) is .Some(conflict) {
+            return conflict
+        }
+        let written = backend.write(path, request.body.view_of(), true, false) catch {
+            error => return write_error_response(error)
+        }
+        let response = Response { status: STATUS_NO_CONTENT }
+        response.set_header("ETag", entry_etag(written))
+        return response
+    }
+    if lock_conflict(backend.locks(), path, request, false) is .Some(conflict) {
+        return conflict
+    }
+    let written = backend.write(path, request.body.view_of(), false, false) catch {
+        error => return write_error_response(error)
+    }
+    let response = Response { status: if exists { STATUS_NO_CONTENT } else { STATUS_CREATED } }
+    response.set_header("ETag", entry_etag(written))
+    response
+}
+
+priv fn handle_mkcol<B: Backend>(mut backend: B, request: Request, path: str) -> Response {
+    if path == "/" {
+        return error_response(STATUS_METHOD_NOT_ALLOWED)
+    }
+    if request.body.len() > 0 {
+        return error_response(STATUS_UNSUPPORTED_MEDIA_TYPE)
+    }
+    if request.header("Content-Length") is .Some(raw_length) {
+        let .Some(declared) = parse_u64_opt(raw_length) else {
+            return error_response(STATUS_BAD_REQUEST)
+        }
+        if declared != 0 {
+            return error_response(STATUS_UNSUPPORTED_MEDIA_TYPE)
+        }
+    }
+    let existing = optional_stat(backend, path) catch {
+        error => return error_response(error_status(error))
+    }
+    if existing is .Some(_) {
+        return error_response(STATUS_METHOD_NOT_ALLOWED)
+    }
+    if lock_conflict(backend.locks(), path, request, false) is .Some(conflict) {
+        return conflict
+    }
+    let parent = tdrive.core.parent_path(path)
+    let parent_entry = backend.stat(parent) catch {
+        error => return write_error_response(error)
+    }
+    if !parent_entry.is_dir {
+        return error_response(STATUS_CONFLICT)
+    }
+    let created = backend.mkdir(path) catch {
+        tdrive.core.Error.Conflict(_) => return error_response(STATUS_METHOD_NOT_ALLOWED)
+        error => return write_error_response(error)
+    }
+    let response = Response { status: STATUS_CREATED }
+    response.set_header("ETag", entry_etag(created))
+    response
+}
+
+priv fn handle_delete<B: Backend>(mut backend: B, request: Request, path: str) -> Response {
+    if path == "/" {
+        return error_response(STATUS_FORBIDDEN)
+    }
+    let entry = backend.stat(path) catch {
+        error => return error_response(error_status(error))
+    }
+    if entry.is_dir {
+        if request.header("Depth") is .Some(raw_depth) {
+            let value = raw_depth.trim()
+            if value != "infinity" {
+                return error_response(STATUS_BAD_REQUEST)
+            }
+        }
+    }
+    let etag = entry_etag(entry)
+    if if_match_failed(request, true, etag) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if if_none_match_failed(request, true, etag) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if lock_conflict(backend.locks(), path, request, entry.is_dir) is .Some(conflict) {
+        return conflict
+    }
+    backend.delete(path, true) catch {
+        error => return error_response(error_status(error))
+    }
+    Response { status: STATUS_NO_CONTENT }
+}
+
+priv fn parse_overwrite(request: Request) -> Option<bool> {
+    if request.header("Overwrite") is .Some(raw) {
+        let value = raw.trim()
+        if value == "T" {
+            return .Some(true)
+        }
+        if value == "F" {
+            return .Some(false)
+        }
+        return .None
+    }
+    .Some(true)
+}
+
+priv fn parse_destination_header(
+    request: Request,
+    config: ServerConfig,
+    source: str,
+    source_is_dir: bool,
+) -> str fails { tdrive.core.Error } {
+    let .Some(raw) = request.header("Destination") else {
+        fail tdrive.core.Error.InvalidInput("missing destination")
+    }
+    let destination = parse_destination(raw, config.authority, config.capability_path)?
+    if destination == source {
+        fail tdrive.core.Error.Forbidden("destination equals source")
+    }
+    if source_is_dir && destination.starts_with("$source/") {
+        fail tdrive.core.Error.Forbidden("destination is inside the source")
+    }
+    destination
+}
+
+priv fn destination_parent_ok<B: Backend>(backend: B, destination: str) -> Option<Response> {
+    let parent = tdrive.core.parent_path(destination)
+    let parent_entry = backend.stat(parent) catch {
+        tdrive.core.Error.NotFound => return .Some(error_response(STATUS_CONFLICT))
+        error => return .Some(error_response(error_status(error)))
+    }
+    if !parent_entry.is_dir {
+        return .Some(error_response(STATUS_CONFLICT))
+    }
+    .None
+}
+
+priv fn handle_move<B: Backend>(
+    mut backend: B,
+    request: Request,
+    path: str,
+    config: ServerConfig,
+) -> Response {
+    if path == "/" {
+        return error_response(STATUS_FORBIDDEN)
+    }
+    let entry = backend.stat(path) catch {
+        error => return error_response(error_status(error))
+    }
+    let destination = parse_destination_header(request, config, path, entry.is_dir) catch {
+        error => return error_response(error_status(error))
+    }
+    let overwrite = match parse_overwrite(request) {
+        .Some(value) => value,
+        .None => return error_response(STATUS_BAD_REQUEST),
+    }
+    if entry.is_dir {
+        if request.header("Depth") is .Some(raw_depth) {
+            if raw_depth.trim() != "infinity" {
+                return error_response(STATUS_BAD_REQUEST)
+            }
+        }
+    }
+    let destination_entry = optional_stat(backend, destination) catch {
+        error => return error_response(error_status(error))
+    }
+    let destination_exists = destination_entry is .Some(_)
+    if destination_exists && !overwrite {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    let etag = entry_etag(entry)
+    if if_match_failed(request, true, etag) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if if_none_match_failed(request, true, etag) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if destination_parent_ok(backend, destination) is .Some(conflict) {
+        return conflict
+    }
+    if lock_conflict(backend.locks(), path, request, true) is .Some(conflict) {
+        return conflict
+    }
+    if lock_conflict(backend.locks(), destination, request, false) is .Some(conflict) {
+        return conflict
+    }
+    backend.move_path(path, destination, overwrite) catch {
+        error => return error_response(error_status(error))
+    }
+    let response = Response {
+        status: if destination_exists { STATUS_NO_CONTENT } else { STATUS_CREATED },
+    }
+    if !destination_exists {
+        response.set_header("Location", href_for(config.capability_path, destination, entry.is_dir))
+    }
+    response
+}
+
+priv fn handle_copy<B: Backend>(
+    mut backend: B,
+    request: Request,
+    path: str,
+    config: ServerConfig,
+) -> Response {
+    if path == "/" {
+        return error_response(STATUS_FORBIDDEN)
+    }
+    let entry = backend.stat(path) catch {
+        error => return error_response(error_status(error))
+    }
+    let destination = parse_destination_header(request, config, path, entry.is_dir) catch {
+        error => return error_response(error_status(error))
+    }
+    let overwrite = match parse_overwrite(request) {
+        .Some(value) => value,
+        .None => return error_response(STATUS_BAD_REQUEST),
+    }
+    let recursive = true
+    if request.header("Depth") is .Some(raw_depth) {
+        let value = raw_depth.trim()
+        if value == "0" {
+            recursive = false
+        } else if value == "infinity" {
+            recursive = true
+        } else {
+            return error_response(STATUS_BAD_REQUEST)
+        }
+    }
+    let destination_entry = optional_stat(backend, destination) catch {
+        error => return error_response(error_status(error))
+    }
+    let destination_exists = destination_entry is .Some(_)
+    if destination_exists && !overwrite {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if if_match_failed(request, true, entry_etag(entry)) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if if_none_match_failed(request, true, entry_etag(entry)) {
+        return error_response(STATUS_PRECONDITION_FAILED)
+    }
+    if destination_parent_ok(backend, destination) is .Some(conflict) {
+        return conflict
+    }
+    if lock_conflict(backend.locks(), destination, request, false) is .Some(conflict) {
+        return conflict
+    }
+    backend.copy_path(path, destination, recursive, overwrite) catch {
+        error => return error_response(error_status(error))
+    }
+    let response = Response {
+        status: if destination_exists { STATUS_NO_CONTENT } else { STATUS_CREATED },
+    }
+    if !destination_exists {
+        response.set_header("Location", href_for(config.capability_path, destination, entry.is_dir))
+    }
+    response
+}
+
+priv fn find_byte_from(text: str, needle: u8, from: u64) -> Option<u64> {
+    let index = from
+    while index < text.len() {
+        if text.byte(index) == needle {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn strip_angle(value: str) -> str {
+    let trimmed = value.trim()
+    if trimmed.starts_with("<") && trimmed.ends_with(">") && trimmed.len() >= 2 {
+        return trimmed[1..trimmed.len() - 1].trim().clone()
+    }
+    trimmed.clone()
+}
+
+priv fn lock_tokens_in(request: Request) -> Vec<str> {
+    let tokens: Vec<str> = []
+    if request.header("Lock-Token") is .Some(raw_token) {
+        let token = strip_angle(raw_token)
+        if !token.is_empty() {
+            tokens.push(token)
+        }
+    }
+    if request.header("If") is .Some(raw_if) {
+        let index: u64 = 0
+        while index < raw_if.len() {
+            if raw_if.byte(index) == '<' {
+                let .Some(end) = find_byte_from(raw_if, '>', index + 1) else {
+                    break
+                }
+                let token = raw_if[index + 1..end].trim()
+                if !token.is_empty() {
+                    tokens.push(token.clone())
+                }
+                index = end + 1
+            } else {
+                index += 1
+            }
+        }
+    }
+    tokens
+}
+
+priv fn lock_applies(lock: LockInfo, path: str, recursive: bool) -> bool {
+    if lock.path == path {
+        return true
+    }
+    if lock.depth_infinity {
+        if lock.path == "/" {
+            return true
+        }
+        if path.starts_with("${lock.path}/") {
+            return true
+        }
+    }
+    if recursive && lock.path.starts_with("${path}/") {
+        return true
+    }
+    false
+}
+
+priv fn lock_conflict(locks: Vec<LockInfo>, path: str, request: Request, recursive: bool) -> Option<Response> {
+    let supplied = lock_tokens_in(request)
+    for lock in locks {
+        if lock_applies(lock, path, recursive) {
+            if !supplied.contains(lock.token.clone()) {
+                return .Some(error_response(STATUS_LOCKED))
+            }
+        }
+    }
+    .None
+}
+
+priv fn any_lock_covers(locks: Vec<LockInfo>, path: str) -> bool {
+    for lock in locks {
+        if lock_applies(lock, path, false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_timeout(header: Option<str>, default_secs: u64) -> u64 {
+    let .Some(raw) = header else {
+        return default_secs
+    }
+    for part in raw.split(",") {
+        let value = part.trim()
+        if value == "Infinite" {
+            return 3600
+        }
+        if value.starts_with("Second-") {
+            let .Some(seconds) = parse_u64_opt(value[7..]) else {
+                continue
+            }
+            if seconds == 0 {
+                return 1
+            }
+            if seconds > 3600 {
+                return 3600
+            }
+            return seconds
+        }
+    }
+    default_secs
+}
+
+priv fn lock_response(lock: LockInfo) -> Response {
+    let document = lockdiscovery_document(lock.clone())
+    let body: Vec<u8> = std.bytes.of_str(document)
+    let length = body.len()
+    let response = Response { status: STATUS_OK, body: body }
+    response.set_header("Content-Type", "application/xml; charset=utf-8")
+    response.set_header("Content-Length", "$length")
+    response.set_header("Lock-Token", "<${lock.token}>")
+    response
+}
+
+priv fn handle_lock<B: Backend>(mut backend: B, request: Request, path: str) -> Response {
+    let .Some(body_text) = request.body_text() else {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    let trimmed = body_text.trim()
+    let timeout_secs = parse_timeout(request.header("Timeout"), 600)
+    if trimmed.is_empty() {
+        let tokens = lock_tokens_in(request)
+        if tokens.len() == 0 {
+            return error_response(STATUS_BAD_REQUEST)
+        }
+        let token = tokens[0].clone()
+        let refreshed = backend.refresh_lock(token, timeout_secs) catch {
+            tdrive.core.Error.NotFound => return error_response(STATUS_PRECONDITION_FAILED)
+            error => return error_response(error_status(error))
+        }
+        return lock_response(refreshed)
+    }
+    if !xml_well_formed(trimmed) || !trimmed.contains("lockinfo") {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    let depth_infinity = true
+    if request.header("Depth") is .Some(raw_depth) {
+        let value = raw_depth.trim()
+        if value == "0" {
+            depth_infinity = false
+        } else if value == "infinity" {
+            depth_infinity = true
+        } else {
+            return error_response(STATUS_BAD_REQUEST)
+        }
+    }
+    if any_lock_covers(backend.locks(), path) {
+        return error_response(STATUS_LOCKED)
+    }
+    let created = backend.create_lock(path, depth_infinity, owner_xml(trimmed), timeout_secs) catch {
+        tdrive.core.Error.Conflict(_) => return error_response(STATUS_LOCKED)
+        error => return error_response(error_status(error))
+    }
+    lock_response(created)
+}
+
+priv fn handle_unlock<B: Backend>(mut backend: B, request: Request, path: str) -> Response {
+    let .Some(raw_token) = request.header("Lock-Token") else {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    let token = strip_angle(raw_token)
+    if token.is_empty() {
+        return error_response(STATUS_BAD_REQUEST)
+    }
+    backend.unlock(path, token) catch {
+        tdrive.core.Error.NotFound => return error_response(STATUS_CONFLICT)
+        error => return error_response(error_status(error))
+    }
+    Response { status: STATUS_NO_CONTENT }
+}

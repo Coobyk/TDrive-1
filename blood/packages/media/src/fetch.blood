@@ -1,0 +1,317 @@
+//! Logical byte range mapping over multipart Telegram segments and TDE1
+//! encrypted streams.
+//!
+//! Logical offsets are plaintext offsets presented to a player. Callers plan a
+//! bounded set of stored reads and fetch each read from its segment message.
+//! A small logical range touches only the stored chunks it needs, never the
+//! whole logical file.
+
+namespace tdrive.media
+
+@derive(Copy, Eq)
+pub struct Segment {
+    pub msg_id: i64 = 0
+    pub size: u64 = 0
+}
+
+pub struct LogicalStream {
+    pub stored_size: u64 = 0
+    pub plaintext_size: u64 = 0
+    pub encrypted: bool = false
+    pub segments: Vec<Segment> = []
+}
+
+@derive(Copy, Eq)
+pub struct StoredRead {
+    pub segment_index: u32 = 0
+    pub msg_id: i64 = 0
+    pub offset: u64 = 0
+    pub length: u64 = 0
+}
+
+pub struct StoredPlan {
+    pub reads: Vec<StoredRead> = []
+    pub encrypted: bool = false
+    pub first_chunk: u64 = 0
+    pub last_chunk: u64 = 0
+    pub total_bytes: u64 = 0
+}
+
+/// Bytes exposed to the player. Encrypted streams expose plaintext bytes;
+/// plain streams expose their stored bytes directly.
+pub fn content_size(stream: LogicalStream) -> u64 {
+    if stream.encrypted { stream.plaintext_size } else { stream.stored_size }
+}
+
+priv fn segment_total(stream: LogicalStream) -> u64 {
+    let total: u64 = 0
+    for segment in stream.segments {
+        total += segment.size
+    }
+    total
+}
+
+priv fn validate_stream(stream: LogicalStream) fails { tdrive.core.Error } {
+    if segment_total(stream) != stream.stored_size {
+        fail tdrive.core.Error.InvalidInput("segment sizes do not match stored size")
+    }
+    if stream.encrypted {
+        if tdrive.core.encrypted_stored_size(stream.plaintext_size) != stream.stored_size {
+            fail tdrive.core.Error.InvalidInput("encrypted stored size does not match plaintext size")
+        }
+    }
+}
+
+priv fn chunk_plain_len(plaintext_size: u64, chunk_index: u64) -> u64 {
+    let start = chunk_index * tdrive.core.CHUNK_BYTES
+    if start >= plaintext_size {
+        return 0
+    }
+    let remaining = plaintext_size - start
+    if remaining > tdrive.core.CHUNK_BYTES {
+        tdrive.core.CHUNK_BYTES
+    } else {
+        remaining
+    }
+}
+
+/// Maps a plaintext range to its stored byte span, including the stream header
+/// offset and chunk tags for encrypted files.
+pub fn stored_span(stream: LogicalStream, logical: tdrive.core.ByteRange) -> tdrive.core.ByteRange fails { tdrive.core.Error } {
+    validate_stream(stream)?
+    let size = content_size(stream)
+    if logical.end <= logical.start || logical.start >= size || logical.end > size {
+        fail tdrive.core.Error.InvalidInput("logical range is outside the stream")
+    }
+    if !stream.encrypted {
+        return tdrive.core.ByteRange { start: logical.start, end: logical.end }
+    }
+    let first_chunk = logical.start / tdrive.core.CHUNK_BYTES
+    let last_chunk = (logical.end - 1) / tdrive.core.CHUNK_BYTES
+    let start = tdrive.core.stored_offset(first_chunk * tdrive.core.CHUNK_BYTES)
+    let last_plain_start = last_chunk * tdrive.core.CHUNK_BYTES
+    let end = tdrive.core.stored_offset(last_plain_start) + chunk_plain_len(stream.plaintext_size, last_chunk) + tdrive.core.CHUNK_TAG_BYTES
+    tdrive.core.ByteRange { start: start, end: end }
+}
+
+priv fn split_segments(stream: LogicalStream, span: tdrive.core.ByteRange, mut out: Vec<StoredRead>) fails { tdrive.core.Error } {
+    let seg_start: u64 = 0
+    let index: u64 = 0
+    for segment in stream.segments {
+        let seg_end = seg_start + segment.size
+        if seg_end > span.start && seg_start < span.end {
+            let inter_start = if span.start > seg_start { span.start } else { seg_start }
+            let inter_end = if span.end < seg_end { span.end } else { seg_end }
+            if inter_end > inter_start {
+                out.push(StoredRead {
+                    segment_index: index.to_u32()
+                    msg_id: segment.msg_id
+                    offset: inter_start - seg_start
+                    length: inter_end - inter_start
+                })
+            }
+        }
+        seg_start = seg_end
+        if seg_start >= span.end {
+            break
+        }
+        index += 1
+    }
+}
+
+/// Coalesces adjacent or near-adjacent reads in the same segment. A `max_gap`
+/// of zero merges strictly contiguous reads only.
+pub fn coalesce_reads(reads: Vec<StoredRead>, max_gap: u64) -> Vec<StoredRead> {
+    let merged: Vec<StoredRead> = []
+    for read in reads {
+        let absorbed = false
+        if merged.len() > 0 {
+            let last_idx = merged.len() - 1
+            let last = merged[last_idx]
+            if last.msg_id == read.msg_id && last.segment_index == read.segment_index {
+                let last_end = last.offset + last.length
+                let close = if read.offset <= last_end { true } else { read.offset - last_end <= max_gap }
+                if close {
+                    let read_end = read.offset + read.length
+                    let end = if read_end > last_end { read_end } else { last_end }
+                    merged[last_idx] = StoredRead {
+                        segment_index: last.segment_index
+                        msg_id: last.msg_id
+                        offset: last.offset
+                        length: end - last.offset
+                    }
+                    absorbed = true
+                }
+            }
+        }
+        if !absorbed {
+            merged.push(read)
+        }
+    }
+    merged
+}
+
+/// Plans stored reads for one or more logical ranges. Touched chunks are read
+/// whole for encrypted streams, and ranges are merged before splitting across
+/// segment boundaries so the plan never expands to an entire file.
+pub fn plan_reads_many(stream: LogicalStream, logical_ranges: Vec<tdrive.core.ByteRange>, max_gap: u64) -> StoredPlan fails { tdrive.core.Error } {
+    validate_stream(stream)?
+    if logical_ranges.len() == 0 {
+        fail tdrive.core.Error.InvalidInput("at least one logical range is required")
+    }
+    let spans: Vec<tdrive.core.ByteRange> = []
+    let first_chunk: u64 = std.u64.MAX
+    let last_chunk: u64 = 0
+    for logical in logical_ranges {
+        let span = stored_span(stream, logical)?
+        spans.push(span)
+        if stream.encrypted {
+            let chunk_first = logical.start / tdrive.core.CHUNK_BYTES
+            let chunk_last = ((logical.end - 1) / tdrive.core.CHUNK_BYTES) + 1
+            if chunk_first < first_chunk { first_chunk = chunk_first }
+            if chunk_last > last_chunk { last_chunk = chunk_last }
+        }
+    }
+    spans.sort_by { a, b => a.start.cmp(b.start) }
+    let merged_spans: Vec<tdrive.core.ByteRange> = []
+    for span in spans {
+        if merged_spans.len() > 0 {
+            let last_idx = merged_spans.len() - 1
+            let last = merged_spans[last_idx]
+            let close = if span.start <= last.end { true } else { span.start - last.end <= max_gap }
+            if close {
+                let end = if span.end > last.end { span.end } else { last.end }
+                merged_spans[last_idx] = tdrive.core.ByteRange { start: last.start, end: end }
+                continue
+            }
+        }
+        merged_spans.push(span)
+    }
+    let raw_reads: Vec<StoredRead> = []
+    for span in merged_spans {
+        split_segments(stream, span, mut raw_reads)?
+    }
+    let reads = coalesce_reads(raw_reads, max_gap)
+    let total_bytes: u64 = 0
+    for read in reads {
+        total_bytes += read.length
+    }
+    let chunk_tail = if stream.encrypted { last_chunk } else { 0 }
+    let chunk_head = if stream.encrypted { first_chunk } else { 0 }
+    StoredPlan {
+        reads: reads
+        encrypted: stream.encrypted
+        first_chunk: chunk_head
+        last_chunk: chunk_tail
+        total_bytes: total_bytes
+    }
+}
+
+pub fn plan_reads(stream: LogicalStream, logical: tdrive.core.ByteRange, max_gap: u64) -> StoredPlan fails { tdrive.core.Error } {
+    let ranges: Vec<tdrive.core.ByteRange> = [logical]
+    plan_reads_many(stream, ranges, max_gap)?
+}
+
+test "plain multipart reads split at segment boundaries" {
+    let stream = LogicalStream {
+        stored_size: 10
+        segments: [
+            Segment { msg_id: 11, size: 5 }
+            Segment { msg_id: 12, size: 5 }
+        ]
+    }
+    let plan = plan_reads(stream, tdrive.core.ByteRange { start: 7, end: 9 }, 0)?
+    assert plan.reads.len() == 1
+    assert plan.reads[0].msg_id == 12
+    assert plan.reads[0].offset == 2
+    assert plan.reads[0].length == 2
+    assert plan.total_bytes == 2
+    assert !plan.encrypted
+}
+
+test "plain multipart read spanning two segments stays bounded" {
+    let stream = LogicalStream {
+        stored_size: 10
+        segments: [
+            Segment { msg_id: 11, size: 5 }
+            Segment { msg_id: 12, size: 5 }
+        ]
+    }
+    let plan = plan_reads(stream, tdrive.core.ByteRange { start: 3, end: 8 }, 0)?
+    assert plan.reads.len() == 2
+    assert plan.reads[0].msg_id == 11 && plan.reads[0].length == 2
+    assert plan.reads[1].msg_id == 12 && plan.reads[1].length == 3
+    assert plan.total_bytes == 5
+}
+
+test "encrypted small range reads only the touched chunk" {
+    let chunk = tdrive.core.CHUNK_BYTES
+    let plain_size = chunk * 2 + 10
+    let stored_size = tdrive.core.encrypted_stored_size(plain_size)
+    let stream = LogicalStream {
+        stored_size: stored_size
+        plaintext_size: plain_size
+        encrypted: true
+        segments: [
+            Segment { msg_id: 21, size: stored_size / 2 }
+            Segment { msg_id: 22, size: stored_size - (stored_size / 2) }
+        ]
+    }
+    let plan = plan_reads(stream, tdrive.core.ByteRange { start: chunk + 5, end: chunk + 6 }, 0)?
+    assert plan.encrypted
+    assert plan.first_chunk == 1
+    assert plan.last_chunk == 2
+    // One whole ciphertext chunk plus its tag, not the entire three-chunk file.
+    assert plan.total_bytes == chunk + tdrive.core.CHUNK_TAG_BYTES
+    assert plan.total_bytes < stored_size
+}
+
+test "encrypted stored span starts after the stream header" {
+    let chunk = tdrive.core.CHUNK_BYTES
+    let plain_size = chunk + 10
+    let stream = LogicalStream {
+        stored_size: tdrive.core.encrypted_stored_size(plain_size)
+        plaintext_size: plain_size
+        encrypted: true
+        segments: [Segment { msg_id: 31, size: tdrive.core.encrypted_stored_size(plain_size) }]
+    }
+    let span = stored_span(stream, tdrive.core.ByteRange { start: 0, end: 1 })?
+    assert span.start == tdrive.core.STREAM_HEADER_BYTES
+    assert span.end == tdrive.core.STREAM_HEADER_BYTES + chunk + tdrive.core.CHUNK_TAG_BYTES
+}
+
+test "disjoint logical ranges coalesce within the configured gap" {
+    let stream = LogicalStream {
+        stored_size: 100
+        segments: [Segment { msg_id: 41, size: 100 }]
+    }
+    let ranges: Vec<tdrive.core.ByteRange> = [
+        tdrive.core.ByteRange { start: 0, end: 10 }
+        tdrive.core.ByteRange { start: 20, end: 30 }
+    ]
+    let joined = plan_reads_many(stream, ranges, 16)?
+    assert joined.reads.len() == 1
+    assert joined.reads[0].offset == 0 && joined.reads[0].length == 30
+    let separate = plan_reads_many(stream, ranges, 0)?
+    assert separate.reads.len() == 2
+    assert separate.total_bytes == 20
+}
+
+test "invalid ranges and mismatched segments are rejected" {
+    let stream = LogicalStream {
+        stored_size: 10
+        segments: [Segment { msg_id: 51, size: 9 }]
+    }
+    let mismatch = plan_reads(stream, tdrive.core.ByteRange { start: 0, end: 1 }, 0) catch {
+        _ => StoredPlan { total_bytes: 7 }
+    }
+    assert mismatch.total_bytes == 7
+    let ok_stream = LogicalStream {
+        stored_size: 10
+        segments: [Segment { msg_id: 52, size: 10 }]
+    }
+    let outside = plan_reads(ok_stream, tdrive.core.ByteRange { start: 8, end: 11 }, 0) catch {
+        _ => StoredPlan { total_bytes: 7 }
+    }
+    assert outside.total_bytes == 7
+}

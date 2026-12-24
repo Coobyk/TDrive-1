@@ -1,0 +1,417 @@
+//! HTTP/WebDAV request and response primitives plus status mapping.
+
+namespace tdrive.mount_dav
+
+@derive(Copy, Eq)
+pub enum Method {
+    Options
+    Propfind
+    Get
+    Head
+    Put
+    Mkcol
+    Delete
+    Move
+    Copy
+    Lock
+    Unlock
+    Unknown
+}
+
+pub fn Method.parse(value: str) -> Method {
+    if value == "OPTIONS" { return .Options }
+    if value == "PROPFIND" { return .Propfind }
+    if value == "GET" { return .Get }
+    if value == "HEAD" { return .Head }
+    if value == "PUT" { return .Put }
+    if value == "MKCOL" { return .Mkcol }
+    if value == "DELETE" { return .Delete }
+    if value == "MOVE" { return .Move }
+    if value == "COPY" { return .Copy }
+    if value == "LOCK" { return .Lock }
+    if value == "UNLOCK" { return .Unlock }
+    .Unknown
+}
+
+pub fn Method.wire(method: Method) -> str {
+    match method {
+        .Options => "OPTIONS"
+        .Propfind => "PROPFIND"
+        .Get => "GET"
+        .Head => "HEAD"
+        .Put => "PUT"
+        .Mkcol => "MKCOL"
+        .Delete => "DELETE"
+        .Move => "MOVE"
+        .Copy => "COPY"
+        .Lock => "LOCK"
+        .Unlock => "UNLOCK"
+        .Unknown => "UNKNOWN"
+    }
+}
+
+pub fn Method.allowed(method: Method, writable: bool) -> bool {
+    match method {
+        .Options | .Propfind | .Get | .Head => true,
+        .Put | .Mkcol | .Delete | .Move | .Copy | .Lock | .Unlock => writable,
+        .Unknown => false,
+    }
+}
+
+pub fn allow_header(writable: bool) -> str {
+    if writable {
+        "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, MOVE, DELETE, COPY, LOCK, UNLOCK"
+    } else {
+        "OPTIONS, PROPFIND, HEAD, GET"
+    }
+}
+
+/// A single header, preserving order and multiplicity.
+pub struct Header {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+pub fn ascii_lower(character: u8) -> u8 {
+    if character >= 'A' && character <= 'Z' { character + 32 } else { character }
+}
+
+pub fn eq_ignore_case(left: str, right: str) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let index: u64 = 0
+    while index < left.len() {
+        if ascii_lower(left.byte(index)) != ascii_lower(right.byte(index)) {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+/// One incoming WebDAV request. `target` is the raw request-target (escaped).
+pub struct Request {
+    pub method: Method = .Unknown
+    pub target: str = "/"
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+}
+
+pub fn Request.header(request: Request, name: str) -> Option<str> {
+    for header in request.headers {
+        if eq_ignore_case(header.name, name) {
+            return .Some(header.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Request.header_values(request: Request, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for header in request.headers {
+        if eq_ignore_case(header.name, name) {
+            values.push(header.value.clone())
+        }
+    }
+    values
+}
+
+pub fn Request.has_header(request: Request, name: str) -> bool {
+    for header in request.headers {
+        if eq_ignore_case(header.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Request.body_text(request: Request) -> Option<str> {
+    if request.body.is_empty() {
+        return .Some("")
+    }
+    let text = std.text.from_utf8_slice(request.body.view_of()) catch {
+        _ => return .None
+    }
+    .Some(text)
+}
+
+/// One outgoing WebDAV response.
+pub struct Response {
+    pub status: u16 = 200
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+}
+
+pub fn Response.set_header(mut response: Response, name: str, value: str) -> () {
+    let index: u64 = 0
+    while index < response.headers.len() {
+        if eq_ignore_case(response.headers[index].name, name) {
+            response.headers[index].value = value.clone()
+            return
+        }
+        index += 1
+    }
+    response.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn Response.header(response: Response, name: str) -> Option<str> {
+    for header in response.headers {
+        if eq_ignore_case(header.name, name) {
+            return .Some(header.value.clone())
+        }
+    }
+    .None
+}
+
+pub const STATUS_OK: u16 = 200
+pub const STATUS_CREATED: u16 = 201
+pub const STATUS_NO_CONTENT: u16 = 204
+pub const STATUS_PARTIAL_CONTENT: u16 = 206
+pub const STATUS_MULTI_STATUS: u16 = 207
+pub const STATUS_NOT_MODIFIED: u16 = 304
+pub const STATUS_BAD_REQUEST: u16 = 400
+pub const STATUS_UNAUTHORIZED: u16 = 401
+pub const STATUS_FORBIDDEN: u16 = 403
+pub const STATUS_NOT_FOUND: u16 = 404
+pub const STATUS_METHOD_NOT_ALLOWED: u16 = 405
+pub const STATUS_CONFLICT: u16 = 409
+pub const STATUS_LENGTH_REQUIRED: u16 = 411
+pub const STATUS_PRECONDITION_FAILED: u16 = 412
+pub const STATUS_CONTENT_TOO_LARGE: u16 = 413
+pub const STATUS_UNSUPPORTED_MEDIA_TYPE: u16 = 415
+pub const STATUS_RANGE_NOT_SATISFIABLE: u16 = 416
+pub const STATUS_LOCKED: u16 = 423
+pub const STATUS_INTERNAL_ERROR: u16 = 500
+pub const STATUS_NOT_IMPLEMENTED: u16 = 501
+pub const STATUS_BAD_GATEWAY: u16 = 502
+pub const STATUS_UNAVAILABLE: u16 = 503
+pub const STATUS_INSUFFICIENT_STORAGE: u16 = 507
+
+pub fn status_text(code: u16) -> str {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 204 { return "No Content" }
+    if code == 206 { return "Partial Content" }
+    if code == 207 { return "Multi-Status" }
+    if code == 304 { return "Not Modified" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 409 { return "Conflict" }
+    if code == 411 { return "Length Required" }
+    if code == 412 { return "Precondition Failed" }
+    if code == 413 { return "Content Too Large" }
+    if code == 415 { return "Unsupported Media Type" }
+    if code == 416 { return "Range Not Satisfiable" }
+    if code == 423 { return "Locked" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 501 { return "Not Implemented" }
+    if code == 502 { return "Bad Gateway" }
+    if code == 503 { return "Service Unavailable" }
+    if code == 507 { return "Insufficient Storage" }
+    "Unknown"
+}
+
+/// Maps a backend error onto the closest WebDAV status.
+pub fn error_status(error: tdrive.core.Error) -> u16 {
+    match error {
+        .NotFound => STATUS_NOT_FOUND,
+        .Conflict(_) => STATUS_CONFLICT,
+        .Forbidden(_) => STATUS_FORBIDDEN,
+        .InvalidInput(_) => STATUS_BAD_REQUEST,
+        .Unavailable(_) => STATUS_UNAVAILABLE,
+        .TooLarge => STATUS_INSUFFICIENT_STORAGE,
+        .EmptyFile => STATUS_BAD_REQUEST,
+        .Cancelled => STATUS_BAD_REQUEST,
+        .Unauthorized => STATUS_UNAUTHORIZED,
+        .WrongPassword => STATUS_FORBIDDEN,
+        .Io(_) => STATUS_INTERNAL_ERROR,
+        .Protocol(_) => STATUS_BAD_GATEWAY,
+        .Timeout => STATUS_BAD_REQUEST,
+        .NotSupported => STATUS_NOT_IMPLEMENTED,
+        .Uncertain => STATUS_BAD_GATEWAY,
+    }
+}
+
+pub fn error_response(status: u16) -> Response {
+    let text = status_text(status)
+    let body: Vec<u8> = std.bytes.of_str(text)
+    let response = Response { status: status, body: body }
+    response.set_header("Content-Type", "text/plain; charset=utf-8")
+    response
+}
+
+pub fn response_with_header(status: u16, name: str, value: str) -> Response {
+    let response = error_response(status)
+    response.set_header(name, value)
+    response
+}
+
+pub fn protocol_headers(mut response: Response, writable: bool) -> () {
+    response.set_header("Allow", allow_header(writable))
+    response.set_header("DAV", if writable { "1, 2" } else { "1" })
+    response.set_header("MS-Author-Via", "DAV")
+    response.set_header("Accept-Ranges", "bytes")
+    response.set_header("X-Content-Type-Options", "nosniff")
+    response.set_header("Referrer-Policy", "no-referrer")
+    response.set_header("Content-Security-Policy", "default-src 'none'; sandbox")
+}
+
+/// Common content types by extension; default is `application/octet-stream`.
+pub fn content_type_for(name: str) -> str {
+    let lower = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(name)
+    for byte in bytes {
+        lower.push_byte(ascii_lower(byte))
+    }
+    let normalized = lower.to_str() ?? ""
+    if normalized.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    if normalized.ends_with(".html") || normalized.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if normalized.ends_with(".css") { return "text/css; charset=utf-8" }
+    if normalized.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if normalized.ends_with(".json") { return "application/json" }
+    if normalized.ends_with(".xml") { return "application/xml; charset=utf-8" }
+    if normalized.ends_with(".pdf") { return "application/pdf" }
+    if normalized.ends_with(".png") { return "image/png" }
+    if normalized.ends_with(".jpg") || normalized.ends_with(".jpeg") { return "image/jpeg" }
+    if normalized.ends_with(".gif") { return "image/gif" }
+    if normalized.ends_with(".webp") { return "image/webp" }
+    if normalized.ends_with(".mp4") { return "video/mp4" }
+    if normalized.ends_with(".mp3") { return "audio/mpeg" }
+    if normalized.ends_with(".zip") { return "application/zip" }
+    "application/octet-stream"
+}
+
+pub fn parse_u64_opt(value: str) -> Option<u64> {
+    let parsed = std.num.parse_u64(value.trim()) catch {
+        _ => return .None
+    }
+    .Some(parsed)
+}
+
+/// Parses an `If-Match` or `If-None-Match` value against a resource tag.
+pub fn match_etag_header(value: str, etag: str, exists: bool) -> bool {
+    let trimmed = value.trim()
+    if trimmed == "*" {
+        return exists
+    }
+    for part in trimmed.split(",") {
+        let candidate = part.trim()
+        let tag = if candidate.starts_with("W/") { candidate[2..].clone() } else { candidate.clone() }
+        if exists && tag == etag {
+            return true
+        }
+    }
+    false
+}
+
+/// True when an `If-Match` precondition failed.
+pub fn if_match_failed(request: Request, exists: bool, etag: str) -> bool {
+    if request.header("If-Match") is .Some(value) {
+        return !match_etag_header(value, etag, exists)
+    }
+    false
+}
+
+/// True when an `If-None-Match` precondition failed (the tag matches).
+pub fn if_none_match_failed(request: Request, exists: bool, etag: str) -> bool {
+    if request.header("If-None-Match") is .Some(value) {
+        return match_etag_header(value, etag, exists)
+    }
+    false
+}
+
+/// Inclusive byte range from a `Content-Range` request header.
+pub struct ContentRange {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub total: Option<u64> = .None
+}
+
+pub fn parse_content_range(value: str) -> Option<ContentRange> {
+    let trimmed = value.trim()
+    if !trimmed.starts_with("bytes ") {
+        return .None
+    }
+    let spec = text_tail(trimmed, 6).trim().clone()
+    let slash = spec.find("/") catch {
+        _ => return .None
+    }
+    let range_part = text_slice(spec, 0, slash)
+    let total_part = text_tail(spec, slash + 1).trim().clone()
+    let dash = range_part.find("-") catch {
+        _ => return .None
+    }
+    let start_part = text_slice(range_part, 0, dash).trim().clone()
+    let end_part = text_tail(range_part, dash + 1).trim().clone()
+    let .Some(start) = parse_u64_opt(start_part) else {
+        return .None
+    }
+    let .Some(end) = parse_u64_opt(end_part) else {
+        return .None
+    }
+    if end < start {
+        return .None
+    }
+    let total: Option<u64> = if total_part == "*" {
+        .None
+    } else {
+        let .Some(parsed_total) = parse_u64_opt(total_part) else {
+            return .None
+        }
+        if parsed_total <= end {
+            return .None
+        }
+        .Some(parsed_total)
+    }
+    .Some(ContentRange { start: start, end: end, total: total })
+}
+
+test "method parsing and allow lists" {
+    assert Method.parse("PROPFIND") is .Propfind
+    assert Method.parse("proppatch") is .Unknown
+    assert Method.allowed(.Get, false)
+    assert !Method.allowed(.Put, false)
+    assert Method.allowed(.Put, true)
+    assert allow_header(true).contains("COPY")
+}
+
+test "case-insensitive headers preserve first value" {
+    let request = Request {
+        headers: [
+            Header { name: "Content-Length", value: "5" },
+            Header { name: "content-length", value: "6" },
+        ]
+    }
+    assert request.header("content-length") is .Some("5")
+    assert request.header_values("CONTENT-LENGTH").len() == 2
+    assert request.has_header("Content-Length")
+    assert !request.has_header("Range")
+}
+
+test "etag conditions and content range parse" {
+    assert match_etag_header("*", "\"a\"", true)
+    assert !match_etag_header("*", "\"a\"", false)
+    assert match_etag_header("\"x\", W/\"a\"", "\"a\"", true)
+    assert !match_etag_header("\"x\"", "\"a\"", true)
+    let range = parse_content_range("bytes 10-19/100") ?? ContentRange { start: 99, end: 99 }
+    assert range.start == 10 && range.end == 19
+    assert range.total is .Some(100)
+    let open = parse_content_range("bytes 0-4/*") ?? ContentRange { start: 99, end: 99 }
+    assert open.start == 0 && open.end == 4
+    assert parse_content_range("bytes 5-4/10") is .None
+    assert parse_content_range("items 0-1/2") is .None
+}
+
+test "content types and status mapping" {
+    assert content_type_for("Photo.JPG") == "image/jpeg"
+    assert content_type_for("notes.txt") == "text/plain; charset=utf-8"
+    assert content_type_for("blob") == "application/octet-stream"
+    assert error_status(tdrive.core.Error.NotFound) == 404
+    assert error_status(tdrive.core.Error.TooLarge) == 507
+    assert error_status(tdrive.core.Error.Conflict("x")) == 409
+    assert status_text(423) == "Locked"
+}

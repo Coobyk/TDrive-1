@@ -1,0 +1,287 @@
+//! Bounded LRU cache for gallery pages, scoped by account, channel and
+//! generation, with leases that prevent eviction until revoked.
+
+namespace tdrive.gallery
+
+pub const DEFAULT_CACHE_ENTRIES: u64 = 64
+pub const DEFAULT_CACHE_BYTES: u64 = 8 * 1024 * 1024
+
+pub struct GalleryCacheEntry {
+    pub key: str = ""
+    pub account_id: i64 = 0
+    pub channel_id: i64 = 0
+    pub generation: str = ""
+    pub bytes: u64 = 0
+    pub page: tdrive.core.GalleryPage = tdrive.core.GalleryPage {}
+    pub lease_id: str = ""
+}
+
+pub struct GalleryCache {
+    priv entries: Vec<GalleryCacheEntry>
+    priv leases: Map<str, str>
+    pub max_entries: u64 = DEFAULT_CACHE_ENTRIES
+    pub max_bytes: u64 = DEFAULT_CACHE_BYTES
+    pub bytes_used: u64 = 0
+    pub closed: bool = false
+}
+
+pub fn GalleryCache.new(max_entries: u64, max_bytes: u64) -> GalleryCache {
+    GalleryCache {
+        entries: []
+        leases: Map.new()
+        max_entries: max_entries
+        max_bytes: max_bytes
+        bytes_used: 0
+        closed: false
+    }
+}
+
+/// Scope-qualified key so entries from another account, channel or generation
+/// can never satisfy this lookup.
+pub fn cache_key(account_id: i64, channel_id: i64, generation: str, suffix: str) -> str {
+    let account = account_id
+    let channel = channel_id
+    "g|$account|$channel|$generation|$suffix"
+}
+
+pub fn estimate_item_bytes(item: tdrive.core.GalleryItem) -> u64 {
+    128 + item.file_id.len() + item.name.len() + item.mime.len()
+}
+
+pub fn estimate_page_bytes(page: tdrive.core.GalleryPage) -> u64 {
+    let total: u64 = 64
+    for item in page.items {
+        total += estimate_item_bytes(item)
+    }
+    for anchor in page.anchors {
+        total += 32 + anchor.month.len()
+    }
+    total += page.next_cursor.len()
+    total
+}
+
+priv fn same_scope(entry: GalleryCacheEntry, account_id: i64, channel_id: i64, generation: str, key: str) -> bool {
+    entry.key == key && entry.account_id == account_id && entry.channel_id == channel_id && entry.generation == generation
+}
+
+priv fn find_entry(cache: GalleryCache, account_id: i64, channel_id: i64, generation: str, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if same_scope(cache.entries[i], account_id, channel_id, generation, key) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn remove_entry(mut cache: GalleryCache, index: u64) {
+    let .Some(entry) = cache.entries.get_view(index) else {
+        return
+    }
+    if cache.bytes_used >= entry.bytes {
+        cache.bytes_used -= entry.bytes
+    } else {
+        cache.bytes_used = 0
+    }
+    let removed = cache.entries.remove(index) catch {
+        std.NotFound => return
+    }
+    if removed.lease_id.len() > 0 {
+        let _ = cache.leases.remove(removed.lease_id)
+    }
+}
+
+priv fn evict_one(mut cache: GalleryCache) -> bool {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if cache.entries[i].lease_id.is_empty() {
+            remove_entry(mut cache, i)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Returns a cached page and marks it most recently used.
+pub fn GalleryCache.get(mut cache: GalleryCache, account_id: i64, channel_id: i64, generation: str, key: str) -> Option<tdrive.core.GalleryPage> {
+    if cache.closed {
+        return .None
+    }
+    let Some(at) = find_entry(cache, account_id, channel_id, generation, key) else {
+        return .None
+    }
+    let owned = cache.entries.remove(at) catch {
+        std.NotFound => return .None
+    }
+    let page = owned.page.clone()
+    cache.entries.push(owned)
+    .Some(page)
+}
+
+/// Inserts a page, evicting least-recently-used unpinned entries. Entries
+/// larger than the byte budget are refused.
+pub fn GalleryCache.put(mut cache: GalleryCache, account_id: i64, channel_id: i64, generation: str, key: str, page: tdrive.core.GalleryPage) -> bool {
+    if cache.closed || key.is_empty() || cache.max_entries == 0 {
+        return false
+    }
+    let bytes = estimate_page_bytes(page)
+    if bytes > cache.max_bytes {
+        return false
+    }
+    if cache.max_bytes < bytes {
+        return false
+    }
+    if find_entry(cache, account_id, channel_id, generation, key) is .Some(at) {
+        remove_entry(mut cache, at)
+    }
+    cache.entries.push(GalleryCacheEntry {
+        key: key.clone()
+        account_id: account_id
+        channel_id: channel_id
+        generation: generation.clone()
+        bytes: bytes
+        page: page.clone()
+        lease_id: ""
+    })
+    cache.bytes_used += bytes
+    while cache.entries.len() > cache.max_entries || cache.bytes_used > cache.max_bytes {
+        if !evict_one(mut cache) {
+            break
+        }
+    }
+    find_entry(cache, account_id, channel_id, generation, key) is .Some(_)
+}
+
+/// Pins a cached key to a lease so eviction skips it until revoked.
+pub fn GalleryCache.pin(mut cache: GalleryCache, account_id: i64, channel_id: i64, generation: str, key: str, lease_id: str) -> bool {
+    if cache.closed || lease_id.is_empty() {
+        return false
+    }
+    let .Some(at) = find_entry(cache, account_id, channel_id, generation, key) else {
+        return false
+    }
+    cache.entries[at].lease_id = lease_id.clone()
+    cache.leases.insert(lease_id.clone(), key.clone())
+    true
+}
+
+/// Revokes a lease and drops the pinned page so it cannot be reused.
+pub fn GalleryCache.revoke_lease(mut cache: GalleryCache, lease_id: str) -> bool {
+    let _ = cache.leases.remove(lease_id)
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if cache.entries[i].lease_id == lease_id {
+            remove_entry(mut cache, i)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Drops every cached page and revokes all leases. Used when the session
+/// resets or the active account/channel/generation changes.
+pub fn GalleryCache.reset(mut cache: GalleryCache) {
+    cache.entries.clear()
+    cache.leases.clear()
+    cache.bytes_used = 0
+}
+
+/// Closes the cache: revokes leases, clears entries and refuses later reads
+/// and writes until a fresh cache is created.
+pub fn GalleryCache.close(mut cache: GalleryCache) {
+    cache.reset()
+    cache.closed = true
+}
+
+/// Drops entries for a channel, optionally keeping one generation.
+pub fn GalleryCache.invalidate_generation(mut cache: GalleryCache, account_id: i64, channel_id: i64, keep_generation: str) {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        let entry = cache.entries[i]
+        if entry.account_id == account_id && entry.channel_id == channel_id && entry.generation != keep_generation {
+            remove_entry(mut cache, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn GalleryCache.entry_count(cache: GalleryCache) -> u64 {
+    cache.entries.len()
+}
+
+pub fn GalleryCache.lease_count(cache: GalleryCache) -> u64 {
+    cache.leases.len()
+}
+
+test "cache scopes keys by account channel and generation" {
+    let key = cache_key(1, 2, "gen", "page")
+    assert key == "g|1|2|gen|page"
+    assert cache_key(1, 3, "gen", "page") != key
+    assert cache_key(1, 2, "gen2", "page") != key
+    assert cache_key(2, 2, "gen", "page") != key
+}
+
+test "cache enforces entry and byte budgets" {
+    let cache = GalleryCache.new(2, 1_000_000)
+    let page = tdrive.core.GalleryPage {
+        items: [tdrive.core.GalleryItem { file_id: "f:1", name: "a.jpg", mime: "image/jpeg" }]
+        next_cursor: "cursor"
+        has_more: true
+    }
+    assert cache.put(1, 2, "gen", "p1", page)
+    assert cache.put(1, 2, "gen", "p2", page)
+    assert cache.entry_count() == 2
+    assert cache.get(1, 2, "gen", "p1") is .Some(_)
+    assert cache.put(1, 2, "gen", "p3", page)
+    assert cache.entry_count() == 2
+    assert cache.get(1, 2, "gen", "p2") is .None
+    let tiny = GalleryCache.new(4, 16)
+    assert !tiny.put(1, 2, "gen", "big", page)
+}
+
+test "leases pin entries and revocation removes them" {
+    let cache = GalleryCache.new(2, 1_000_000)
+    let page = tdrive.core.GalleryPage { items: [tdrive.core.GalleryItem { file_id: "f:1", name: "a.jpg" }] }
+    assert cache.put(1, 2, "gen", "p1", page)
+    assert cache.put(1, 2, "gen", "p2", page)
+    assert cache.pin(1, 2, "gen", "p1", "lease-1")
+    assert cache.put(1, 2, "gen", "p3", page)
+    assert cache.get(1, 2, "gen", "p1") is .Some(_)
+    assert cache.get(1, 2, "gen", "p2") is .None
+    assert cache.lease_count() == 1
+    assert cache.revoke_lease("lease-1")
+    assert cache.get(1, 2, "gen", "p1") is .None
+    assert cache.lease_count() == 0
+}
+
+test "reset and close revoke leases" {
+    let cache = GalleryCache.new(4, 1_000_000)
+    let page = tdrive.core.GalleryPage { items: [tdrive.core.GalleryItem { file_id: "f:1" }] }
+    assert cache.put(1, 2, "gen", "p1", page)
+    assert cache.pin(1, 2, "gen", "p1", "lease-1")
+    cache.reset()
+    assert cache.entry_count() == 0
+    assert cache.lease_count() == 0
+    assert cache.bytes_used == 0
+    assert cache.put(1, 2, "gen", "p1", page)
+    cache.close()
+    assert cache.closed
+    assert cache.get(1, 2, "gen", "p1") is .None
+    assert !cache.put(1, 2, "gen", "p1", page)
+}
+
+test "invalidate generation drops stale scoped pages" {
+    let cache = GalleryCache.new(8, 1_000_000)
+    let page = tdrive.core.GalleryPage { items: [tdrive.core.GalleryItem { file_id: "f:1" }] }
+    assert cache.put(1, 2, "gen1", "p1", page)
+    assert cache.put(1, 2, "gen2", "p2", page)
+    assert cache.put(1, 3, "gen1", "p3", page)
+    cache.invalidate_generation(1, 2, "gen2")
+    assert cache.get(1, 2, "gen1", "p1") is .None
+    assert cache.get(1, 2, "gen2", "p2") is .Some(_)
+    assert cache.get(1, 3, "gen1", "p3") is .Some(_)
+}

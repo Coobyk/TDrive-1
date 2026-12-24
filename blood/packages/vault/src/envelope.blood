@@ -1,0 +1,231 @@
+//! Wrapped master-key and key-check envelopes.
+//!
+//! # Envelope layout
+//!
+//! Both envelopes use `24-byte nonce | ciphertext | 16-byte Poly1305 tag`.
+//! The nonce is 24 random bytes. ChaCha20-Poly1305 consumes a 12-byte nonce,
+//! so it is derived as the first 12 bytes of
+//! `SHA-256("tdrive-vault-envelope-nonce-v1" || nonce24)`.
+//!
+//! * The wrapped master key encrypts the 32-byte master key under the KEK
+//!   (72-byte envelope).
+//! * The key check encrypts the fixed 19-byte marker `tdrive-key-check-v1`
+//!   under the master key with a separate nonce (59-byte envelope).
+//!
+//! Every unwrap failure, including an authentication failure caused by a
+//! wrong password or tampered key material, maps to `WrongPassword`.
+
+namespace tdrive.vault
+
+pub const ENVELOPE_NONCE_BYTES: u64 = 24
+pub const AEAD_TAG_BYTES: u64 = 16
+pub const MASTER_KEY_BYTES: u64 = 32
+pub const WRAPPED_MASTER_KEY_BYTES: u64 = ENVELOPE_NONCE_BYTES + MASTER_KEY_BYTES + AEAD_TAG_BYTES
+pub const KEY_CHECK_MARKER: str = "tdrive-key-check-v1"
+pub const KEY_CHECK_MARKER_BYTES: u64 = 19
+pub const KEY_CHECK_ENVELOPE_BYTES: u64 = ENVELOPE_NONCE_BYTES + KEY_CHECK_MARKER_BYTES + AEAD_TAG_BYTES
+pub const ENVELOPE_NONCE_DOMAIN: str = "tdrive-vault-envelope-nonce-v1"
+
+/// Best-effort wipe of a borrowed byte slice. The compiler is free to keep
+/// copies it can prove unused, so this is not a hard memory-erasure promise.
+pub fn wipe_bytes(mut bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        bytes[i] = 0
+        i += 1
+    }
+}
+
+/// Best-effort wipe of a 32-byte key buffer.
+pub fn wipe_key(mut key: [u8; 32]) {
+    let i: u64 = 0
+    while i < 32 {
+        key[i] = 0
+        i += 1
+    }
+}
+
+/// Derives the 12-byte ChaCha20-Poly1305 nonce from the stored 24-byte nonce:
+/// first 12 bytes of `SHA-256("tdrive-vault-envelope-nonce-v1" || nonce24)`.
+pub fn envelope_nonce(nonce24: [u8]) -> [u8; 12] {
+    let corpus = std.bytes.Bytes.new()
+    corpus.push_str(ENVELOPE_NONCE_DOMAIN)
+    corpus.push_bytes(nonce24)
+    let digest = std.crypto.sha256(corpus.view_of())
+    let out: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    while i < 12 {
+        out[i] = digest[i]
+        i += 1
+    }
+    out
+}
+
+priv fn seal_envelope(key: [u8; 32], nonce24: [u8], plain: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    if nonce24.len() != ENVELOPE_NONCE_BYTES {
+        fail tdrive.core.Error.InvalidInput("invalid envelope nonce length")
+    }
+    let nonce = envelope_nonce(nonce24)
+    let sealed = std.bytes.Bytes.with_capacity(plain.len() + AEAD_TAG_BYTES)
+    let sealed_ok: Option<bool> = try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, [], plain, mut sealed)?
+        Option.Some(true)
+    } catch {
+        _ => Option.None,
+    }
+    if sealed_ok.is_none() {
+        fail tdrive.core.Error.InvalidInput("vault encryption failed")
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(nonce24)
+    out.push_bytes(sealed.view_of())
+    out
+}
+
+priv fn open_envelope(key: [u8; 32], blob: [u8], expected_len: u64) -> Option<std.bytes.Bytes> {
+    if blob.len() != ENVELOPE_NONCE_BYTES + expected_len + AEAD_TAG_BYTES {
+        return .None
+    }
+    let nonce24: [u8] = blob[0..ENVELOPE_NONCE_BYTES]
+    let sealed: [u8] = blob[ENVELOPE_NONCE_BYTES..]
+    let nonce = envelope_nonce(nonce24)
+    let out = std.bytes.Bytes.with_capacity(expected_len)
+    let opened: Option<bool> = try {
+        std.crypto.chacha20_poly1305_open(key, nonce, [], sealed, mut out)?
+        Option.Some(true)
+    } catch {
+        _ => Option.None,
+    }
+    if opened.is_none() || out.len() != expected_len {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Encrypts the 32-byte master key under the password-derived KEK.
+/// Output layout: `24-byte nonce | 32-byte ciphertext | 16-byte tag`.
+pub fn wrap_master_key(master: [u8; 32], kek: [u8; 32], nonce24: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    seal_envelope(kek, nonce24, master)?
+}
+
+/// Reverses `wrap_master_key`. Any failure, whether the KEK is wrong or the
+/// envelope was tampered with, maps to `WrongPassword`.
+pub fn unwrap_master_key(wrapped: [u8], kek: [u8; 32]) -> [u8; 32] fails { tdrive.core.Error } {
+    let opened = open_envelope(kek, wrapped, MASTER_KEY_BYTES)
+    let .Some(plain) = opened else {
+        fail tdrive.core.Error.WrongPassword
+    }
+    let master: [u8; 32] = [0; 32]
+    {
+        let view = plain.view_of()
+        let i: u64 = 0
+        while i < 32 {
+            master[i] = view[i]
+            i += 1
+        }
+    }
+    wipe_bytes(mut plain.slice_mut(0, plain.len()))
+    master
+}
+
+/// Encrypts the fixed domain-separated key-check marker under the master key.
+/// A separate random nonce from the wrapped-master-key envelope is required.
+pub fn encode_key_check(master: [u8; 32], nonce24: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    let marker = std.bytes.of_str(KEY_CHECK_MARKER)
+    seal_envelope(master, nonce24, marker)?
+}
+
+/// Verifies a key-check envelope in constant time. `false` covers a wrong key,
+/// tampering and malformed input; callers map it to `WrongPassword`.
+pub fn verify_key_check(master: [u8; 32], blob: [u8]) -> bool {
+    let opened = open_envelope(master, blob, KEY_CHECK_MARKER_BYTES)
+    let .Some(plain) = opened else {
+        return false
+    }
+    let expected = std.bytes.of_str(KEY_CHECK_MARKER)
+    let ok = std.crypto.ct_eq(plain.view_of(), expected)
+    wipe_bytes(mut plain.slice_mut(0, plain.len()))
+    ok
+}
+
+priv fn unwrap_master_result(wrapped: [u8], kek: [u8; 32]) -> Option<[u8; 32]> {
+    let out: Option<[u8; 32]> = try {
+        Option.Some(unwrap_master_key(wrapped, kek)?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+test "wrapped master key round trips and ciphertext hides the key" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let kek: [u8; 32] = b"fedcba9876543210fedcba9876543210"
+    let nonce: [u8; 24] = b"0123456789abcdefghijklmn"
+    let wrapped = wrap_master_key(master, kek, nonce)?
+    assert wrapped.len() == WRAPPED_MASTER_KEY_BYTES
+    assert std.bytes.eq(wrapped[0..ENVELOPE_NONCE_BYTES], nonce)
+    assert !std.bytes.eq(wrapped[ENVELOPE_NONCE_BYTES..ENVELOPE_NONCE_BYTES + MASTER_KEY_BYTES], master)
+    let unwrapped = unwrap_master_key(wrapped, kek)?
+    assert unwrapped == master
+}
+
+test "wrong KEK or tampered envelope maps to wrong password" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let kek: [u8; 32] = b"fedcba9876543210fedcba9876543210"
+    let other_kek: [u8; 32] = b"00112233445566778899aabbccddeeff"
+    let nonce: [u8; 24] = b"0123456789abcdefghijklmn"
+    let wrapped = wrap_master_key(master, kek, nonce)?
+
+    let wrong: Result<[u8; 32], tdrive.core.Error> = try {
+        Result.Ok(unwrap_master_key(wrapped, other_kek)?)
+    } catch {
+        tdrive.core.Error.WrongPassword => Result.Err(tdrive.core.Error.WrongPassword),
+        _ => Result.Err(tdrive.core.Error.Protocol("unexpected unwrap error")),
+    }
+    if wrong is .Err(err) {
+        assert err.code() == "invalid_encryption_password"
+    } else {
+        assert false
+    }
+
+    let tampered = wrapped.clone()
+    tampered[WRAPPED_MASTER_KEY_BYTES - 1] ^= 1
+    assert unwrap_master_result(tampered, kek).is_none()
+
+    let short: Vec<u8> = []
+    assert unwrap_master_result(short, kek).is_none()
+    let padded = wrapped.clone()
+    padded.push_byte(0)
+    assert unwrap_master_result(padded, kek).is_none()
+}
+
+test "key check marker verifies the master key under a separate nonce" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let other_master: [u8; 32] = b"00112233445566778899aabbccddeeff"
+    let nonce: [u8; 24] = b"0123456789abcdefghijklmn"
+    let other_nonce: [u8; 24] = b"nmlkjihgfedcba9876543210"
+    let check = encode_key_check(master, nonce)?
+    let second_check = encode_key_check(master, other_nonce)?
+    assert check.len() == KEY_CHECK_ENVELOPE_BYTES
+    assert !std.bytes.eq(check, second_check)
+    assert verify_key_check(master, check)
+    assert !verify_key_check(other_master, check)
+
+    let tampered = check.clone()
+    tampered[KEY_CHECK_ENVELOPE_BYTES - 1] ^= 1
+    assert !verify_key_check(master, tampered)
+
+    let empty: Vec<u8> = []
+    assert !verify_key_check(master, empty)
+}
+
+test "envelope nonce derivation is deterministic and 12 bytes" {
+    let nonce: [u8; 24] = b"0123456789abcdefghijklmn"
+    let other: [u8; 24] = b"nmlkjihgfedcba9876543210"
+    let first = envelope_nonce(nonce)
+    let again = envelope_nonce(nonce)
+    let different = envelope_nonce(other)
+    assert first == again
+    assert first != different
+    assert first.len() == 12
+}

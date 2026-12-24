@@ -1,0 +1,227 @@
+//! Live update queue and operation scoping.
+//!
+//! Telegram update payloads are doorbells, not projection input. The queue
+//! keeps only scoped signals for the active account and drive, drops stale
+//! pages, and never lets a drive switch redirect an in-flight operation.
+
+namespace tdrive.tg_client
+
+@derive(Copy, Eq)
+pub enum UpdateKind {
+    NewMessage
+    EditedMessage
+    DeletedMessages
+    ChannelChanged
+    JoinRequested
+}
+
+pub struct UpdateEvent {
+    pub account_id: i64 = 0
+    pub channel_id: i64 = 0
+    pub kind: UpdateKind = .NewMessage
+    pub msg_ids: Vec<i64> = []
+    pub pts: i64 = 0
+}
+
+pub struct UpdateBatch {
+    pub account_id: i64 = 0
+    pub channel_id: i64 = 0
+    pub cursor: i64 = 0
+    pub events: Vec<UpdateEvent> = []
+    pub has_more: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct OperationScope {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+}
+
+pub fn OperationScope.matches(recv: OperationScope, active: OperationScope) -> bool {
+    recv.account_id == active.account_id && recv.drive_id == active.drive_id
+}
+
+pub struct InFlightOperation {
+    pub op_id: str = ""
+    pub scope: OperationScope = OperationScope {}
+    pub random_id: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ScopeVerdict {
+    Proceed
+    AccountChanged
+    DriveChanged
+}
+
+/// An in-flight operation keeps the scope it started with; a later drive or
+/// account switch invalidates its commit instead of redirecting it.
+pub fn InFlightOperation.verdict(recv: InFlightOperation, active: OperationScope) -> ScopeVerdict {
+    if recv.scope.account_id != active.account_id {
+        return .AccountChanged
+    }
+    if recv.scope.drive_id != active.drive_id {
+        return .DriveChanged
+    }
+    .Proceed
+}
+
+@derive(Copy, Eq)
+pub enum PushOutcome {
+    Queued
+    WrongScope
+    Stale
+    Full
+    Cancelled
+}
+
+pub struct EventQueue {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub capacity: u32 = 256
+    pub events: Vec<UpdateEvent> = []
+    pub dropped: u64 = 0
+    pub cancelled: bool = false
+    pub seen_pts: i64 = 0
+    pub seen_cursor: i64 = 0
+}
+
+pub fn EventQueue.new(account_id: i64, drive_id: i64, capacity: u32) -> EventQueue {
+    EventQueue {
+        account_id: account_id,
+        drive_id: drive_id,
+        capacity: if capacity == 0 { 256 } else { capacity },
+    }
+}
+
+pub fn EventQueue.queued(recv: EventQueue) -> u64 {
+    recv.events.len()
+}
+
+pub fn EventQueue.push(mut recv: EventQueue, event: UpdateEvent) -> PushOutcome {
+    if recv.cancelled {
+        return .Cancelled
+    }
+    if event.account_id != recv.account_id {
+        return .WrongScope
+    }
+    if recv.drive_id != 0 && event.channel_id != recv.drive_id {
+        return .WrongScope
+    }
+    if event.pts > 0 && event.pts <= recv.seen_pts {
+        return .Stale
+    }
+    if recv.events.len() >= recv.capacity.to_u64() {
+        recv.dropped += 1
+        return .Full
+    }
+    if event.pts > recv.seen_pts {
+        recv.seen_pts = event.pts
+    }
+    recv.events.push(event.clone())
+    .Queued
+}
+
+pub fn EventQueue.apply_batch(mut recv: EventQueue, batch: UpdateBatch) -> PushOutcome {
+    if recv.cancelled {
+        return .Cancelled
+    }
+    if batch.account_id != recv.account_id {
+        return .WrongScope
+    }
+    if recv.drive_id != 0 && batch.channel_id != recv.drive_id {
+        return .WrongScope
+    }
+    if batch.cursor >= recv.seen_cursor {
+        recv.seen_cursor = batch.cursor
+    }
+    let last = PushOutcome.Queued
+    for event in batch.events {
+        let outcome = recv.push(event)
+        if !(outcome is .Queued) {
+            last = outcome
+        }
+    }
+    if recv.dropped > 0 && last is .Queued {
+        return .Full
+    }
+    last
+}
+
+pub fn EventQueue.drain(mut recv: EventQueue) -> Vec<UpdateEvent> {
+    let out = recv.events.clone()
+    recv.events.clear()
+    out
+}
+
+pub fn EventQueue.cancel(mut recv: EventQueue) {
+    recv.cancelled = true
+}
+
+/// Changes the active scope for future updates. Queued events belong to the
+/// previous drive and are returned to the caller instead of being replayed.
+pub fn EventQueue.rescope(mut recv: EventQueue, account_id: i64, drive_id: i64) -> Vec<UpdateEvent> {
+    let discarded = recv.events.clone()
+    recv.events.clear()
+    recv.seen_pts = 0
+    recv.seen_cursor = 0
+    recv.account_id = account_id
+    recv.drive_id = drive_id
+    recv.cancelled = false
+    discarded
+}
+
+test "queue filters account, drive and stale pages" {
+    let queue = EventQueue.new(10, 100, 4)
+    let good = UpdateEvent { account_id: 10, channel_id: 100, pts: 2, kind: .NewMessage }
+    assert queue.push(good.clone()) is .Queued
+    let stale = UpdateEvent { account_id: 10, channel_id: 100, pts: 2 }
+    assert queue.push(stale) is .Stale
+    let other_channel = UpdateEvent { account_id: 10, channel_id: 101, pts: 3 }
+    assert queue.push(other_channel) is .WrongScope
+    let other_account = UpdateEvent { account_id: 11, channel_id: 100, pts: 3 }
+    assert queue.push(other_account) is .WrongScope
+    assert queue.queued() == 1
+    assert queue.seen_pts == 2
+}
+
+test "queue bounds its buffer and reports drops" {
+    let queue = EventQueue.new(1, 5, 2)
+    assert queue.push(UpdateEvent { account_id: 1, channel_id: 5, pts: 1 }) is .Queued
+    assert queue.push(UpdateEvent { account_id: 1, channel_id: 5, pts: 2 }) is .Queued
+    assert queue.push(UpdateEvent { account_id: 1, channel_id: 5, pts: 3 }) is .Full
+    assert queue.dropped == 1
+    assert queue.queued() == 2
+    let drained = queue.drain()
+    assert drained.len() == 2
+    assert queue.queued() == 0
+}
+
+test "cancellation stops intake" {
+    let queue = EventQueue.new(1, 5, 2)
+    queue.cancel()
+    assert queue.push(UpdateEvent { account_id: 1, channel_id: 5, pts: 1 }) is .Cancelled
+    assert queue.drain().len() == 0
+}
+
+test "rescope discards previous drive events" {
+    let queue = EventQueue.new(1, 5, 8)
+    assert queue.push(UpdateEvent { account_id: 1, channel_id: 5, pts: 1 }) is .Queued
+    let discarded = queue.rescope(1, 6)
+    assert discarded.len() == 1
+    assert discarded[0].channel_id == 5
+    assert queue.push(UpdateEvent { account_id: 1, channel_id: 6, pts: 1 }) is .Queued
+    assert queue.push(UpdateEvent { account_id: 1, channel_id: 5, pts: 2 }) is .WrongScope
+}
+
+test "drive switch invalidates in-flight operations" {
+    let op = InFlightOperation {
+        op_id: "op-1",
+        scope: OperationScope { account_id: 1, drive_id: 5 },
+        random_id: 99,
+    }
+    assert op.verdict(OperationScope { account_id: 1, drive_id: 5 }) is .Proceed
+    assert op.verdict(OperationScope { account_id: 1, drive_id: 6 }) is .DriveChanged
+    assert op.verdict(OperationScope { account_id: 2, drive_id: 5 }) is .AccountChanged
+    assert op.random_id == 99
+}

@@ -1,0 +1,245 @@
+//! Upload limits and byte-range selection.
+//!
+//! Logical file splitting stays centralized in `tdrive.core`. This module
+//! turns a stored size into bounded transport requests: 512 KiB upload parts
+//! and 4 KiB-aligned download blocks that never cross a 1 MiB Telegram
+//! `upload.getFile` boundary.
+
+namespace tdrive.tg_client
+
+/// One `upload.saveFilePart` request.
+pub const UPLOAD_CHUNK_BYTES: u64 = 524_288
+
+/// Telegram's `upload.getFile` offset alignment.
+pub const RANGE_ALIGNMENT: u64 = 4_096
+
+/// Largest single range request TDrive issues.
+pub const RANGE_MAX_BYTES: u64 = 1_048_576
+
+/// Default page size for history reads.
+pub const HISTORY_PAGE_SIZE: u32 = 100
+
+/// Maximum message IDs one `channels.getMessages` call accepts.
+pub const MESSAGE_BATCH_LIMIT: u32 = 100
+
+@derive(Copy, Eq)
+pub struct UploadChunk {
+    pub offset: u64 = 0
+    pub len: u64 = 0
+    pub part_index: u32 = 0
+    pub part_count: u32 = 0
+    pub last: bool = false
+}
+
+/// Validates a stored size before planning upload parts.
+pub fn validate_upload_size(stored_size: u64) -> bool fails { TgError } {
+    if stored_size == 0 {
+        fail .Core(.EmptyFile)
+    }
+    if tdrive.core.exceeds_file_limit(stored_size) {
+        fail .Core(.TooLarge)
+    }
+    true
+}
+
+/// Plans every transport upload request for `stored_size`. Part boundaries
+/// come from `tdrive.core.PART_MAX_BYTES`; chunks inside a part never exceed
+/// `UPLOAD_CHUNK_BYTES`.
+pub fn plan_upload(stored_size: u64) -> Vec<UploadChunk> fails { TgError } {
+    let _ = validate_upload_size(stored_size)?
+    let count = tdrive.core.part_count(stored_size)
+    let chunks: Vec<UploadChunk> = []
+    let offset: u64 = 0
+    while offset < stored_size {
+        let part_index = (offset / tdrive.core.PART_MAX_BYTES).to_u32()
+        let part_end = min_u64((part_index.to_u64() + 1) * tdrive.core.PART_MAX_BYTES, stored_size)
+        let remaining_in_part = part_end - offset
+        let len = min_u64(UPLOAD_CHUNK_BYTES, remaining_in_part)
+        chunks.push(UploadChunk {
+            offset: offset,
+            len: len,
+            part_index: part_index,
+            part_count: count,
+            last: offset + len >= stored_size,
+        })
+        offset += len
+    }
+    chunks
+}
+
+/// Selects the next upload chunk at an arbitrary chunk-aligned offset.
+pub fn next_upload_chunk(offset: u64, stored_size: u64) -> Option<UploadChunk> fails { TgError } {
+    let _ = validate_upload_size(stored_size)?
+    if offset >= stored_size {
+        return .None
+    }
+    let part_index = (offset / tdrive.core.PART_MAX_BYTES).to_u32()
+    let part_end = min_u64((part_index.to_u64() + 1) * tdrive.core.PART_MAX_BYTES, stored_size)
+    let len = min_u64(UPLOAD_CHUNK_BYTES, part_end - offset)
+    .Some(UploadChunk {
+        offset: offset,
+        len: len,
+        part_index: part_index,
+        part_count: tdrive.core.part_count(stored_size),
+        last: offset + len >= stored_size,
+    })
+}
+
+@derive(Copy, Eq)
+pub struct RangeSelection {
+    pub offset: u64 = 0
+    pub want: u64 = 0
+    pub limit: u64 = 0
+}
+
+/// Whether `[offset, offset + length)` crosses a 1 MiB getFile boundary.
+pub fn crosses_range_boundary(offset: u64, length: u64) -> bool {
+    if length == 0 {
+        return false
+    }
+    let start_block = offset / RANGE_MAX_BYTES
+    let end_block = (offset + length - 1) / RANGE_MAX_BYTES
+    start_block != end_block
+}
+
+/// Rounds a wanted length up to Telegram's 4 KiB limit alignment, capped at
+/// one range block.
+pub fn rounded_telegam_limit(want: u64) -> u64 {
+    if want == 0 {
+        return 0
+    }
+    let rounded = ((want + RANGE_ALIGNMENT - 1) / RANGE_ALIGNMENT) * RANGE_ALIGNMENT
+    min_u64(rounded, RANGE_MAX_BYTES)
+}
+
+/// Largest fully valid read starting at an aligned offset.
+pub fn max_range_at(offset: u64, total: u64) -> u64 {
+    if offset >= total {
+        return 0
+    }
+    let to_tail = total - offset
+    let to_boundary = RANGE_MAX_BYTES - (offset % RANGE_MAX_BYTES)
+    min_u64(min_u64(to_tail, to_boundary), RANGE_MAX_BYTES)
+}
+
+/// Validates and clips one low-level range request.
+pub fn range_request(offset: u64, want: u64, total: u64) -> RangeSelection fails { TgError } {
+    if total == 0 {
+        fail .Core(.InvalidInput("empty document"))
+    }
+    if offset % RANGE_ALIGNMENT != 0 {
+        fail .Core(.InvalidInput("range offset is not 4 KiB aligned"))
+    }
+    if want == 0 {
+        fail .Core(.InvalidInput("range length must be positive"))
+    }
+    if offset >= total {
+        fail .Core(.InvalidInput("range starts past the document tail"))
+    }
+    if want > RANGE_MAX_BYTES {
+        fail .Core(.InvalidInput("range length exceeds one MiB"))
+    }
+    if crosses_range_boundary(offset, want) {
+        fail .Core(.InvalidInput("range crosses a one MiB boundary"))
+    }
+    let clipped = min_u64(want, total - offset)
+    RangeSelection { offset: offset, want: clipped, limit: rounded_telegam_limit(clipped) }
+}
+
+/// Splits a caller read into valid low-level blocks. The caller offset must be
+/// aligned; each returned selection fits one Telegram boundary.
+pub fn split_range(offset: u64, want: u64, total: u64) -> Vec<RangeSelection> fails { TgError } {
+    if total == 0 {
+        fail .Core(.InvalidInput("empty document"))
+    }
+    if offset % RANGE_ALIGNMENT != 0 {
+        fail .Core(.InvalidInput("range offset is not 4 KiB aligned"))
+    }
+    if want == 0 {
+        fail .Core(.InvalidInput("range length must be positive"))
+    }
+    if offset >= total {
+        fail .Core(.InvalidInput("range starts past the document tail"))
+    }
+    let selections: Vec<RangeSelection> = []
+    let cursor = offset
+    let remaining = min_u64(want, total - offset)
+    while remaining > 0 {
+        let take = min_u64(min_u64(remaining, max_range_at(cursor, total)), RANGE_MAX_BYTES)
+        selections.push(RangeSelection { offset: cursor, want: take, limit: rounded_telegam_limit(take) })
+        cursor += take
+        remaining -= take
+    }
+    selections
+}
+
+test "upload plans respect logical parts and 512 KiB chunks" {
+    let small = plan_upload(1_000_000)?
+    assert small.len() == 2
+    assert small[0].offset == 0 && small[0].len == UPLOAD_CHUNK_BYTES
+    assert small[0].part_index == 0 && small[0].part_count == 1
+    assert !small[0].last
+    assert small[1].offset == UPLOAD_CHUNK_BYTES && small[1].len == 1_000_000 - UPLOAD_CHUNK_BYTES
+    assert small[1].last
+
+    let multi = plan_upload(tdrive.core.PART_MAX_BYTES + 1)?
+    assert multi.len() == (tdrive.core.PART_MAX_BYTES / UPLOAD_CHUNK_BYTES).to_u32() + 1
+    let second_part = multi[multi.len() - 1]
+    assert second_part.part_index == 1
+    assert second_part.part_count == 2
+    assert second_part.offset == tdrive.core.PART_MAX_BYTES
+    assert second_part.len == 1
+    assert second_part.last
+}
+
+test "upload rejects empty and oversized documents" {
+    let empty: bool = try {
+        let _ = validate_upload_size(0)?
+        true
+    } catch {
+        TgError.Core(.EmptyFile) => true
+        _ => false
+    }
+    assert empty
+    let huge: bool = try {
+        let _ = validate_upload_size(tdrive.core.MAX_FILE_BYTES + 1)?
+        true
+    } catch {
+        TgError.Core(.TooLarge) => true
+        _ => false
+    }
+    assert huge
+}
+
+test "range selection aligns and splits at one MiB" {
+    let whole = range_request(0, 1_000_000, 10_000_000)?
+    assert whole.offset == 0 && whole.want == 1_000_000 && whole.limit == 1_003_520
+
+    let too_big: bool = try {
+        let _ = range_request(0, 2_000_000, 10_000_000)?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert too_big
+
+    let near_boundary = RANGE_MAX_BYTES - 4096
+    let blocked: bool = try {
+        let _ = range_request(near_boundary, 8192, 10_000_000)?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert blocked
+
+    let split = split_range(0, 2_000_000, 10_000_000)?
+    assert split.len() == 2
+    assert split[0].offset == 0 && split[0].want == RANGE_MAX_BYTES
+    assert split[1].offset == RANGE_MAX_BYTES && split[1].want == 951_424
+
+    let last = range_request(RANGE_MAX_BYTES, RANGE_MAX_BYTES, RANGE_MAX_BYTES + 10)?
+    assert last.want == 10
+    assert last.limit == RANGE_ALIGNMENT
+}

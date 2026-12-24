@@ -1,0 +1,319 @@
+//! Data-directory resolution and log redaction for the local daemon.
+//!
+//! Paths follow the Go `datadir` package: an explicit override wins, then the
+//! XDG base directory, then the home-directory fallback, always under `TDrive`.
+//! Log redaction removes both explicitly supplied secrets and values attached
+//! to sensitive structured keys before a line reaches any sink.
+
+namespace tdrive.daemon
+
+pub const APP_DIR: str = "TDrive"
+pub const REDACTED: str = "[redacted]"
+pub const LOG_FILE_NAME: str = "daemon.log"
+
+pub struct EnvVar {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+pub struct EnvView {
+    pub vars: Vec<EnvVar> = []
+}
+
+pub fn EnvView.from_pairs(pairs: [EnvVar]) -> EnvView {
+    let vars: Vec<EnvVar> = []
+    for pair in pairs {
+        vars.push(EnvVar { key: pair.key.clone(), value: pair.value.clone() })
+    }
+    EnvView { vars: vars }
+}
+
+pub fn EnvView.get(x: EnvView, key: str) -> Option<str> {
+    let index: u64 = 0
+    while index < x.vars.len() {
+        if x.vars[index].key == key {
+            return .Some(x.vars[index].value.clone())
+        }
+        index += 1
+    }
+    .None
+}
+
+pub struct PathOverrides {
+    pub data_dir: str = ""
+    pub cache_dir: str = ""
+}
+
+pub struct Paths {
+    pub data_dir: str = ""
+    pub cache_dir: str = ""
+    pub log_file: str = ""
+}
+
+pub enum ConfigError {
+    MissingHome
+    InvalidPath(str)
+}
+
+pub fn ConfigError.code(e: ConfigError) -> str {
+    match e {
+        .MissingHome => "config_dir_unavailable"
+        .InvalidPath(_) => "invalid_config_path"
+    }
+}
+
+pub fn ConfigError.message(e: ConfigError) -> str {
+    match e {
+        .MissingHome => "cannot resolve a data directory: HOME and XDG base are unset"
+        .InvalidPath(path) => "configuration path must be absolute: ${path}"
+    }
+}
+
+pub fn resolve_paths(
+    overrides: PathOverrides,
+    env: EnvView,
+) -> Paths fails { ConfigError } {
+    let data = resolve_one(overrides.data_dir, env, "XDG_CONFIG_HOME", ".config")?
+    let cache = resolve_one(overrides.cache_dir, env, "XDG_CACHE_HOME", ".cache")?
+    Paths {
+        data_dir: data.clone(),
+        cache_dir: cache,
+        log_file: std.path.join(data, LOG_FILE_NAME),
+    }
+}
+
+priv fn resolve_one(
+    override_dir: str,
+    env: EnvView,
+    xdg_key: str,
+    home_relative: str,
+) -> str fails { ConfigError } {
+    if !override_dir.is_empty() {
+        return validate_absolute(override_dir)?
+    }
+    if env.get(xdg_key) is .Some(base) && !base.is_empty() {
+        return validate_absolute(std.path.join(base, APP_DIR))?
+    }
+    let home = env.get("HOME") ?? ""
+    if home.is_empty() {
+        fail ConfigError.MissingHome
+    }
+    let joined = std.path.join(std.path.join(home, home_relative), APP_DIR)
+    validate_absolute(joined)?
+}
+
+priv fn validate_absolute(path: str) -> str fails { ConfigError } {
+    if path.is_empty() || !path.starts_with("/") {
+        fail ConfigError.InvalidPath(path.clone())
+    }
+    if path == "/" {
+        fail ConfigError.InvalidPath(path.clone())
+    }
+    path.clone()
+}
+
+/// Lower-case ASCII letters without touching other bytes.
+pub fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_sensitive_key(lower: str) -> bool {
+    if lower == "password" || lower == "passwd" || lower == "api_hash" || lower == "api_id" {
+        return true
+    }
+    if lower == "session" || lower == "session_string" || lower == "token" || lower == "access_token" {
+        return true
+    }
+    if lower == "secret" || lower == "master_key" || lower == "database_key" || lower == "phone" || lower == "auth_key" {
+        return true
+    }
+    if lower == "key_check" || lower == "wrapped_master_key" || lower == "kdf_salt" {
+        return true
+    }
+    if lower.ends_with("_password") || lower.ends_with("_token") || lower.ends_with("_secret") {
+        return true
+    }
+    if lower.ends_with("_key") || lower.ends_with("_hash") || lower.ends_with("_session") {
+        return true
+    }
+    false
+}
+
+priv fn redact_token(token: str) -> str {
+    let eq = token.find("=") catch { _ => token.len() }
+    let colon = token.find(":") catch { _ => token.len() }
+    let sep = if eq < colon { eq } else { colon }
+    if sep >= token.len() {
+        return token.clone()
+    }
+    let raw_key: view str = token[0..sep]
+    let key = trim_key(raw_key)
+    let lower = ascii_lower(key)
+    if !is_sensitive_key(lower) {
+        return token.clone()
+    }
+    let delimiter: view str = if sep == eq { "=" } else { ":" }
+    "${key}${delimiter}${REDACTED}"
+}
+
+priv fn trim_key(raw: view str) -> str {
+    let quoted = raw.trim()
+    if quoted.starts_with("\"") && quoted.ends_with("\"") && quoted.len() >= 2 {
+        return quoted[1..quoted.len() - 1].clone()
+    }
+    if quoted.starts_with("'") && quoted.ends_with("'") && quoted.len() >= 2 {
+        return quoted[1..quoted.len() - 1].clone()
+    }
+    quoted.clone()
+}
+
+/// Redacts explicit secrets and structured sensitive `key=value` pairs.
+/// Whitespace is preserved so log lines remain readable.
+pub fn redact_text(text: str, secrets: [str]) -> str {
+    let current = text.clone()
+    for secret in secrets {
+        if !secret.is_empty() {
+            current = current.replace(secret, REDACTED)
+        }
+    }
+    let segments = current.split(",")
+    let rebuilt_segments: Vec<str> = []
+    for segment in segments {
+        let tokens = segment.split(" ")
+        let rebuilt: Vec<str> = []
+        for token in tokens {
+            rebuilt.push(redact_token(token))
+        }
+        rebuilt_segments.push(std.text.join(rebuilt, " "))
+    }
+    std.text.join(rebuilt_segments, ",")
+}
+
+pub struct Logger {
+    pub level: u32 = 2
+    pub lines: Vec<str> = []
+    pub secrets: Vec<str> = []
+    pub closed: bool = false
+}
+
+pub fn Logger.new() -> Logger {
+    Logger {}
+}
+
+pub fn Logger.with_secrets(secrets: [str]) -> Logger {
+    let kept: Vec<str> = []
+    for secret in secrets {
+        if !secret.is_empty() {
+            kept.push(secret.clone())
+        }
+    }
+    Logger { secrets: kept }
+}
+
+pub fn Logger.add_secret(mut l: Logger, secret: str) {
+    if !secret.is_empty() && !l.secrets.contains(secret) {
+        l.secrets.push(secret.clone())
+    }
+}
+
+pub fn Logger.info(mut l: Logger, message: str) {
+    Logger.log(mut l, 2, "info", message)
+}
+
+pub fn Logger.warn(mut l: Logger, message: str) {
+    Logger.log(mut l, 1, "warn", message)
+}
+
+pub fn Logger.error(mut l: Logger, message: str) {
+    Logger.log(mut l, 0, "error", message)
+}
+
+pub fn Logger.log(mut l: Logger, priority: u32, label: str, message: str) {
+    if l.closed || priority > l.level {
+        return
+    }
+    let clean = redact_text(message, l.secrets.view_of())
+    l.lines.push("${label}: ${clean}")
+}
+
+pub fn Logger.close(mut l: Logger) {
+    l.closed = true
+    l.secrets.clear()
+}
+
+test "paths follow explicit override, XDG and home fallback" {
+    let env = EnvView.from_pairs([
+        EnvVar { key: "XDG_CONFIG_HOME", value: "/xdg/config" },
+        EnvVar { key: "XDG_CACHE_HOME", value: "/xdg/cache" },
+    ])
+    let xdg = resolve_paths(PathOverrides {}, env)?
+    assert xdg.data_dir == "/xdg/config/TDrive"
+    assert xdg.cache_dir == "/xdg/cache/TDrive"
+    assert xdg.log_file == "/xdg/config/TDrive/daemon.log"
+
+    let override_env = EnvView.from_pairs([
+        EnvVar { key: "HOME", value: "/home/tester" },
+    ])
+    let overridden = resolve_paths(
+        PathOverrides { data_dir: "/srv/tdrive-data", cache_dir: "" },
+        override_env,
+    )?
+    assert overridden.data_dir == "/srv/tdrive-data"
+    assert overridden.cache_dir == "/home/tester/.cache/TDrive"
+
+    let missing: bool = try {
+        let _ = resolve_paths(PathOverrides {}, EnvView.from_pairs([]))?
+        false
+    } catch {
+        ConfigError.MissingHome => true
+        _ => false
+    }
+    assert missing
+
+    let relative: bool = try {
+        let _ = resolve_paths(
+            PathOverrides { data_dir: "relative/data", cache_dir: "" },
+            EnvView.from_pairs([EnvVar { key: "HOME", value: "/home/tester" }]),
+        )?
+        false
+    } catch {
+        ConfigError.InvalidPath(_) => true
+        _ => false
+    }
+    assert relative
+}
+
+test "log redaction removes secrets and sensitive structured values" {
+    let clean = redact_text(
+        "login password=hunter2 api_hash:abcd token=xyz session=abc123",
+        ["hunter2"],
+    )
+    assert !clean.contains("hunter2")
+    assert !clean.contains("abcd")
+    assert !clean.contains("xyz")
+    assert !clean.contains("abc123")
+    assert clean.contains("password=[redacted]")
+    assert clean.contains("token=[redacted]")
+
+    let json_like = redact_text("\"password\":\"s3cr3t\",\"path\":\"/docs\"", [])
+    assert !json_like.contains("s3cr3t")
+    assert json_like.contains("/docs")
+
+    let logger = Logger.with_secrets(["top-secret"])
+    logger.info("connected with top-secret password=other")
+    assert logger.lines.len() == 1
+    assert !logger.lines[0].contains("top-secret")
+    assert !logger.lines[0].contains("other")
+    assert logger.lines[0].starts_with("info: ")
+}

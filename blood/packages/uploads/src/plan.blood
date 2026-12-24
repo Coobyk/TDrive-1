@@ -1,0 +1,182 @@
+//! Upload planning: stored-size policy and part windows.
+//!
+//! The split decision uses the stored (ciphertext) size, never the plaintext
+//! size, so encrypting a file near a boundary can make it multipart. A plain
+//! empty file has no body to send and is rejected before any send; an encrypted
+//! empty file still has the v1 stream header and is allowed.
+
+namespace tdrive.uploads
+
+@derive(Copy, Eq)
+pub enum UploadShape {
+    Single
+    Multipart
+}
+
+@derive(Copy, Eq)
+pub struct PartWindow {
+    pub index: u32
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(Copy, Eq)
+pub struct UploadPlan {
+    pub shape: UploadShape
+    pub encrypted: bool
+    pub plain_size: u64
+    pub stored_size: u64
+    pub part_count: u32
+    pub part_size: u64
+}
+
+/// Bytes actually sent to Telegram for a file of `plain_size` plaintext bytes.
+/// This is the upload encryption policy hook: encryption adds the stream header
+/// and per-chunk tags before any limit is applied.
+pub fn stored_size_for(plain_size: u64, encrypted: bool) -> u64 {
+    if encrypted {
+        tdrive.core.encrypted_stored_size(plain_size)
+    } else {
+        plain_size
+    }
+}
+
+/// Decide the storage shape for a file.
+///
+/// Fails `EmptyFile` when there is no stored body (a plain zero-byte file) and
+/// `TooLarge` when the stored size exceeds the centralized file ceiling.
+pub fn plan_upload(plain_size: u64, encrypted: bool) -> UploadPlan fails { tdrive.core.Error } {
+    let stored = stored_size_for(plain_size, encrypted)
+    if stored == 0 {
+        fail tdrive.core.Error.EmptyFile
+    }
+    if tdrive.core.exceeds_file_limit(stored) {
+        fail tdrive.core.Error.TooLarge
+    }
+    let single = tdrive.core.fits_single_part(stored)
+    let part_count = tdrive.core.part_count(stored)
+    let part_size = if single { stored } else { tdrive.core.PART_MAX_BYTES }
+    UploadPlan {
+        shape: if single { .Single } else { .Multipart },
+        encrypted: encrypted,
+        plain_size: plain_size,
+        stored_size: stored,
+        part_count: part_count,
+        part_size: part_size,
+    }
+}
+
+/// The byte window of the stored stream that part `index` carries.
+pub fn UploadPlan.window(plan: UploadPlan, index: u32) -> PartWindow fails { tdrive.core.Error } {
+    if index >= plan.part_count {
+        fail tdrive.core.Error.InvalidInput("part index out of range")
+    }
+    let offset = index.to_u64() * plan.part_size
+    if offset >= plan.stored_size && plan.stored_size > 0 {
+        fail tdrive.core.Error.InvalidInput("part offset out of range")
+    }
+    let remaining = plan.stored_size - offset
+    let length = std.num.min(plan.part_size, remaining)
+    PartWindow { index: index, offset: offset, length: length }
+}
+
+/// Every part window in send order.
+pub fn UploadPlan.windows(plan: UploadPlan) -> Vec<PartWindow> {
+    let windows: Vec<PartWindow> = []
+    for i in 0..plan.part_count.to_u64() {
+        match try { plan.window(i.to_u32())? } {
+            .Ok(window) => windows.push(window)
+            .Err(_) => {}
+        }
+    }
+    windows
+}
+
+/// Whether this plan publishes through a multipart manifest.
+pub fn UploadPlan.needs_manifest(plan: UploadPlan) -> bool {
+    plan.shape is .Multipart
+}
+
+/// Reserved upload identity validation: the upload uuid is the operation id
+/// every random id in this upload derives from.
+pub fn valid_operation_id(id: str) -> bool {
+    !id.is_empty() && id.trim() == id
+}
+
+priv fn empty_plan() -> UploadPlan {
+    UploadPlan { shape: .Single, encrypted: false, plain_size: 0, stored_size: 0, part_count: 1, part_size: 0 }
+}
+
+test "empty files are rejected before any send except encrypted ones" {
+    let plain = try { plan_upload(0, false)? }
+    let rejected = match plain {
+        .Err(e) => e is .EmptyFile
+        .Ok(_) => false
+    }
+    assert rejected
+    let enc = plan_upload(0, true) ?? empty_plan()
+    assert enc.stored_size == tdrive.core.STREAM_HEADER_BYTES
+    assert enc.shape is .Single
+    assert enc.part_count == 1
+}
+
+test "fits one document up to the part ceiling" {
+    let p = plan_upload(tdrive.core.PART_MAX_BYTES, false) ?? empty_plan()
+    assert p.shape is .Single
+    assert p.stored_size == tdrive.core.PART_MAX_BYTES
+    assert p.part_count == 1
+    assert !p.needs_manifest()
+}
+
+test "splits above the part ceiling into part windows" {
+    let size = tdrive.core.PART_MAX_BYTES * 2 + 100
+    let p = plan_upload(size, false) ?? empty_plan()
+    assert p.shape is .Multipart
+    assert p.needs_manifest()
+    assert p.part_count == 3
+    let windows = p.windows()
+    assert windows.len() == 3
+    assert windows[0].offset == 0 && windows[0].length == tdrive.core.PART_MAX_BYTES
+    assert windows[1].offset == tdrive.core.PART_MAX_BYTES
+    assert windows[2].offset == tdrive.core.PART_MAX_BYTES * 2
+    assert windows[2].length == 100
+}
+
+test "encryption overhead can push a file into multipart" {
+    let plain = plan_upload(tdrive.core.PART_MAX_BYTES, false) ?? empty_plan()
+    assert plain.shape is .Single
+    let enc = plan_upload(tdrive.core.PART_MAX_BYTES, true) ?? empty_plan()
+    assert enc.shape is .Multipart
+    assert enc.part_count == 2
+}
+
+test "rejects stored sizes beyond the file ceiling" {
+    let at_limit = try { plan_upload(tdrive.core.MAX_FILE_BYTES, false)? }
+    assert at_limit is .Ok(_)
+    let over = try { plan_upload(tdrive.core.MAX_FILE_BYTES + 1, false)? }
+    let too_large = match over {
+        .Err(e) => e is .TooLarge
+        .Ok(_) => false
+    }
+    assert too_large
+    let enc_over = try { plan_upload(tdrive.core.MAX_FILE_BYTES, true)? }
+    let enc_too_large = match enc_over {
+        .Err(e) => e is .TooLarge
+        .Ok(_) => false
+    }
+    assert enc_too_large
+}
+
+test "part windows reject out of range indices" {
+    let plan = plan_upload(100, false) ?? empty_plan()
+    match try { plan.window(0)? } {
+        .Ok(w) => assert w.length == 100
+        .Err(_) => assert false
+    }
+    let bad = try { plan.window(1)? }
+    let invalid = match bad {
+        .Err(e) => e is .InvalidInput(_)
+        .Ok(_) => false
+    }
+    assert invalid
+}

@@ -1,0 +1,435 @@
+//! Deterministic folder import walker and destination conflict policy.
+//!
+//! The walker is pure: a caller snapshots the source tree as `WalkEntry`
+//! values (plus optional destination `ExistingNode` values) and gets an
+//! ordered folder set, ordered upload entries, conflict decisions and the
+//! retry metadata for eligible source files. Ordering is parent-first with
+//! lexicographic siblings so plans are reproducible across filesystems.
+
+namespace tdrive.imports
+
+@derive(Copy, Eq)
+pub enum ConflictPolicy {
+    Skip
+    KeepBoth
+}
+
+@derive(Eq)
+pub struct WalkEntry {
+    pub rel_path: str
+    pub size: u64
+    pub is_dir: bool = false
+    pub modified_at: u64 = 0
+    pub source_ref: str = ""
+}
+
+/// A destination object snapshot. `parent_rel` is `.` for the destination
+/// parent of the import root, `""` for the import root itself, and a
+/// forward-slash relative folder otherwise.
+@derive(Eq)
+pub struct ExistingNode {
+    pub parent_rel: str
+    pub name: str
+    pub is_folder: bool
+    pub object_id: str
+}
+
+@derive(Copy, Eq)
+pub enum FileConflictAction {
+    Upload
+    Skip
+    KeepBoth
+    Error
+}
+
+@derive(Eq)
+pub struct FolderResolution {
+    pub reused: bool = false
+    pub object_id: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq)
+pub struct PlannedFolder {
+    pub rel_path: str
+    pub parent_rel: str
+    pub name: str
+    pub reused: bool = false
+    pub object_id: str = ""
+}
+
+@derive(Eq)
+pub struct PlannedFile {
+    pub rel_path: str
+    pub parent_rel: str
+    pub name: str
+    pub size: u64
+    pub modified_at: u64 = 0
+    pub source_ref: str = ""
+    pub skip_existing: bool = false
+    pub keep_both: bool = false
+}
+
+pub struct FolderPlanOptions {
+    pub encrypted: bool = false
+    pub conflict: ConflictPolicy = .KeepBoth
+    pub merge_existing: bool = true
+    pub max_items: u64 = MAX_IMPORT_ITEMS
+}
+
+pub struct FolderPlan {
+    pub root_name: str = ""
+    pub root_reused: bool = false
+    pub root_object_id: str = ""
+    pub folders: Vec<PlannedFolder> = []
+    pub files: Vec<PlannedFile> = []
+    pub empty: u64 = 0
+    pub oversize: u64 = 0
+    pub ignored: u64 = 0
+    pub conflicts_skipped: u64 = 0
+    pub error_count: u64 = 0
+    pub errors: Vec<str> = []
+    pub limit_exceeded: bool = false
+}
+
+priv fn find_existing(existing: [ExistingNode], parent_rel: str, name: str) -> Option<ExistingNode> {
+    for node in existing {
+        if node.parent_rel == parent_rel && node.name == name {
+            return .Some(ExistingNode {
+                parent_rel: node.parent_rel.clone(),
+                name: node.name.clone(),
+                is_folder: node.is_folder,
+                object_id: node.object_id.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn resolve_folder(existing: [ExistingNode], parent_rel: str, name: str, merge_existing: bool) -> FolderResolution {
+    let .Some(node) = find_existing(existing, parent_rel, name) else {
+        return FolderResolution {}
+    }
+    if node.is_folder {
+        return FolderResolution { reused: merge_existing, object_id: if merge_existing { node.object_id } else { "" }, error: "" }
+    }
+    FolderResolution { reused: false, object_id: "", error: "a file named \"$name\" already exists here. Rename the folder or import a separate copy" }
+}
+
+pub fn decide_file_conflict(existing: [ExistingNode], parent_rel: str, name: str, policy: ConflictPolicy) -> FileConflictAction {
+    let .Some(node) = find_existing(existing, parent_rel, name) else {
+        return .Upload
+    }
+    if node.is_folder {
+        return .Error
+    }
+    match policy {
+        .Skip => .Skip,
+        .KeepBoth => .KeepBoth,
+    }
+}
+
+priv fn parent_rel_of(rel_path: str) -> str {
+    let i = rel_path.len()
+    while i > 0 {
+        if rel_path.byte(i - 1) == '/' {
+            return rel_path[0..i - 1].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+priv fn base_name_of(rel_path: str) -> str {
+    let i = rel_path.len()
+    while i > 0 {
+        if rel_path.byte(i - 1) == '/' {
+            return rel_path[i..rel_path.len()].clone()
+        }
+        i -= 1
+    }
+    rel_path.clone()
+}
+
+priv fn add_plan_error(mut plan: FolderPlan, name: str, message: str) {
+    plan.error_count += 1
+    if plan.errors.len() < MAX_IMPORT_ERROR_DETAILS {
+        plan.errors.push("$name: $message")
+    }
+}
+
+priv fn sort_entries(mut entries: Vec<WalkEntry>) {
+    entries.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+}
+
+priv fn ensure_parent_folders(mut plan: FolderPlan, existing: [ExistingNode], mut known: Set<str>, mut blocked: Set<str>, rel_path: str, merge_existing: bool, start_items: u64, max_items: u64) -> (bool, u64) {
+    let items = start_items
+    let segments = rel_path.split("/")
+    let prefix = ""
+    let i: u64 = 0
+    while i + 1 < segments.len() {
+        let seg = segments[i]
+        if !seg.is_empty() {
+            let parent_of = prefix.clone()
+            if prefix.is_empty() {
+                prefix = seg.clone()
+            } else {
+                prefix = "$prefix/$seg"
+            }
+            if blocked.contains(prefix) {
+                return (false, items)
+            }
+            if !known.contains(prefix) {
+                let resolution = resolve_folder(existing, parent_of, seg, merge_existing)
+                if !resolution.error.is_empty() {
+                    add_plan_error(mut plan, rel_path, resolution.error)
+                    blocked.insert(prefix.clone())
+                    return (false, items)
+                }
+                items += 1
+                if items > max_items {
+                    plan.limit_exceeded = true
+                    return (false, items)
+                }
+                known.insert(prefix.clone())
+                plan.folders.push(PlannedFolder {
+                    rel_path: prefix.clone(),
+                    parent_rel: parent_of,
+                    name: seg.clone(),
+                    reused: resolution.reused,
+                    object_id: resolution.object_id,
+                })
+            }
+        }
+        i += 1
+    }
+    (true, items)
+}
+
+/// Walk a source snapshot under `top_name` into a deterministic folder and
+/// upload plan. The explicit top-level selection is always imported; ignored
+/// descendants are pruned and counted by unique ignored root.
+pub fn plan_folder(top_name: str, entries: [WalkEntry], existing: [ExistingNode], options: FolderPlanOptions) -> FolderPlan {
+    let plan = FolderPlan { root_name: top_name.clone() }
+    let root_resolution = resolve_folder(existing, ".", top_name, options.merge_existing)
+    if !root_resolution.error.is_empty() {
+        add_plan_error(mut plan, top_name, root_resolution.error)
+        return plan
+    }
+    plan.root_reused = root_resolution.reused
+    plan.root_object_id = root_resolution.object_id
+    let items: u64 = 1
+    if items > options.max_items {
+        plan.limit_exceeded = true
+        return plan
+    }
+
+    let roots = Set.new<str>()
+    let accepted: Vec<WalkEntry> = []
+    for entry in entries {
+        let .Some(rel) = sanitize_archive_path(entry.rel_path) else {
+            add_plan_error(mut plan, entry.rel_path, "unsafe relative path")
+            continue
+        }
+        let .Some(ignored_root) = ignored_archive_root(rel, entry.is_dir) else {
+            accepted.push(WalkEntry {
+                rel_path: rel,
+                size: entry.size,
+                is_dir: entry.is_dir,
+                modified_at: entry.modified_at,
+                source_ref: entry.source_ref.clone(),
+            })
+            continue
+        }
+        if !roots.contains(ignored_root) {
+            roots.insert(ignored_root.clone())
+            plan.ignored += 1
+        }
+    }
+    sort_entries(mut accepted)
+
+    let known = Set.new<str>()
+    known.insert("".clone())
+    let blocked = Set.new<str>()
+    let index: u64 = 0
+    while index < accepted.len() {
+        let entry = accepted[index]
+        index += 1
+        if plan.limit_exceeded {
+            break
+        }
+        let (parents_ok, next_items) = ensure_parent_folders(mut plan, existing, mut known, mut blocked, entry.rel_path, options.merge_existing, items, options.max_items)
+        items = next_items
+        if !parents_ok {
+            if plan.limit_exceeded {
+                break
+            }
+            continue
+        }
+        let parent_rel = parent_rel_of(entry.rel_path)
+        let name = base_name_of(entry.rel_path)
+        if entry.is_dir {
+            let resolution = resolve_folder(existing, parent_rel, name, options.merge_existing)
+            if !resolution.error.is_empty() {
+                add_plan_error(mut plan, entry.rel_path, resolution.error)
+                blocked.insert(entry.rel_path.clone())
+                continue
+            }
+            items += 1
+            if items > options.max_items {
+                plan.limit_exceeded = true
+                break
+            }
+            known.insert(entry.rel_path.clone())
+            plan.folders.push(PlannedFolder {
+                rel_path: entry.rel_path,
+                parent_rel: parent_rel,
+                name: name,
+                reused: resolution.reused,
+                object_id: resolution.object_id,
+            })
+            continue
+        }
+        let stored = if options.encrypted { tdrive.core.encrypted_stored_size(entry.size) } else { entry.size }
+        if stored == 0 {
+            plan.empty += 1
+            continue
+        }
+        if tdrive.core.exceeds_file_limit(stored) {
+            plan.oversize += 1
+            continue
+        }
+        let action = decide_file_conflict(existing, parent_rel, name, options.conflict)
+        match action {
+            .Error => {
+                add_plan_error(mut plan, entry.rel_path, "a folder with this name already exists here")
+                continue
+            }
+            .Skip => {
+                plan.conflicts_skipped += 1
+                continue
+            }
+            .Upload => {}
+            .KeepBoth => {}
+        }
+        items += 1
+        if items > options.max_items {
+            plan.limit_exceeded = true
+            break
+        }
+        plan.files.push(PlannedFile {
+            rel_path: entry.rel_path,
+            parent_rel: parent_rel,
+            name: name,
+            size: entry.size,
+            modified_at: entry.modified_at,
+            source_ref: entry.source_ref.clone(),
+            skip_existing: options.conflict is .Skip,
+            keep_both: action is .KeepBoth,
+        })
+    }
+    plan
+}
+
+test "walker orders folders before files deterministically" {
+    let entries: Vec<WalkEntry> = [
+        WalkEntry { rel_path: "b.txt", size: 1 },
+        WalkEntry { rel_path: "z/deep/c.txt", size: 1 },
+        WalkEntry { rel_path: "a", size: 0, is_dir: true },
+        WalkEntry { rel_path: "z", size: 0, is_dir: true },
+        WalkEntry { rel_path: "z/deep", size: 0, is_dir: true },
+        WalkEntry { rel_path: "a/x.txt", size: 1 },
+    ]
+    let plan = plan_folder("Trip", entries, [], FolderPlanOptions {})
+    assert plan.folders.len() == 3
+    assert plan.folders[0].rel_path == "a"
+    assert plan.folders[1].rel_path == "z"
+    assert plan.folders[2].rel_path == "z/deep"
+    assert plan.files.len() == 3
+    assert plan.files[0].rel_path == "a/x.txt"
+    assert plan.files[1].rel_path == "b.txt"
+    assert plan.files[2].rel_path == "z/deep/c.txt"
+}
+
+test "walker merges matching folders and reuses ids" {
+    let entries: Vec<WalkEntry> = [
+        WalkEntry { rel_path: "sub", size: 0, is_dir: true },
+        WalkEntry { rel_path: "sub/a.txt", size: 4, source_ref: "/src/sub/a.txt", modified_at: 7 },
+    ]
+    let existing: Vec<ExistingNode> = [
+        ExistingNode { parent_rel: ".", name: "Trip", is_folder: true, object_id: "d:trip" },
+        ExistingNode { parent_rel: "", name: "sub", is_folder: true, object_id: "d:sub" },
+    ]
+    let plan = plan_folder("Trip", entries, existing, FolderPlanOptions { conflict: .Skip })
+    assert plan.root_reused
+    assert plan.root_object_id == "d:trip"
+    assert plan.folders.len() == 1
+    assert plan.folders[0].reused
+    assert plan.folders[0].object_id == "d:sub"
+    assert plan.files.len() == 1
+    assert plan.files[0].parent_rel == "sub"
+    assert plan.files[0].skip_existing
+    assert plan.files[0].source_ref == "/src/sub/a.txt"
+}
+
+test "walker skips matching filenames and keeps both on request" {
+    let entries: Vec<WalkEntry> = [WalkEntry { rel_path: "a.txt", size: 4 }]
+    let existing: Vec<ExistingNode> = [ExistingNode { parent_rel: "", name: "a.txt", is_folder: false, object_id: "f:a" }]
+    let skip = plan_folder("Trip", entries, existing, FolderPlanOptions { conflict: .Skip })
+    assert skip.files.len() == 0
+    assert skip.conflicts_skipped == 1
+    let keep = plan_folder("Trip", entries, existing, FolderPlanOptions { conflict: .KeepBoth })
+    assert keep.files.len() == 1
+    assert keep.files[0].keep_both
+    assert !keep.files[0].skip_existing
+    assert keep.conflicts_skipped == 0
+}
+
+test "walker reports folder name conflicts and prunes descendants" {
+    let entries: Vec<WalkEntry> = [
+        WalkEntry { rel_path: "sub", size: 0, is_dir: true },
+        WalkEntry { rel_path: "sub/a.txt", size: 4 },
+    ]
+    let existing: Vec<ExistingNode> = [ExistingNode { parent_rel: "", name: "sub", is_folder: false, object_id: "f:sub" }]
+    let plan = plan_folder("Trip", entries, existing, FolderPlanOptions {})
+    assert plan.error_count == 1
+    assert plan.folders.len() == 0
+    assert plan.files.len() == 0
+    assert plan.errors[0].contains("a file named")
+}
+
+test "walker prunes ignored roots and keeps explicit root" {
+    let entries: Vec<WalkEntry> = [
+        WalkEntry { rel_path: ".git", size: 0, is_dir: true },
+        WalkEntry { rel_path: ".git/index", size: 10 },
+        WalkEntry { rel_path: "src/main.go", size: 10 },
+    ]
+    let plan = plan_folder("__pycache__", entries, [], FolderPlanOptions {})
+    assert plan.root_name == "__pycache__"
+    assert plan.ignored == 1
+    assert plan.files.len() == 1
+    assert plan.files[0].rel_path == "src/main.go"
+}
+
+test "walker preflight drops empty and oversize files" {
+    let entries: Vec<WalkEntry> = [
+        WalkEntry { rel_path: "empty", size: 0 },
+        WalkEntry { rel_path: "big", size: tdrive.core.MAX_FILE_BYTES + 1 },
+        WalkEntry { rel_path: "ok", size: 5 },
+    ]
+    let plan = plan_folder("Trip", entries, [], FolderPlanOptions {})
+    assert plan.empty == 1
+    assert plan.oversize == 1
+    assert plan.files.len() == 1
+    assert plan.files[0].name == "ok"
+}
+
+test "walker flags the remote item limit" {
+    let entries: Vec<WalkEntry> = [
+        WalkEntry { rel_path: "a.txt", size: 1 },
+        WalkEntry { rel_path: "b.txt", size: 1 },
+    ]
+    let plan = plan_folder("Trip", entries, [], FolderPlanOptions { max_items: 2 })
+    assert plan.limit_exceeded
+    assert plan.files.len() == 1
+}

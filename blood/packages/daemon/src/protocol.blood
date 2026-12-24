@@ -1,0 +1,301 @@
+//! Local daemon wire protocol.
+//!
+//! The transport is newline-delimited JSON (NDJSON): one UTF-8 JSON object per
+//! line, terminated by `\n` (`\r\n` is accepted). A frame carries a `kind`, an
+//! optional correlation `id`, the protocol `version`, and a string `payload`
+//! holding opaque JSON text for the command or event. `Decoder` reassembles
+//! frames split across reads, keeps working after malformed lines, and caps a
+//! single line at `max_line_bytes` (1 MiB by default).
+
+namespace tdrive.daemon
+
+pub const PROTOCOL_VERSION: u32 = 3
+pub const MIN_PROTOCOL_VERSION: u32 = 1
+pub const MAX_LINE_BYTES: u64 = 1_048_576
+
+pub const KIND_HANDSHAKE: str = "handshake"
+pub const KIND_HELLO: str = "hello"
+pub const KIND_REQUEST: str = "request"
+pub const KIND_RESPONSE: str = "response"
+pub const KIND_EVENT: str = "event"
+pub const KIND_CANCEL: str = "cancel"
+
+pub const CODE_MALFORMED_FRAME: str = "malformed_frame"
+pub const CODE_LINE_TOO_LARGE: str = "line_too_large"
+pub const CODE_HANDSHAKE_REQUIRED: str = "handshake_required"
+pub const CODE_UNSUPPORTED_VERSION: str = "unsupported_protocol_version"
+pub const CODE_INVALID_REQUEST: str = "invalid_request"
+pub const CODE_DUPLICATE_REQUEST: str = "duplicate_request_id"
+pub const CODE_UNKNOWN_REQUEST: str = "unknown_request"
+pub const CODE_CANCELLED: str = "cancelled"
+pub const CODE_UNKNOWN_COMMAND: str = "unknown_command"
+pub const CODE_UNKNOWN_FRAME_KIND: str = "unknown_frame_kind"
+pub const CODE_INTERNAL: str = "internal_error"
+pub const CODE_OWNER_LOCKED: str = "backend_already_running"
+pub const CODE_STORAGE_UNAVAILABLE: str = "storage_unavailable"
+
+@derive(std.Json)
+pub struct WireFrame {
+    pub kind: str = ""
+    pub id: str = ""
+    pub version: u32 = 0
+    pub command: str = ""
+    pub ok: bool = true
+    pub event: str = ""
+    pub error: str = ""
+    pub error_code: str = ""
+    pub payload: str = ""
+}
+
+@derive(std.Json)
+pub struct HandshakePayload {
+    pub protocol_version: u32 = 0
+    pub client: str = ""
+}
+
+@derive(std.Json)
+pub struct HelloPayload {
+    pub protocol_version: u32 = PROTOCOL_VERSION
+    pub min_protocol_version: u32 = MIN_PROTOCOL_VERSION
+    pub server: str = "tdrive-daemon"
+}
+
+pub fn WireFrame.handshake(id: str, protocol_version: u32, client: str) -> WireFrame {
+    let payload = std.json.encode(HandshakePayload {
+        protocol_version: protocol_version,
+        client: client.clone(),
+    })
+    WireFrame {
+        kind: KIND_HANDSHAKE.clone(),
+        id: id.clone(),
+        version: protocol_version,
+        payload: payload,
+    }
+}
+
+pub fn WireFrame.hello(id: str) -> WireFrame {
+    WireFrame {
+        kind: KIND_HELLO.clone(),
+        id: id.clone(),
+        version: PROTOCOL_VERSION,
+        ok: true,
+        payload: std.json.encode(HelloPayload {}),
+    }
+}
+
+pub fn WireFrame.request(id: str, command: str, payload: str) -> WireFrame {
+    WireFrame {
+        kind: KIND_REQUEST.clone(),
+        id: id.clone(),
+        version: PROTOCOL_VERSION,
+        command: command.clone(),
+        payload: payload.clone(),
+        ok: true,
+    }
+}
+
+pub fn WireFrame.response(id: str, payload: str) -> WireFrame {
+    WireFrame {
+        kind: KIND_RESPONSE.clone(),
+        id: id.clone(),
+        version: PROTOCOL_VERSION,
+        ok: true,
+        payload: payload.clone(),
+    }
+}
+
+pub fn WireFrame.error(id: str, code: str, message: str) -> WireFrame {
+    WireFrame {
+        kind: KIND_RESPONSE.clone(),
+        id: id.clone(),
+        version: PROTOCOL_VERSION,
+        ok: false,
+        error: message.clone(),
+        error_code: code.clone(),
+    }
+}
+
+pub fn WireFrame.event(id: str, name: str, payload: str) -> WireFrame {
+    WireFrame {
+        kind: KIND_EVENT.clone(),
+        id: id.clone(),
+        version: PROTOCOL_VERSION,
+        ok: true,
+        event: name.clone(),
+        payload: payload.clone(),
+    }
+}
+
+pub fn WireFrame.cancel(id: str, target: str) -> WireFrame {
+    WireFrame {
+        kind: KIND_CANCEL.clone(),
+        id: id.clone(),
+        version: PROTOCOL_VERSION,
+        ok: true,
+        payload: target.clone(),
+    }
+}
+
+pub fn encode_frame(frame: WireFrame) -> str {
+    "${std.json.encode(frame)}\n"
+}
+
+pub fn decode_frame(line: str) -> WireFrame fails { tdrive.core.Error } {
+    let frame: WireFrame = std.json.decode<WireFrame>(line) catch {
+        _ => fail tdrive.core.Error.Protocol("frame is not valid JSON")
+    }
+    if frame.kind.is_empty() {
+        fail tdrive.core.Error.Protocol("frame kind is required")
+    }
+    frame
+}
+
+pub fn HandshakePayload.decode(payload: str) -> HandshakePayload fails { tdrive.core.Error } {
+    std.json.decode<HandshakePayload>(payload) catch {
+        _ => fail tdrive.core.Error.Protocol("handshake payload is not valid JSON")
+    }
+}
+
+pub enum Decoded {
+    Frame(WireFrame)
+    Malformed { code: str, message: str }
+}
+
+/// Incremental NDJSON decoder. Feed every socket read as-is; frames may be
+/// split across reads or share one read. A line that is invalid JSON, invalid
+/// UTF-8 or larger than the cap becomes a `Malformed` entry and the decoder
+/// keeps the connection usable for later frames.
+pub struct Decoder {
+    pub buffer: Vec<u8> = []
+    pub max_line_bytes: u64 = MAX_LINE_BYTES
+    pub discarding: bool = false
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder { buffer: [], max_line_bytes: MAX_LINE_BYTES, discarding: false }
+}
+
+pub fn Decoder.with_cap(max_line_bytes: u64) -> Decoder {
+    Decoder { buffer: [], max_line_bytes: max_line_bytes, discarding: false }
+}
+
+pub fn Decoder.push(mut d: Decoder, chunk: [u8]) -> Vec<Decoded> {
+    let out: Vec<Decoded> = []
+    for byte in chunk {
+        if byte == '\n' {
+            if d.discarding {
+                d.discarding = false
+                d.buffer.clear()
+                out.push(.Malformed {
+                    code: CODE_LINE_TOO_LARGE.clone(),
+                    message: "frame exceeds the line size cap",
+                })
+                continue
+            }
+            if d.buffer.len() > 0 && d.buffer[d.buffer.len() - 1] == '\r' {
+                d.buffer.truncate(d.buffer.len() - 1)
+            }
+            if d.buffer.is_empty() {
+                continue
+            }
+            let line = std.text.from_utf8_slice(d.buffer.view_of()) catch {
+                _ => {
+                    d.buffer.clear()
+                    out.push(.Malformed {
+                        code: CODE_MALFORMED_FRAME.clone(),
+                        message: "frame is not valid UTF-8",
+                    })
+                    continue
+                }
+            }
+            d.buffer.clear()
+            let decoded = decode_frame(line) catch {
+                tdrive.core.Error.Protocol(message) => {
+                    out.push(.Malformed {
+                        code: CODE_MALFORMED_FRAME.clone(),
+                        message: message,
+                    })
+                    continue
+                }
+                _ => {
+                    out.push(.Malformed {
+                        code: CODE_MALFORMED_FRAME.clone(),
+                        message: "frame could not be decoded",
+                    })
+                    continue
+                }
+            }
+            out.push(.Frame(decoded))
+            continue
+        }
+        if d.discarding {
+            continue
+        }
+        d.buffer.push(byte)
+        if d.buffer.len() > d.max_line_bytes {
+            d.discarding = true
+            d.buffer.clear()
+        }
+    }
+    out
+}
+
+test "wire frames round trip through NDJSON" {
+    let request = WireFrame.request("r1", "fs.list", "{\"path\":\"/\"}")
+    let line = encode_frame(request)
+    assert line.ends_with("\n")
+    let decoded = decode_frame(line.trim())?
+    assert decoded.kind == "request"
+    assert decoded.id == "r1"
+    assert decoded.command == "fs.list"
+    assert decoded.payload == "{\"path\":\"/\"}"
+    assert decoded.version == PROTOCOL_VERSION
+}
+
+test "decoder reassembles split reads and multiple frames" {
+    let a = encode_frame(WireFrame.request("r1", "status", ""))
+    let b = encode_frame(WireFrame.request("r2", "drives", ""))
+    let combined = "${a}${b}"
+    let bytes = std.bytes.of_str(combined)
+    let cut: u64 = 10
+    let decoder = Decoder.new()
+    let first = Decoder.push(mut decoder, bytes[0..cut])
+    assert first.len() == 0
+    let rest = Decoder.push(mut decoder, bytes[cut..bytes.len()])
+    assert rest.len() == 2
+    match rest[0] {
+        .Frame(frame) => assert frame.id == "r1"
+        .Malformed { .. } => assert false
+    }
+}
+
+test "malformed lines and oversized lines do not poison the decoder" {
+    let decoder = Decoder.with_cap(256)
+    let bad = std.bytes.of_str("not-json\n")
+    let decoded_bad = Decoder.push(mut decoder, bad)
+    assert decoded_bad.len() == 1
+    match decoded_bad[0] {
+        .Malformed { code, .. } => assert code == CODE_MALFORMED_FRAME
+        .Frame(_) => assert false,
+    }
+    let huge = std.bytes.Bytes.with_capacity(401)
+    let i: u64 = 0
+    while i < 400 {
+        huge.push_byte('x')
+        i += 1
+    }
+    huge.push_byte('\n')
+    let decoded_huge = Decoder.push(mut decoder, huge)
+    assert decoded_huge.len() == 1
+    match decoded_huge[0] {
+        .Malformed { code, .. } => assert code == CODE_LINE_TOO_LARGE
+        .Frame(_) => assert false,
+    }
+    let good = encode_frame(WireFrame.request("r3", "status", ""))
+    let decoded_good = Decoder.push(mut decoder, std.bytes.of_str(good))
+    assert decoded_good.len() == 1
+    match decoded_good[0] {
+        .Frame(frame) => assert frame.id == "r3"
+        .Malformed { .. } => assert false,
+    }
+}

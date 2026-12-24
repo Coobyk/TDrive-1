@@ -1,0 +1,311 @@
+//! Read helpers over the projected namespace.
+//!
+//! These functions never mutate state and always answer from the same derived
+//! tables the ingestion path writes. Listing and search results are ordered
+//! deterministically so replicas and tests can compare them directly.
+
+namespace tdrive.projection
+
+/// Lists the live direct children of `parent_id` (the empty string is root).
+pub fn Projector.list_dir(p: Projector, channel_id: i64, parent_id: str) -> tdrive.core.FolderContents {
+    let folders: Vec<tdrive.core.Folder> = []
+    let files: Vec<tdrive.core.FileEntry> = []
+    let prefix = channel_prefix(channel_id)
+    let folder_keys = p.folders.keys_view()
+    for i in 0..folder_keys.len() {
+        if folder_keys[i].starts_with(prefix) {
+            if p.folders.get_view(folder_keys[i]) is .Some(folder) {
+                if !folder.tombstoned && folder.parent_id == parent_id {
+                    folders.push(folder.to_owned())
+                }
+            }
+        }
+    }
+    let file_keys = p.files.keys_view()
+    for i in 0..file_keys.len() {
+        if file_keys[i].starts_with(prefix) {
+            if p.files.get_view(file_keys[i]) is .Some(file) {
+                if file.deleted_at == 0 && file.parent_id == parent_id {
+                    files.push(file.to_owned())
+                }
+            }
+        }
+    }
+    folders.sort_by { a, b => a.name.cmp(b.name) }
+    files.sort_by { a, b =>
+        let time_order = b.upload_time.cmp(a.upload_time)
+        match time_order {
+            .Equal => b.id.cmp(a.id),
+            _ => time_order,
+        }
+    }
+    tdrive.core.FolderContents { folders: folders, files: files }
+}
+
+/// Resolves a canonical absolute path to its live dirent. The root path
+/// resolves to a synthetic folder dirent whose object id is empty.
+pub fn Projector.resolve_path(p: Projector, channel_id: i64, path: str) -> Option<tdrive.core.Dirent> {
+    let normalized = tdrive.core.normalize_path(path)
+    if normalized == "/" {
+        return .Some(tdrive.core.Dirent {
+            drive_id: channel_id,
+            parent_id: "",
+            object_id: "",
+            name: "/",
+            is_folder: true,
+            revision: 0,
+        })
+    }
+    let parts: Vec<str> = []
+    for segment in normalized.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    let current: str = ""
+    for index in 0..parts.len() {
+        let name_key = canonical_name_key(parts[index]) catch { _ => return .None }
+        let lookup = path_key(channel_id, current.clone(), name_key)
+        if p.names.get_view(lookup) is .Some(owner) {
+            let object_id = owner.to_owned()
+            let stored = p.dirents.get_view(object_key(channel_id, object_id.clone()))
+            if stored is .Some(dirent) {
+                if !dirent.tombstoned {
+                    if index + 1 < parts.len() && !dirent.is_folder {
+                        return .None
+                    }
+                    if index + 1 == parts.len() {
+                        return .Some(tdrive.core.Dirent {
+                            drive_id: channel_id,
+                            parent_id: dirent.parent_id.clone(),
+                            object_id: dirent.object_id.clone(),
+                            name: dirent.name.clone(),
+                            is_folder: dirent.is_folder,
+                            revision: dirent.revision,
+                        })
+                    }
+                    current = object_id
+                    continue
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Searches live folder and file names. An empty query matches everything.
+pub fn Projector.search(p: Projector, channel_id: i64, query: str, limit: u64) -> Vec<SearchHit> {
+    let needle = std.text.ascii_lower_str(query.trim())
+    let hits: Vec<SearchHit> = []
+    let prefix = channel_prefix(channel_id)
+    let folder_keys = p.folders.keys_view()
+    for i in 0..folder_keys.len() {
+        if folder_keys[i].starts_with(prefix) {
+            if p.folders.get_view(folder_keys[i]) is .Some(folder) {
+                if !folder.tombstoned {
+                    let lowered = std.text.ascii_lower_str(folder.name)
+                    if needle.is_empty() || lowered.contains(needle) {
+                        hits.push(SearchHit {
+                            kind: "folder",
+                            object_id: folder.id.clone(),
+                            name: folder.name.clone(),
+                            parent_id: folder.parent_id.clone(),
+                            revision: folder.revision,
+                            size: 0,
+                            upload_time: 0,
+                            is_folder: true,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let file_keys = p.files.keys_view()
+    for i in 0..file_keys.len() {
+        if file_keys[i].starts_with(prefix) {
+            if p.files.get_view(file_keys[i]) is .Some(file) {
+                if file.deleted_at == 0 {
+                    let lowered = std.text.ascii_lower_str(file.name)
+                    if needle.is_empty() || lowered.contains(needle) {
+                        hits.push(SearchHit {
+                            kind: "file",
+                            object_id: file.id.clone(),
+                            name: file.name.clone(),
+                            parent_id: file.parent_id.clone(),
+                            revision: file.revision,
+                            size: file.size,
+                            upload_time: file.upload_time,
+                            is_folder: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    hits.sort_by { a, b =>
+        let name_order = a.name.cmp(b.name)
+        match name_order {
+            .Equal => a.object_id.cmp(b.object_id),
+            _ => name_order,
+        }
+    }
+    if limit > 0 && hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+pub fn Projector.get_file(p: Projector, channel_id: i64, file_id: str) -> Option<tdrive.core.FileEntry> {
+    if p.files.get_view(object_key(channel_id, file_id)) is .Some(file) {
+        if file.deleted_at == 0 {
+            return .Some(file.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn Projector.get_folder(p: Projector, channel_id: i64, folder_id: str) -> Option<tdrive.core.Folder> {
+    if p.folders.get_view(object_key(channel_id, folder_id)) is .Some(folder) {
+        if !folder.tombstoned {
+            return .Some(folder.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn Projector.get_dirent(p: Projector, channel_id: i64, object_id: str) -> Option<tdrive.core.Dirent> {
+    if p.dirents.get_view(object_key(channel_id, object_id)) is .Some(dirent) {
+        if !dirent.tombstoned {
+            return .Some(tdrive.core.Dirent {
+                drive_id: channel_id,
+                parent_id: dirent.parent_id.clone(),
+                object_id: dirent.object_id.clone(),
+                name: dirent.name.clone(),
+                is_folder: dirent.is_folder,
+                revision: dirent.revision,
+            })
+        }
+    }
+    .None
+}
+
+pub fn Projector.trash_entries(p: Projector, channel_id: i64) -> Vec<TrashEntry> {
+    let out: Vec<TrashEntry> = []
+    let prefix = channel_prefix(channel_id)
+    let keys = p.trash.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            if p.trash.get_view(keys[i]) is .Some(entry) {
+                out.push(entry.to_owned())
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let time_order = b.deleted_at.cmp(a.deleted_at)
+        match time_order {
+            .Equal => a.object_id.cmp(b.object_id),
+            _ => time_order,
+        }
+    }
+    out
+}
+
+/// Trash entries whose retention window closed at or before `now`. `now` is
+/// caller-supplied so this helper never reads the local clock.
+pub fn Projector.purgeable_trash(p: Projector, channel_id: i64, now: i64) -> Vec<TrashEntry> {
+    let out: Vec<TrashEntry> = []
+    let prefix = channel_prefix(channel_id)
+    let keys = p.trash.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            if p.trash.get_view(keys[i]) is .Some(entry) {
+                if entry.purge_after <= now {
+                    out.push(entry.to_owned())
+                }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let time_order = a.purge_after.cmp(b.purge_after)
+        match time_order {
+            .Equal => a.object_id.cmp(b.object_id),
+            _ => time_order,
+        }
+    }
+    out
+}
+
+pub fn Projector.tombstones(p: Projector, channel_id: i64) -> Vec<tdrive.core.Tombstone> {
+    let out: Vec<tdrive.core.Tombstone> = []
+    let prefix = channel_prefix(channel_id)
+    let keys = p.tombstones.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            if p.tombstones.get_view(keys[i]) is .Some(entry) {
+                out.push(entry.to_owned())
+            }
+        }
+    }
+    out.sort_by { a, b => a.object_id.cmp(b.object_id) }
+    out
+}
+
+pub fn Projector.tamper_records(p: Projector, channel_id: i64) -> Vec<TamperRecord> {
+    let out: Vec<TamperRecord> = []
+    let prefix = channel_prefix(channel_id)
+    let keys = p.tamper.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            if p.tamper.get_view(keys[i]) is .Some(entry) {
+                out.push(entry.to_owned())
+            }
+        }
+    }
+    out.sort_by { a, b => a.msg_id.cmp(b.msg_id) }
+    out
+}
+
+pub fn Projector.replay_records(p: Projector, channel_id: i64) -> Vec<ReplayRecord> {
+    let out: Vec<ReplayRecord> = []
+    let prefix = channel_prefix(channel_id)
+    let keys = p.replay.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            if p.replay.get_view(keys[i]) is .Some(entry) {
+                out.push(entry.to_owned())
+            }
+        }
+    }
+    out.sort_by { a, b => a.msg_id.cmp(b.msg_id) }
+    out
+}
+
+pub fn Projector.file_revisions(p: Projector, channel_id: i64, file_id: str) -> Vec<StoredRevision> {
+    let key = object_key(channel_id, file_id)
+    let out: Vec<StoredRevision> = []
+    if p.revisions.get_view(key) is .Some(list) {
+        for item in list.to_owned() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn Projector.multipart_parts(p: Projector, channel_id: i64, upload_uuid: str) -> Vec<tdrive.core.FilePart> {
+    let out: Vec<tdrive.core.FilePart> = []
+    if p.parts.get_view(parts_key(channel_id, upload_uuid)) is .Some(list) {
+        for part in list.to_owned() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+pub fn Projector.encryption_config(p: Projector, channel_id: i64) -> Option<EncConfigRecord> {
+    let key = "${channel_id}"
+    if p.enc_configs.get_view(key) is .Some(config) {
+        return .Some(config.to_owned())
+    }
+    .None
+}

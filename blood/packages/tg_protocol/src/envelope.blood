@@ -1,0 +1,443 @@
+namespace tdrive.tg_protocol
+
+//! MTProto message envelopes, containers, RPC results/errors and idempotency.
+//!
+//! An envelope carries the auth key id, session id, message id, sequence
+//! number and payload that the transport hands to the encryption layer.  The
+//! helpers here are pure byte transforms; they never log or retain secrets.
+
+/// Constructor id of an MTProto message container.
+pub const MSG_CONTAINER_CONSTRUCTOR: u32 = 0x73f1f8dc
+
+/// Constructor id of an RPC result.
+pub const RPC_RESULT_CONSTRUCTOR: u32 = 0xf35c6d01
+
+/// Constructor id of an RPC error.
+pub const RPC_ERROR_CONSTRUCTOR: u32 = 0x2144ca19
+
+/// Constructor id of a gzip-packed container.
+pub const GZIP_PACKED_CONSTRUCTOR: u32 = 0x3072cfa1
+
+/// Fixed envelope header size (auth key id, session id, message id, seqno).
+pub const ENVELOPE_HEADER_BYTES: u64 = 28
+
+/// Maximum size of an idempotency key component.
+pub const MAX_IDEMPOTENCY_KEY_BYTES: u64 = 256
+
+/// The 28-byte MTProto envelope header plus its body.
+pub struct MessageEnvelope {
+    pub auth_key_id: u64
+    pub session_id: u64
+    pub message_id: i64
+    pub seqno: u32
+    pub payload: Vec<u8>
+}
+
+/// One message inside a `msg_container`.
+pub struct ContainerItem {
+    pub message_id: i64
+    pub seqno: u32
+    pub body: Vec<u8>
+}
+
+/// An RPC result wrapping the response boxed object.
+pub struct RpcResult {
+    pub req_msg_id: i64
+    pub body: Vec<u8>
+}
+
+/// An RPC error carried inside an RPC result.
+pub struct RpcError {
+    pub code: i32
+    pub message: str
+}
+
+/// Production or test data centre.
+@derive(Copy, Eq)
+pub enum DcKind {
+    Production
+    Test
+}
+
+/// A data centre id together with its environment.
+@derive(Copy, Eq)
+pub struct Dc {
+    pub id: i32
+    pub kind: DcKind
+}
+
+/// Serializes an envelope (without padding).
+pub fn encode_envelope(env: MessageEnvelope) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(ENVELOPE_HEADER_BYTES + env.payload.len())
+    write_u64(mut out, env.auth_key_id)
+    write_u64(mut out, env.session_id)
+    write_i64(mut out, env.message_id)
+    write_u32(mut out, env.seqno)
+    out.push_bytes(env.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses an envelope and returns the remaining body as the payload.
+pub fn decode_envelope(data: [u8]) -> MessageEnvelope fails { tdrive.core.Error } {
+    if data.len() < ENVELOPE_HEADER_BYTES {
+        fail tdrive.core.Error.Protocol("MTProto envelope is truncated")
+    }
+    let r = TlReader.new(data)
+    let auth_key_id = r.read_u64()?
+    let session_id = r.read_u64()?
+    let message_id = r.read_i64()?
+    let seqno = r.read_u32()?
+    let payload = r.read_exact(r.remaining())?
+    MessageEnvelope {
+        auth_key_id: auth_key_id,
+        session_id: session_id,
+        message_id: message_id,
+        seqno: seqno,
+        payload: payload,
+    }
+}
+
+/// Monotonic, content-related client message id generator.
+///
+/// Template ids are `(unix_seconds << 32) | (counter * 4)`, so the low two bits
+/// stay zero and ids always increase for the same connection.
+@derive(Copy)
+pub struct MessageIdGenerator {
+    pub last: u64
+    pub counter: u32
+}
+
+/// Starts a generator with no previous message.
+pub fn MessageIdGenerator.new() -> MessageIdGenerator {
+    MessageIdGenerator { last: 0, counter: 0 }
+}
+
+/// Returns the next unique content-related message id.
+pub fn MessageIdGenerator.next(mut g: MessageIdGenerator, unix_seconds: u64) -> i64 {
+    let seconds = unix_seconds & 0x7fffffff
+    let step = (g.counter.to_u64() & 0x0fffffff) << 2
+    let candidate = (seconds << 32) | step
+    if candidate <= g.last {
+        candidate = g.last + 4
+    }
+    g.last = candidate
+    g.counter += 1
+    candidate.to_i64()
+}
+
+/// True when `id` is a well-formed content-related client message id.
+pub fn MessageIdGenerator.is_content_related(id: i64) -> bool {
+    id > 0 && (id & 3) == 0
+}
+
+/// Encodes a `msg_container` holding `items`.
+pub fn encode_container(items: Vec<ContainerItem>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_boxed_id(mut out, MSG_CONTAINER_CONSTRUCTOR)
+    write_u32(mut out, items.len().to_u32())
+    for item in items {
+        write_i64(mut out, item.message_id)
+        write_u32(mut out, item.seqno)
+        write_u32(mut out, item.body.len().to_u32())
+        out.push_bytes(item.body.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a `msg_container`.
+pub fn decode_container(data: [u8]) -> Vec<ContainerItem> fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    let id = r.read_boxed_id()?
+    if id != MSG_CONTAINER_CONSTRUCTOR {
+        fail tdrive.core.Error.Protocol("expected msg_container constructor")
+    }
+    let count = r.read_u32()?.to_u64()
+    if count > 1024 {
+        fail tdrive.core.Error.Protocol("msg_container count is unreasonable")
+    }
+    let items: Vec<ContainerItem> = []
+    let i: u64 = 0
+    while i < count {
+        let message_id = r.read_i64()?
+        let seqno = r.read_u32()?
+        let len = r.read_u32()?.to_u64()
+        let body = r.read_exact(len)?
+        items.push(ContainerItem { message_id: message_id, seqno: seqno, body: body })
+        i += 1
+    }
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("msg_container has trailing bytes")
+    }
+    items
+}
+
+/// Encodes an RPC result (constructor id, request id and boxed body).
+pub fn encode_rpc_result(result: RpcResult) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12 + result.body.len())
+    write_boxed_id(mut out, RPC_RESULT_CONSTRUCTOR)
+    write_i64(mut out, result.req_msg_id)
+    out.push_bytes(result.body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an RPC result.
+pub fn decode_rpc_result(data: [u8]) -> RpcResult fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    let id = r.read_boxed_id()?
+    if id != RPC_RESULT_CONSTRUCTOR {
+        fail tdrive.core.Error.Protocol("expected rpc_result constructor")
+    }
+    let req_msg_id = r.read_i64()?
+    let body = r.read_exact(r.remaining())?
+    RpcResult { req_msg_id: req_msg_id, body: body }
+}
+
+/// Encodes an RPC error body (constructor, code, message).
+pub fn encode_rpc_error(err: RpcError) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    write_boxed_id(mut out, RPC_ERROR_CONSTRUCTOR)
+    write_i32(mut out, err.code)
+    write_tl_string(mut out, err.message)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an RPC error body.
+pub fn decode_rpc_error(data: [u8]) -> RpcError fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    let id = r.read_boxed_id()?
+    if id != RPC_ERROR_CONSTRUCTOR {
+        fail tdrive.core.Error.Protocol("expected rpc_error constructor")
+    }
+    let code = r.read_i32()?
+    let message = r.read_string()?
+    RpcError { code: code, message: message }
+}
+
+/// Returns the wait in seconds from a `FLOOD_WAIT_<n>` or
+/// `FLOOD_PREMIUM_WAIT_<n>` error, or .None for any other message.
+pub fn parse_flood_wait(message: str) -> Option<u64> {
+    let tail: view str = ""
+    if message.starts_with("FLOOD_WAIT_") {
+        tail = message[11..]
+    } else if message.starts_with("FLOOD_PREMIUM_WAIT_") {
+        tail = message[19..]
+    } else {
+        return .None
+    }
+    if tail.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..tail.len() {
+        let c = tail.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+/// True when the error is a Telegram rate-limit response.
+pub fn RpcError.is_flood_wait(err: RpcError) -> bool {
+    parse_flood_wait(err.message) is .Some(_)
+}
+
+/// Rate-limit seconds carried by this error, if any.
+pub fn RpcError.flood_wait_seconds(err: RpcError) -> Option<u64> {
+    parse_flood_wait(err.message)
+}
+
+/// Maps a wire RPC error onto the shared domain error.
+pub fn RpcError.to_core(err: RpcError) -> tdrive.core.Error {
+    if parse_flood_wait(err.message) is .Some(seconds) {
+        return .Unavailable("flood wait ${seconds}s")
+    }
+    if err.code == 401 || err.code == 403 {
+        return .Unauthorized
+    }
+    if err.code == 400 {
+        return .InvalidInput(err.message.clone())
+    }
+    if err.code == 420 {
+        return .Unavailable(err.message.clone())
+    }
+    .Protocol(err.message.clone())
+}
+
+/// Validates an idempotency key component before hashing it.
+pub fn validate_idempotency_key(label: str, value: str) -> () fails { tdrive.core.Error } {
+    if value.is_empty() || value.trim() != value {
+        fail tdrive.core.Error.InvalidInput("${label} must be non-empty without surrounding whitespace")
+    }
+    if value.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        fail tdrive.core.Error.InvalidInput("${label} exceeds the key size limit")
+    }
+    for i in 0..value.len() {
+        if value.byte(i) == 0 {
+            fail tdrive.core.Error.InvalidInput("${label} contains a NUL byte")
+        }
+    }
+}
+
+/// Derives the stable positive 63-bit `random_id` for an operation step.
+///
+/// The digest domain-separates TDrive ids and masks the sign bit; a zero
+/// digest maps to 1 so the key is never zero.
+pub fn stable_random_id(operation_id: str, step: str) -> i64 fails { tdrive.core.Error } {
+    validate_idempotency_key("operation id", operation_id)?
+    validate_idempotency_key("operation step", step)?
+    let source = std.bytes.Bytes.new()
+    source.push_str("tdrive.telegram.random-id.v1")
+    source.push_byte(0)
+    source.push_str(operation_id)
+    source.push_byte(0)
+    source.push_str(step)
+    let digest = std.crypto.sha256(source.view_of())
+    let hi = digest[0].to_u64() << 56
+        | digest[1].to_u64() << 48
+        | digest[2].to_u64() << 40
+        | digest[3].to_u64() << 32
+        | digest[4].to_u64() << 24
+        | digest[5].to_u64() << 16
+        | digest[6].to_u64() << 8
+        | digest[7].to_u64()
+    let id = hi & 0x7fffffffffffffff
+    if id == 0 {
+        return 1
+    }
+    id.to_i64()
+}
+
+/// Converts eight caller-supplied random bytes into a positive `random_id`.
+pub fn positive_random_id(entropy: [u8]) -> i64 fails { tdrive.core.Error } {
+    if entropy.len() < 8 {
+        fail tdrive.core.Error.InvalidInput("random_id needs eight bytes of entropy")
+    }
+    let value = (entropy[0].to_u64() << 56)
+        | (entropy[1].to_u64() << 48)
+        | (entropy[2].to_u64() << 40)
+        | (entropy[3].to_u64() << 32)
+        | (entropy[4].to_u64() << 24)
+        | (entropy[5].to_u64() << 16)
+        | (entropy[6].to_u64() << 8)
+        | entropy[7].to_u64()
+    let masked = value & 0x7fffffffffffffff
+    if masked == 0 {
+        return 1
+    }
+    masked.to_i64()
+}
+
+/// True when `value` is a usable positive idempotency nonce.
+pub fn is_valid_random_id(value: i64) -> bool {
+    value > 0
+}
+
+test "envelope round-trips and rejects truncation" {
+    let payload: Vec<u8> = []
+    payload.push(1)
+    payload.push(2)
+    payload.push(3)
+    payload.push(4)
+    let env = MessageEnvelope {
+        auth_key_id: 0x0102030405060708,
+        session_id: 0x1112131415161718,
+        message_id: 42,
+        seqno: 7,
+        payload: payload,
+    }
+    let raw = encode_envelope(env)
+    assert raw.len() == ENVELOPE_HEADER_BYTES + 4
+    let back = decode_envelope(raw.view_of())?
+    assert back.auth_key_id == 0x0102030405060708
+    assert back.session_id == 0x1112131415161718
+    assert back.message_id == 42
+    assert back.seqno == 7
+    assert back.payload.len() == 4
+    assert back.payload[3] == 4
+    let truncated = try { let _ = decode_envelope(raw.view_of()[0..20])?; false } catch { _ => true }
+    assert truncated
+}
+
+test "message ids stay content-related and monotonic" {
+    let g = MessageIdGenerator.new()
+    let a = g.next(1_700_000_000)
+    let b = g.next(1_700_000_000)
+    let c = g.next(1_699_999_999)
+    assert a > 0 && b > a && c > b
+    assert MessageIdGenerator.is_content_related(a)
+    assert MessageIdGenerator.is_content_related(b)
+    assert MessageIdGenerator.is_content_related(c)
+    assert a & 3 == 0
+}
+
+test "containers round-trip nested message bodies" {
+    let buf = std.bytes.Bytes.new()
+    write_u32(mut buf, 0x12345678)
+    let body = std.bytes.Bytes.into_vec(move buf)
+    let items: Vec<ContainerItem> = []
+    items.push(ContainerItem { message_id: 100, seqno: 1, body: body.clone() })
+    items.push(ContainerItem { message_id: 104, seqno: 2, body: body })
+    let raw = encode_container(items)
+    let back = decode_container(raw.view_of())?
+    assert back.len() == 2
+    assert back[0].message_id == 100 && back[0].seqno == 1
+    assert back[0].body.len() == 4
+    assert back[1].message_id == 104 && back[1].seqno == 2
+    let wrong = try { let _ = decode_container(b"\x00\x00\x00\x00")?; false } catch { _ => true }
+    assert wrong
+}
+
+test "rpc results and errors round-trip" {
+    let err = RpcError { code: 420, message: "FLOOD_WAIT_17" }
+    let err_body = encode_rpc_error(err)?
+    let parsed = decode_rpc_error(err_body.view_of())?
+    assert parsed.code == 420
+    assert parsed.message == "FLOOD_WAIT_17"
+    let result_raw = encode_rpc_result(RpcResult { req_msg_id: 55, body: err_body })
+    let result = decode_rpc_result(result_raw.view_of())?
+    assert result.req_msg_id == 55
+    let inner = decode_rpc_error(result.body.view_of())?
+    assert inner.flood_wait_seconds() is .Some(17)
+    assert inner.is_flood_wait()
+    assert parse_flood_wait("FLOOD_WAIT_2") is .Some(2)
+    assert parse_flood_wait("FLOOD_PREMIUM_WAIT_30") is .Some(30)
+    assert parse_flood_wait("FLOOD_WAIT_") is .None
+    assert parse_flood_wait("FLOOD_WAIT_12x") is .None
+    assert parse_flood_wait("AUTH_KEY_UNREGISTERED") is .None
+}
+
+test "flood wait maps to a retryable domain error" {
+    let wait = RpcError { code: 420, message: "FLOOD_WAIT_5" }
+    let mapped = wait.to_core()
+    assert tdrive.core.Error.retryable(mapped)
+    assert tdrive.core.Error.code(mapped) == "backend_unavailable"
+    let auth = RpcError { code: 401, message: "AUTH_KEY_UNREGISTERED" }
+    assert tdrive.core.Error.code(auth.to_core()) == "unauthorized"
+    let bad = RpcError { code: 400, message: "PHONE_CODE_INVALID" }
+    assert tdrive.core.Error.code(bad.to_core()) == "invalid_input"
+}
+
+test "stable random ids are deterministic and positive" {
+    let a = stable_random_id("op-1", "send")?
+    let b = stable_random_id("op-1", "send")?
+    let c = stable_random_id("op-1", "resend")?
+    assert a == b
+    assert a > 0
+    assert c > 0 && c != a
+    assert is_valid_random_id(a)
+    let short_entropy: [u8; 4] = [1, 2, 3, 4]
+    let bad_entropy = try { let _ = positive_random_id(short_entropy)?; false } catch { _ => true }
+    assert bad_entropy
+    let zeroes: [u8; 8] = [0; 8]
+    assert positive_random_id(zeroes)? == 1
+    let empty_key = try { let _ = stable_random_id("", "send")?; false } catch { _ => true }
+    assert empty_key
+    let padded_key = try { let _ = stable_random_id(" op", "send")?; false } catch { _ => true }
+    assert padded_key
+}

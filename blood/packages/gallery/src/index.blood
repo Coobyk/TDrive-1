@@ -1,0 +1,500 @@
+//! Incrementally maintained gallery timeline with keyset pagination, month
+//! anchors and filters.
+
+namespace tdrive.gallery
+
+pub const DEFAULT_PAGE_SIZE: u64 = 128
+pub const MAX_PAGE_SIZE: u64 = 512
+
+/// A gallery record keeps the timeline item and the folder/drive scope used by
+/// filters. `content_hash` lets callers suppress duplicate renditions.
+pub struct GalleryRecord {
+    pub item: tdrive.core.GalleryItem = tdrive.core.GalleryItem {}
+    pub drive_id: i64 = 0
+    pub folder_id: str = ""
+    pub content_hash: str = ""
+}
+
+pub struct GalleryFilter {
+    pub use_kind: bool = false
+    pub kind: tdrive.core.MediaKind = .Other
+    pub folder_id: str = ""
+    pub drive_id: i64 = 0
+    pub text: str = ""
+}
+
+/// Sorted (newest-first) gallery timeline. Updates locate and move only the
+/// affected entry instead of re-sorting the whole timeline.
+pub struct GalleryIndex {
+    priv records: Map<str, GalleryRecord>
+    priv order: Vec<str>
+    pub account_id: i64 = 0
+    pub channel_id: i64 = 0
+    pub generation: str = ""
+}
+
+pub fn GalleryIndex.new(account_id: i64, channel_id: i64, generation: str) -> GalleryIndex {
+    GalleryIndex {
+        records: Map.new()
+        order: []
+        account_id: account_id
+        channel_id: channel_id
+        generation: generation.clone()
+    }
+}
+
+/// Builds a sorted index from file metadata.
+pub fn GalleryIndex.from_metas(account_id: i64, channel_id: i64, generation: str, metas: Vec<GalleryMeta>) -> GalleryIndex {
+    let index = GalleryIndex.new(account_id, channel_id, generation)
+    for meta in metas {
+        index.upsert(meta)
+    }
+    index
+}
+
+priv fn insert_position(index: GalleryIndex, item: tdrive.core.GalleryItem) -> u64 {
+    let lo: u64 = 0
+    let hi = index.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = index.order[mid]
+        let .Some(rec) = index.records.get_view(key) else {
+            return lo
+        }
+        if timeline_compare(item, rec.item) is .Less {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+/// Inserts or updates one file by id. Ordering work is logarithmic plus the
+/// vector shift needed to keep the timeline sorted.
+pub fn GalleryIndex.upsert(mut index: GalleryIndex, meta: GalleryMeta) -> bool {
+    let file_id = meta.file_id.clone()
+    let item = build_gallery_item(meta)
+    let record = GalleryRecord {
+        item: item
+        drive_id: meta.drive_id
+        folder_id: meta.folder_id.clone()
+        content_hash: meta.content_hash.clone()
+    }
+    let existed = index.records.contains(file_id)
+    if existed {
+        let old = index.records.lookup(file_id)
+        if old is .Some(prev) {
+            let pos = find_exact(mut index, prev.item)
+            if pos is .Some(at) {
+                let _ = index.order.remove(at) catch { std.NotFound => "" }
+            }
+        }
+    }
+    let pos = insert_position(index, record.item)
+    let _ = index.order.insert(pos, file_id.clone()) catch { std.NotFound => () }
+    index.records.insert(file_id, record)
+    existed
+}
+
+priv fn find_exact(mut index: GalleryIndex, item: tdrive.core.GalleryItem) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = index.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = index.order[mid]
+        let .Some(rec) = index.records.get_view(key) else {
+            return .None
+        }
+        let cmp = timeline_compare(rec.item, item)
+        if cmp is .Equal {
+            return .Some(mid)
+        }
+        if cmp is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Removes one file by id without touching unrelated ordering.
+pub fn GalleryIndex.remove(mut index: GalleryIndex, file_id: str) -> bool {
+    let .Some(entry) = index.records.lookup(file_id) else {
+        return false
+    }
+    let pos = find_exact(mut index, entry.item)
+    if pos is .Some(at) {
+        let _ = index.order.remove(at) catch { std.NotFound => "" }
+    }
+    let _ = index.records.remove(file_id)
+    true
+}
+
+pub fn GalleryIndex.contains(index: GalleryIndex, file_id: str) -> bool {
+    index.records.contains(file_id)
+}
+
+pub fn GalleryIndex.len(index: GalleryIndex) -> u64 {
+    index.order.len()
+}
+
+pub fn GalleryIndex.is_empty(index: GalleryIndex) -> bool {
+    index.order.is_empty()
+}
+
+pub fn GalleryIndex.clear(mut index: GalleryIndex) {
+    index.order.clear()
+    index.records.clear()
+}
+
+/// Updates the watched fraction without disturbing the timeline order.
+pub fn GalleryIndex.set_watched(mut index: GalleryIndex, file_id: str, watched: f64) -> bool {
+    if watched < 0.0 || watched > 1.0 {
+        return false
+    }
+    let .Some(owned) = index.records.lookup(file_id) else {
+        return false
+    }
+    owned.item.watched = watched
+    index.records.insert(file_id.clone(), owned)
+    true
+}
+
+pub fn GalleryIndex.record(index: GalleryIndex, file_id: str) -> Option<GalleryRecord> {
+    index.records.lookup(file_id)
+}
+
+pub fn GalleryIndex.entry(index: GalleryIndex, file_id: str) -> Option<tdrive.core.GalleryItem> {
+    match index.records.get_view(file_id) {
+        .Some(rec) => .Some(rec.item.clone())
+        .None => .None
+    }
+}
+
+pub fn default_filter() -> GalleryFilter {
+    GalleryFilter {}
+}
+
+fn matches_filter(rec: GalleryRecord, filter: GalleryFilter) -> bool {
+    if filter.use_kind && rec.item.kind != filter.kind {
+        return false
+    }
+    if !filter.folder_id.is_empty() && rec.folder_id != filter.folder_id {
+        return false
+    }
+    if filter.drive_id != 0 && rec.drive_id != filter.drive_id {
+        return false
+    }
+    if !filter.text.is_empty() && !contains_ignore_case(rec.item.name, filter.text) {
+        return false
+    }
+    true
+}
+
+priv fn page_limit(limit: u64) -> u64 {
+    if limit == 0 {
+        return DEFAULT_PAGE_SIZE
+    }
+    if limit > MAX_PAGE_SIZE {
+        return MAX_PAGE_SIZE
+    }
+    limit
+}
+
+priv fn seek_start(index: GalleryIndex, cursor_text: str) -> Option<u64> {
+    if cursor_text.is_empty() {
+        return .Some(0)
+    }
+    let .Some(cursor) = decode_gallery_cursor(cursor_text) else {
+        return .None
+    }
+    let key_item = tdrive.core.GalleryItem {
+        upload_time: cursor.upload_time
+        msg_id: cursor.msg_id
+        file_id: cursor.file_id
+    }
+    let lo: u64 = 0
+    let hi = index.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = index.order[mid]
+        let .Some(rec) = index.records.get_view(key) else {
+            return .None
+        }
+        if timeline_before(rec.item, key_item) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .Some(lo)
+}
+
+/// Keyset page starting inclusively at `cursor`. Prepending new items never
+/// shifts the returned page or produces duplicates or gaps.
+pub fn GalleryIndex.page(index: GalleryIndex, cursor: str, limit: u64, filter: GalleryFilter) -> tdrive.core.GalleryPage {
+    let page_limit = page_limit(limit)
+    let start = seek_start(index, cursor)
+    let anchors = anchors_for(index, filter)
+    let .Some(start_index) = start else {
+        return tdrive.core.GalleryPage { anchors: anchors }
+    }
+    let items: Vec<tdrive.core.GalleryItem> = []
+    let next_cursor = ""
+    let has_more = false
+    let i = start_index
+    while i < index.order.len() {
+        let key = index.order[i]
+        let .Some(rec) = index.records.get_view(key) else {
+            i += 1
+            continue
+        }
+        if !matches_filter(rec.clone(), filter) {
+            i += 1
+            continue
+        }
+        if items.len() == page_limit {
+            next_cursor = encode_gallery_cursor(rec.item)
+            has_more = true
+            break
+        }
+        items.push(rec.item.clone())
+        i += 1
+    }
+    tdrive.core.GalleryPage {
+        items: items
+        anchors: anchors
+        next_cursor: next_cursor
+        has_more: has_more
+    }
+}
+
+/// Pages starting at the first filtered item of a `YYYY-MM` month.
+pub fn GalleryIndex.page_at_anchor(index: GalleryIndex, month: str, limit: u64, filter: GalleryFilter) -> tdrive.core.GalleryPage {
+    let cursor = anchor_cursor(index, month, filter) ?? ""
+    if cursor.is_empty() {
+        return tdrive.core.GalleryPage { anchors: anchors_for(index, filter) }
+    }
+    GalleryIndex.page(index, cursor, limit, filter)
+}
+
+/// Cursor of the first filtered item in the requested month, for restoring a
+/// scroll position after a refresh.
+pub fn anchor_cursor(index: GalleryIndex, month: str, filter: GalleryFilter) -> Option<str> {
+    let i: u64 = 0
+    while i < index.order.len() {
+        let key = index.order[i]
+        let .Some(rec) = index.records.get_view(key) else {
+            i += 1
+            continue
+        }
+        if !matches_filter(rec.clone(), filter) {
+            i += 1
+            continue
+        }
+        if item_month(rec.item) == month {
+            return .Some(encode_gallery_cursor(rec.item))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Zero-based position of the first filtered item in a month.
+pub fn anchor_offset(index: GalleryIndex, month: str, filter: GalleryFilter) -> Option<u64> {
+    let i: u64 = 0
+    let seen: u64 = 0
+    while i < index.order.len() {
+        let key = index.order[i]
+        let .Some(rec) = index.records.get_view(key) else {
+            i += 1
+            continue
+        }
+        if !matches_filter(rec.clone(), filter) {
+            i += 1
+            continue
+        }
+        if item_month(rec.item) == month {
+            return .Some(seen)
+        }
+        seen += 1
+        i += 1
+    }
+    .None
+}
+
+/// Month anchors over the filtered timeline, ordered newest month first.
+pub fn anchors_for(index: GalleryIndex, filter: GalleryFilter) -> Vec<tdrive.core.GalleryAnchor> {
+    let counts: Map<str, u64> = Map.new()
+    for key in index.order {
+        let .Some(rec) = index.records.get_view(key) else {
+            continue
+        }
+        if !matches_filter(rec.clone(), filter) {
+            continue
+        }
+        let month = item_month(rec.item)
+        let current = counts.lookup(month) ?? 0
+        counts.insert(month, current + 1)
+    }
+    let keys: Vec<str> = []
+    for month in counts.keys_view() {
+        keys.push(month.clone())
+    }
+    keys.sort_by { a, b => std.text.cmp(b, a) }
+    let out: Vec<tdrive.core.GalleryAnchor> = []
+    for month in keys {
+        let count = counts.lookup(month) ?? 0
+        out.push(tdrive.core.GalleryAnchor { month: month.clone(), count: count })
+    }
+    out
+}
+
+/// Drops entries whose `content_hash` repeats within the same file and kind,
+/// keeping one rendition per content.
+pub fn dedupe_records(records: Vec<GalleryRecord>) -> Vec<GalleryRecord> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<GalleryRecord> = []
+    let i: u64 = 0
+    while i < records.len() {
+        let rec = records[i]
+        let duplicate = if rec.content_hash.is_empty() {
+            false
+        } else {
+            let key = "${rec.drive_id}:${rec.item.file_id}:${rec.content_hash}"
+            if seen.contains(key) {
+                true
+            } else {
+                seen.insert(key, true)
+                false
+            }
+        }
+        if !duplicate {
+            out.push(rec.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+test "timeline pages stay stable when new items are prepended" {
+    let metas: Vec<GalleryMeta> = []
+    let n: u64 = 0
+    while n < 5 {
+        metas.push(GalleryMeta {
+            file_id: "f:$n"
+            msg_id: n.to_i64()
+            name: "img$n.jpg"
+            upload_time: 1000 + n.to_i64()
+            folder_id: "/Photos"
+            drive_id: 7
+        })
+        n += 1
+    }
+    let index = GalleryIndex.from_metas(1, 2, "gen1", metas)
+    assert index.len() == 5
+    let first = GalleryIndex.page(index, "", 2, GalleryFilter {})
+    assert first.items.len() == 2
+    assert first.items[0].file_id == "f:4"
+    assert first.items[1].file_id == "f:3"
+    assert first.has_more
+    assert !first.next_cursor.is_empty()
+    let second = GalleryIndex.page(index, first.next_cursor, 2, GalleryFilter {})
+    assert second.items[0].file_id == "f:2"
+    assert second.items[1].file_id == "f:1"
+    assert second.has_more
+    index.upsert(GalleryMeta {
+        file_id: "f:new"
+        msg_id: 99
+        name: "new.jpg"
+        upload_time: 5000
+    })
+    let second_again = GalleryIndex.page(index, first.next_cursor, 2, GalleryFilter {})
+    assert second_again.items.len() == 2
+    assert second_again.items[0].file_id == "f:2"
+    assert second_again.items[1].file_id == "f:1"
+    let last = GalleryIndex.page(index, second.next_cursor, 2, GalleryFilter {})
+    assert last.items.len() == 1
+    assert last.items[0].file_id == "f:0"
+    assert !last.has_more
+    assert last.next_cursor.is_empty()
+}
+
+test "filters and month anchors narrow the timeline" {
+    let metas: Vec<GalleryMeta> = [
+        GalleryMeta { file_id: "f:1", msg_id: 1, name: "beach.jpg", mime: "image/jpeg", upload_time: 1_700_000_000, folder_id: "/Photos", drive_id: 1 },
+        GalleryMeta { file_id: "f:2", msg_id: 2, name: "song.mp3", mime: "audio/mpeg", upload_time: 1_735_689_600, folder_id: "/Music", drive_id: 1 },
+        GalleryMeta { file_id: "f:3", msg_id: 3, name: "clip.mp4", mime: "video/mp4", upload_time: 1_735_689_700, folder_id: "/Photos", drive_id: 2 }
+    ]
+    let index = GalleryIndex.from_metas(1, 2, "gen", metas)
+    let images = GalleryIndex.page(index, "", 10, GalleryFilter { use_kind: true, kind: .Image })
+    assert images.items.len() == 1
+    assert images.items[0].file_id == "f:1"
+    let folder = GalleryIndex.page(index, "", 10, GalleryFilter { folder_id: "/Photos" })
+    assert folder.items.len() == 2
+    let drive = GalleryIndex.page(index, "", 10, GalleryFilter { drive_id: 2 })
+    assert drive.items.len() == 1
+    let text = GalleryIndex.page(index, "", 10, GalleryFilter { text: "SONG" })
+    assert text.items.len() == 1
+    assert text.items[0].file_id == "f:2"
+    let anchors = anchors_for(index, GalleryFilter {})
+    assert anchors.len() == 2
+    assert anchors[0].month == "2025-01"
+    assert anchors[0].count == 2
+    assert anchors[1].month == "2023-11"
+    assert anchors[1].count == 1
+    assert anchor_offset(index, "2023-11", GalleryFilter {}) is .Some(2)
+    let anchored = GalleryIndex.page_at_anchor(index, "2023-11", 10, GalleryFilter {})
+    assert anchored.items.len() == 1
+    assert anchored.items[0].file_id == "f:1"
+}
+
+test "updates remove and watched do not disturb order" {
+    let metas: Vec<GalleryMeta> = [
+        GalleryMeta { file_id: "f:1", msg_id: 1, name: "a.jpg", upload_time: 100 },
+        GalleryMeta { file_id: "f:2", msg_id: 2, name: "b.jpg", upload_time: 200 },
+        GalleryMeta { file_id: "f:3", msg_id: 3, name: "c.jpg", upload_time: 300 }
+    ]
+    let index = GalleryIndex.from_metas(1, 2, "g", metas)
+    assert GalleryIndex.set_watched(mut index, "f:2", 0.5)
+    assert !GalleryIndex.set_watched(mut index, "f:2", 2.0)
+    assert !GalleryIndex.set_watched(mut index, "f:9", 0.5)
+    let rec = index.record("f:2")
+    let .Some(r) = rec else {
+        assert false
+        return
+    }
+    assert r.item.watched == 0.5
+    assert index.upsert(GalleryMeta { file_id: "f:1", msg_id: 1, name: "a2.mp4", upload_time: 400 })
+    assert index.len() == 3
+    let page = GalleryIndex.page(index, "", 10, GalleryFilter {})
+    assert page.items[0].file_id == "f:1"
+    assert page.items[1].file_id == "f:3"
+    assert page.items[2].file_id == "f:2"
+    assert GalleryIndex.remove(mut index, "f:3")
+    assert !GalleryIndex.remove(mut index, "f:3")
+    assert index.len() == 2
+    let after = GalleryIndex.page(index, "", 10, GalleryFilter {})
+    assert after.items[0].file_id == "f:1"
+    assert after.items[1].file_id == "f:2"
+}
+
+test "duplicate rendition content is collapsed" {
+    let records: Vec<GalleryRecord> = [
+        GalleryRecord { item: tdrive.core.GalleryItem { file_id: "f:1" }, drive_id: 1, content_hash: "abc" },
+        GalleryRecord { item: tdrive.core.GalleryItem { file_id: "f:1" }, drive_id: 1, content_hash: "abc" },
+        GalleryRecord { item: tdrive.core.GalleryItem { file_id: "f:1" }, drive_id: 1, content_hash: "def" },
+        GalleryRecord { item: tdrive.core.GalleryItem { file_id: "f:2" }, drive_id: 1, content_hash: "abc" }
+    ]
+    let unique = dedupe_records(records)
+    assert unique.len() == 3
+}
+
+test "invalid cursor starts an empty page" {
+    let index = GalleryIndex.from_metas(1, 2, "g", [GalleryMeta { file_id: "f:1", msg_id: 1, name: "a.jpg", upload_time: 10 }])
+    let page = GalleryIndex.page(index, "bad-cursor", 10, GalleryFilter {})
+    assert page.items.is_empty()
+    assert !page.has_more
+}

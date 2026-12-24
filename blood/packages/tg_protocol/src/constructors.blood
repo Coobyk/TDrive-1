@@ -1,0 +1,842 @@
+namespace tdrive.tg_protocol
+
+//! Minimal TL constructor builders and parsers for the Telegram requests the
+//! client needs.  Each encoder writes the boxed constructor id followed by its
+//! fields; each decoder validates the id and the flag semantics before
+//! returning a typed request.
+//!
+//! Constructor ids match Telegram's current TL schema for the methods listed
+//! below.  `channels.getDifference` is carried by the wire method
+//! `updates.getChannelDifference` (`0x03173d78`).
+
+/// `auth.sendCode#a677244f`.
+pub const AUTH_SEND_CODE: u32 = 0xa677244f
+
+/// `auth.signIn#8d52a951`.
+pub const AUTH_SIGN_IN: u32 = 0x8d52a951
+
+/// `auth.checkPassword#d18b4d16`.
+pub const AUTH_CHECK_PASSWORD: u32 = 0xd18b4d16
+
+/// `upload.saveFilePart#b304a621`.
+pub const UPLOAD_SAVE_FILE_PART: u32 = 0xb304a621
+
+/// `upload.saveBigFilePart#de7b673d`.
+pub const UPLOAD_SAVE_BIG_FILE_PART: u32 = 0xde7b673d
+
+/// `messages.sendMedia#0330e77f`.
+pub const MESSAGES_SEND_MEDIA: u32 = 0x0330e77f
+
+/// `messages.getHistory#4423e6c5`.
+pub const MESSAGES_GET_HISTORY: u32 = 0x4423e6c5
+
+/// `channels.getMessages#ad8c9a23`.
+pub const CHANNELS_GET_MESSAGES: u32 = 0xad8c9a23
+
+/// `updates.getChannelDifference#03173d78` (channel difference query).
+pub const CHANNELS_GET_DIFFERENCE: u32 = 0x03173d78
+
+/// `channels.joinChannel#24b524c5`.
+pub const CHANNELS_JOIN_CHANNEL: u32 = 0x24b524c5
+
+/// `codeSettings#ad253d78`.
+pub const CODE_SETTINGS: u32 = 0xad253d78
+
+/// `inputCheckPasswordSRP#d27ff082`.
+pub const INPUT_CHECK_PASSWORD_SRP: u32 = 0xd27ff082
+
+/// `inputChannel#f35aec28`.
+pub const INPUT_CHANNEL: u32 = 0xf35aec28
+
+/// `inputMessageID#a676a322`.
+pub const INPUT_MESSAGE_ID: u32 = 0xa676a322
+
+/// `channelMessagesFilterEmpty#94d42ee7`.
+pub const CHANNEL_MESSAGES_FILTER_EMPTY: u32 = 0x94d42ee7
+
+/// `inputMediaUploadedDocument#037c9330`.
+pub const INPUT_MEDIA_UPLOADED_DOCUMENT: u32 = 0x037c9330
+
+/// `inputFile#f52ff27f` (small uploaded file).
+pub const INPUT_FILE_UPLOADED: u32 = 0xf52ff27f
+
+/// `inputFileBig#fa4f0bb5` (large uploaded file).
+pub const INPUT_FILE_BIG: u32 = 0xfa4f0bb5
+
+/// `documentAttributeFilename#b0bf4f7b`.
+pub const DOCUMENT_ATTRIBUTE_FILENAME: u32 = 0xb0bf4f7b
+
+/// `boolTrue#997275b5`.
+pub const BOOL_TRUE: u32 = 0x997275b5
+
+/// `boolFalse#bc799737`.
+pub const BOOL_FALSE: u32 = 0xbc799737
+
+/// Input peer variants the request builders can address.
+@derive(Copy, Eq)
+pub enum InputPeer {
+    Empty
+    Own
+    Chat { chat_id: i64 }
+    User { user_id: i64, access_hash: i64 }
+    Channel { channel_id: i64, access_hash: i64 }
+}
+
+/// An `InputChannel` reference.
+@derive(Copy, Eq)
+pub struct InputChannel {
+    pub channel_id: i64
+    pub access_hash: i64
+}
+
+/// An uploaded file reference used inside `inputMediaUploadedDocument`.
+pub enum InputFile {
+    Uploaded { id: i64, parts: i32, name: str, md5_checksum: str }
+    Big { id: i64, parts: i32, name: str }
+}
+
+/// Settings for `auth.sendCode`.
+@derive(Copy, Eq)
+pub struct CodeSettings {
+    pub allow_flashcall: bool
+    pub current_number: bool
+    pub allow_app_hash: bool
+    pub allow_missed_call: bool
+}
+
+/// `auth.sendCode` request.
+pub struct SendCodeRequest {
+    pub phone_number: str
+    pub api_id: i32
+    pub api_hash: str
+    pub settings: CodeSettings
+}
+
+/// `auth.signIn` request (email verification is not modelled).
+pub struct SignInRequest {
+    pub phone_number: str
+    pub phone_code_hash: str
+    pub phone_code: Option<str>
+}
+
+/// `auth.checkPassword` request carrying the SRP proof values.
+pub struct CheckPasswordRequest {
+    pub srp_id: i64
+    pub srp_a: Vec<u8>
+    pub srp_m1: Vec<u8>
+}
+
+/// `upload.saveFilePart` request.
+pub struct SaveFilePartRequest {
+    pub file_id: i64
+    pub file_part: i32
+    pub bytes: Vec<u8>
+}
+
+/// `upload.saveBigFilePart` request.
+pub struct SaveBigFilePartRequest {
+    pub file_id: i64
+    pub file_part: i32
+    pub file_total_parts: i32
+    pub bytes: Vec<u8>
+}
+
+/// `messages.sendMedia` request carrying an uploaded document.
+pub struct SendMediaRequest {
+    pub peer: InputPeer
+    pub file: InputFile
+    pub mime_type: str
+    pub file_name: str
+    pub message: str
+    pub random_id: i64
+    pub silent: bool
+    pub background: bool
+    pub clear_draft: bool
+    pub noforwards: bool
+    pub force_file: bool
+}
+
+/// `messages.getHistory` request.
+@derive(Copy)
+pub struct GetHistoryRequest {
+    pub peer: InputPeer
+    pub offset_id: i32
+    pub offset_date: i32
+    pub add_offset: i32
+    pub limit: i32
+    pub max_id: i32
+    pub min_id: i32
+    pub hash: i64
+}
+
+/// `channels.getMessages` request.
+pub struct GetChannelMessagesRequest {
+    pub channel: InputChannel
+    pub ids: Vec<i32>
+}
+
+/// Channel difference request (`updates.getChannelDifference`).
+@derive(Copy)
+pub struct GetChannelDifferenceRequest {
+    pub force: bool
+    pub channel: InputChannel
+    pub pts: i32
+    pub limit: i32
+}
+
+/// `channels.joinChannel` request.
+@derive(Copy)
+pub struct JoinChannelRequest {
+    pub channel: InputChannel
+}
+
+priv fn read_constructor(mut r: TlReader, expected: u32) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != expected {
+        fail tdrive.core.Error.Protocol("unexpected TL constructor id")
+    }
+}
+
+priv fn write_input_peer(mut out: std.bytes.Bytes, peer: InputPeer) {
+    match peer {
+        .Empty => write_u32(mut out, 0x7f3b18ea)
+        .Own => write_u32(mut out, 0x7da07ec9)
+        .Chat { chat_id } => {
+            write_u32(mut out, 0x35a95cb9)
+            write_i64(mut out, chat_id)
+        }
+        .User { user_id, access_hash } => {
+            write_u32(mut out, 0xdde8a54c)
+            write_i64(mut out, user_id)
+            write_i64(mut out, access_hash)
+        }
+        .Channel { channel_id, access_hash } => {
+            write_u32(mut out, 0x27bcbbfc)
+            write_i64(mut out, channel_id)
+            write_i64(mut out, access_hash)
+        }
+    }
+}
+
+priv fn read_input_peer(mut r: TlReader) -> InputPeer fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        0x7f3b18ea => .Empty
+        0x7da07ec9 => .Own
+        0x35a95cb9 => .Chat { chat_id: r.read_i64()? }
+        0xdde8a54c => .User { user_id: r.read_i64()?, access_hash: r.read_i64()? }
+        0x27bcbbfc => .Channel { channel_id: r.read_i64()?, access_hash: r.read_i64()? }
+        _ => fail tdrive.core.Error.Protocol("unsupported InputPeer constructor")
+    }
+}
+
+priv fn write_input_channel(mut out: std.bytes.Bytes, channel: InputChannel) {
+    write_u32(mut out, INPUT_CHANNEL)
+    write_i64(mut out, channel.channel_id)
+    write_i64(mut out, channel.access_hash)
+}
+
+priv fn read_input_channel(mut r: TlReader) -> InputChannel fails { tdrive.core.Error } {
+    read_constructor(mut r, INPUT_CHANNEL)?
+    InputChannel { channel_id: r.read_i64()?, access_hash: r.read_i64()? }
+}
+
+/// Encodes a `codeSettings` object for `auth.sendCode`.
+pub fn encode_code_settings(settings: CodeSettings) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, CODE_SETTINGS)
+    let flags: u32 = 0
+    if settings.allow_flashcall { flags |= 1 << 0 }
+    if settings.current_number { flags |= 1 << 1 }
+    if settings.allow_app_hash { flags |= 1 << 4 }
+    if settings.allow_missed_call { flags |= 1 << 5 }
+    write_u32(mut out, flags)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `auth.sendCode`.
+pub fn encode_send_code(req: SendCodeRequest) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, AUTH_SEND_CODE)
+    write_tl_string(mut out, req.phone_number)?
+    write_i32(mut out, req.api_id)
+    write_tl_string(mut out, req.api_hash)?
+    out.push_bytes(encode_code_settings(req.settings))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `auth.sendCode`.
+pub fn decode_send_code(data: [u8]) -> SendCodeRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, AUTH_SEND_CODE)?
+    let phone_number = r.read_string()?
+    let api_id = r.read_i32()?
+    let api_hash = r.read_string()?
+    read_constructor(mut r, CODE_SETTINGS)?
+    let flags = r.read_u32()?
+    if (flags & 0xffffffce) != 0 {
+        fail tdrive.core.Error.Protocol("codeSettings uses unsupported flags")
+    }
+    let settings = CodeSettings {
+        allow_flashcall: (flags & 1) != 0,
+        current_number: (flags & 2) != 0,
+        allow_app_hash: (flags & 16) != 0,
+        allow_missed_call: (flags & 32) != 0,
+    }
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("auth.sendCode has trailing bytes")
+    }
+    SendCodeRequest { phone_number: phone_number, api_id: api_id, api_hash: api_hash, settings: settings }
+}
+
+/// Encodes `auth.signIn`.
+pub fn encode_sign_in(req: SignInRequest) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, AUTH_SIGN_IN)
+    let flags: u32 = 0
+    if req.phone_code is .Some(_) { flags |= 1 }
+    write_u32(mut out, flags)
+    write_tl_string(mut out, req.phone_number)?
+    write_tl_string(mut out, req.phone_code_hash)?
+    if req.phone_code is .Some(code) {
+        write_tl_string(mut out, code)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `auth.signIn`.
+pub fn decode_sign_in(data: [u8]) -> SignInRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, AUTH_SIGN_IN)?
+    let flags = r.read_u32()?
+    if (flags & 0xfffffffe) != 0 {
+        fail tdrive.core.Error.Protocol("auth.signIn uses unsupported flags")
+    }
+    let phone_number = r.read_string()?
+    let phone_code_hash = r.read_string()?
+    let phone_code: Option<str> = .None
+    if (flags & 1) != 0 {
+        phone_code = .Some(r.read_string()?)
+    }
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("auth.signIn has trailing bytes")
+    }
+    SignInRequest { phone_number: phone_number, phone_code_hash: phone_code_hash, phone_code: phone_code }
+}
+
+/// Encodes `auth.checkPassword`.
+pub fn encode_check_password(req: CheckPasswordRequest) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, AUTH_CHECK_PASSWORD)
+    write_u32(mut out, INPUT_CHECK_PASSWORD_SRP)
+    write_i64(mut out, req.srp_id)
+    write_tl_bytes(mut out, req.srp_a.view_of())?
+    write_tl_bytes(mut out, req.srp_m1.view_of())?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `auth.checkPassword`.
+pub fn decode_check_password(data: [u8]) -> CheckPasswordRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, AUTH_CHECK_PASSWORD)?
+    read_constructor(mut r, INPUT_CHECK_PASSWORD_SRP)?
+    let srp_id = r.read_i64()?
+    let srp_a = r.read_bytes()?
+    let srp_m1 = r.read_bytes()?
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("auth.checkPassword has trailing bytes")
+    }
+    CheckPasswordRequest { srp_id: srp_id, srp_a: srp_a, srp_m1: srp_m1 }
+}
+
+/// Encodes `upload.saveFilePart`.
+pub fn encode_save_file_part(req: SaveFilePartRequest) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, UPLOAD_SAVE_FILE_PART)
+    write_i64(mut out, req.file_id)
+    write_i32(mut out, req.file_part)
+    write_tl_bytes(mut out, req.bytes.view_of())?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `upload.saveFilePart`.
+pub fn decode_save_file_part(data: [u8]) -> SaveFilePartRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, UPLOAD_SAVE_FILE_PART)?
+    let file_id = r.read_i64()?
+    let file_part = r.read_i32()?
+    let bytes = r.read_bytes()?
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("upload.saveFilePart has trailing bytes")
+    }
+    SaveFilePartRequest { file_id: file_id, file_part: file_part, bytes: bytes }
+}
+
+/// Encodes `upload.saveBigFilePart`.
+pub fn encode_save_big_file_part(req: SaveBigFilePartRequest) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, UPLOAD_SAVE_BIG_FILE_PART)
+    write_i64(mut out, req.file_id)
+    write_i32(mut out, req.file_part)
+    write_i32(mut out, req.file_total_parts)
+    write_tl_bytes(mut out, req.bytes.view_of())?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `upload.saveBigFilePart`.
+pub fn decode_save_big_file_part(data: [u8]) -> SaveBigFilePartRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, UPLOAD_SAVE_BIG_FILE_PART)?
+    let file_id = r.read_i64()?
+    let file_part = r.read_i32()?
+    let file_total_parts = r.read_i32()?
+    let bytes = r.read_bytes()?
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("upload.saveBigFilePart has trailing bytes")
+    }
+    SaveBigFilePartRequest {
+        file_id: file_id,
+        file_part: file_part,
+        file_total_parts: file_total_parts,
+        bytes: bytes,
+    }
+}
+
+priv fn write_input_file(mut out: std.bytes.Bytes, file: InputFile) fails { tdrive.core.Error } {
+    match file {
+        .Uploaded { id, parts, name, md5_checksum } => {
+            write_u32(mut out, INPUT_FILE_UPLOADED)
+            write_i64(mut out, id)
+            write_i32(mut out, parts)
+            write_tl_string(mut out, name)?
+            write_tl_string(mut out, md5_checksum)?
+        }
+        .Big { id, parts, name } => {
+            write_u32(mut out, INPUT_FILE_BIG)
+            write_i64(mut out, id)
+            write_i32(mut out, parts)
+            write_tl_string(mut out, name)?
+        }
+    }
+}
+
+priv fn read_input_file(mut r: TlReader) -> InputFile fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == INPUT_FILE_UPLOADED {
+        InputFile.Uploaded {
+            id: r.read_i64()?,
+            parts: r.read_i32()?,
+            name: r.read_string()?,
+            md5_checksum: r.read_string()?,
+        }
+    } else if id == INPUT_FILE_BIG {
+        InputFile.Big { id: r.read_i64()?, parts: r.read_i32()?, name: r.read_string()? }
+    } else {
+        fail tdrive.core.Error.Protocol("unsupported InputFile constructor")
+    }
+}
+
+/// Encodes `messages.sendMedia` for an uploaded document.
+pub fn encode_send_media(req: SendMediaRequest) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, MESSAGES_SEND_MEDIA)
+    let flags: u32 = 0
+    if req.silent { flags |= 1 << 5 }
+    if req.background { flags |= 1 << 6 }
+    if req.clear_draft { flags |= 1 << 7 }
+    if req.noforwards { flags |= 1 << 14 }
+    write_u32(mut out, flags)
+    write_input_peer(mut out, req.peer)
+    write_u32(mut out, INPUT_MEDIA_UPLOADED_DOCUMENT)
+    let media_flags: u32 = 0
+    if req.force_file { media_flags |= 1 << 4 }
+    write_u32(mut out, media_flags)
+    write_input_file(mut out, req.file)?
+    write_tl_string(mut out, req.mime_type)?
+    write_vector_header(mut out, 1)
+    write_u32(mut out, DOCUMENT_ATTRIBUTE_FILENAME)
+    write_tl_string(mut out, req.file_name)?
+    write_tl_string(mut out, req.message)?
+    write_i64(mut out, req.random_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `messages.sendMedia` produced by `encode_send_media`.
+pub fn decode_send_media(data: [u8]) -> SendMediaRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, MESSAGES_SEND_MEDIA)?
+    let flags = r.read_u32()?
+    if (flags & 0xffffbf1f) != 0 {
+        fail tdrive.core.Error.Protocol("messages.sendMedia uses unsupported flags")
+    }
+    let peer = read_input_peer(mut r)?
+    read_constructor(mut r, INPUT_MEDIA_UPLOADED_DOCUMENT)?
+    let media_flags = r.read_u32()?
+    if (media_flags & 0xffffffef) != 0 {
+        fail tdrive.core.Error.Protocol("inputMediaUploadedDocument uses unsupported flags")
+    }
+    let file = read_input_file(mut r)?
+    let mime_type = r.read_string()?
+    let attr_count = r.read_vector_len()?
+    if attr_count != 1 {
+        fail tdrive.core.Error.Protocol("only a filename document attribute is supported")
+    }
+    read_constructor(mut r, DOCUMENT_ATTRIBUTE_FILENAME)?
+    let file_name = r.read_string()?
+    let message = r.read_string()?
+    let random_id = r.read_i64()?
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("messages.sendMedia has trailing bytes")
+    }
+    SendMediaRequest {
+        peer: peer,
+        file: file,
+        mime_type: mime_type,
+        file_name: file_name,
+        message: message,
+        random_id: random_id,
+        silent: (flags & 32) != 0,
+        background: (flags & 64) != 0,
+        clear_draft: (flags & 128) != 0,
+        noforwards: (flags & 16384) != 0,
+        force_file: (media_flags & 16) != 0,
+    }
+}
+
+/// Encodes `messages.getHistory`.
+pub fn encode_get_history(req: GetHistoryRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, MESSAGES_GET_HISTORY)
+    write_input_peer(mut out, req.peer)
+    write_i32(mut out, req.offset_id)
+    write_i32(mut out, req.offset_date)
+    write_i32(mut out, req.add_offset)
+    write_i32(mut out, req.limit)
+    write_i32(mut out, req.max_id)
+    write_i32(mut out, req.min_id)
+    write_i64(mut out, req.hash)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `messages.getHistory`.
+pub fn decode_get_history(data: [u8]) -> GetHistoryRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, MESSAGES_GET_HISTORY)?
+    let peer = read_input_peer(mut r)?
+    let offset_id = r.read_i32()?
+    let offset_date = r.read_i32()?
+    let add_offset = r.read_i32()?
+    let limit = r.read_i32()?
+    let max_id = r.read_i32()?
+    let min_id = r.read_i32()?
+    let hash = r.read_i64()?
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("messages.getHistory has trailing bytes")
+    }
+    GetHistoryRequest {
+        peer: peer,
+        offset_id: offset_id,
+        offset_date: offset_date,
+        add_offset: add_offset,
+        limit: limit,
+        max_id: max_id,
+        min_id: min_id,
+        hash: hash,
+    }
+}
+
+/// Encodes `channels.getMessages`.
+pub fn encode_channel_messages(req: GetChannelMessagesRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, CHANNELS_GET_MESSAGES)
+    write_input_channel(mut out, req.channel)
+    write_vector_header(mut out, req.ids.len().to_u32())
+    for id in req.ids {
+        write_u32(mut out, INPUT_MESSAGE_ID)
+        write_i32(mut out, id)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `channels.getMessages`.
+pub fn decode_channel_messages(data: [u8]) -> GetChannelMessagesRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, CHANNELS_GET_MESSAGES)?
+    let channel = read_input_channel(mut r)?
+    let count = r.read_vector_len()?
+    let ids: Vec<i32> = []
+    let i: u64 = 0
+    while i < count {
+        read_constructor(mut r, INPUT_MESSAGE_ID)?
+        ids.push(r.read_i32()?)
+        i += 1
+    }
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("channels.getMessages has trailing bytes")
+    }
+    GetChannelMessagesRequest { channel: channel, ids: ids }
+}
+
+/// Encodes the channel difference query.
+pub fn encode_get_difference(req: GetChannelDifferenceRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, CHANNELS_GET_DIFFERENCE)
+    let flags: u32 = 0
+    if req.force { flags = 1 }
+    write_u32(mut out, flags)
+    write_input_channel(mut out, req.channel)
+    write_u32(mut out, CHANNEL_MESSAGES_FILTER_EMPTY)
+    write_i32(mut out, req.pts)
+    write_i32(mut out, req.limit)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses the channel difference query.
+pub fn decode_get_difference(data: [u8]) -> GetChannelDifferenceRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, CHANNELS_GET_DIFFERENCE)?
+    let flags = r.read_u32()?
+    if (flags & 0xfffffffe) != 0 {
+        fail tdrive.core.Error.Protocol("getChannelDifference uses unsupported flags")
+    }
+    let channel = read_input_channel(mut r)?
+    read_constructor(mut r, CHANNEL_MESSAGES_FILTER_EMPTY)?
+    let pts = r.read_i32()?
+    let limit = r.read_i32()?
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("getChannelDifference has trailing bytes")
+    }
+    GetChannelDifferenceRequest { force: (flags & 1) != 0, channel: channel, pts: pts, limit: limit }
+}
+
+/// Encodes `channels.joinChannel`.
+pub fn encode_join_channel(req: JoinChannelRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, CHANNELS_JOIN_CHANNEL)
+    write_input_channel(mut out, req.channel)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `channels.joinChannel`.
+pub fn decode_join_channel(data: [u8]) -> JoinChannelRequest fails { tdrive.core.Error } {
+    let r = TlReader.new(data)
+    read_constructor(mut r, CHANNELS_JOIN_CHANNEL)?
+    let channel = read_input_channel(mut r)?
+    if r.remaining() != 0 {
+        fail tdrive.core.Error.Protocol("channels.joinChannel has trailing bytes")
+    }
+    JoinChannelRequest { channel: channel }
+}
+
+/// Interprets a `Bool` response (`boolTrue`/`boolFalse`).
+pub fn parse_bool_result(data: [u8]) -> Option<bool> {
+    if data.len() != 4 {
+        return .None
+    }
+    let r = TlReader.new(data)
+    let id = r.read_u32() ?? 0
+    if id == BOOL_TRUE {
+        .Some(true)
+    } else if id == BOOL_FALSE {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+test "constructor ids are stable hex values" {
+    assert AUTH_SEND_CODE == 0xa677244f
+    assert AUTH_SIGN_IN == 0x8d52a951
+    assert AUTH_CHECK_PASSWORD == 0xd18b4d16
+    assert UPLOAD_SAVE_FILE_PART == 0xb304a621
+    assert UPLOAD_SAVE_BIG_FILE_PART == 0xde7b673d
+    assert MESSAGES_SEND_MEDIA == 0x0330e77f
+    assert MESSAGES_GET_HISTORY == 0x4423e6c5
+    assert CHANNELS_GET_MESSAGES == 0xad8c9a23
+    assert CHANNELS_GET_DIFFERENCE == 0x03173d78
+    assert CHANNELS_JOIN_CHANNEL == 0x24b524c5
+}
+
+test "auth.sendCode round-trips with code settings flags" {
+    let req = SendCodeRequest {
+        phone_number: "+15550100",
+        api_id: 12345,
+        api_hash: "secret-hash",
+        settings: CodeSettings {
+            allow_flashcall: true,
+            current_number: false,
+            allow_app_hash: true,
+            allow_missed_call: false,
+        },
+    }
+    let raw = encode_send_code(req)?
+    let r = TlReader.new(raw.view_of())
+    assert r.read_u32()? == AUTH_SEND_CODE
+    let back = decode_send_code(raw.view_of())?
+    assert back.phone_number == "+15550100"
+    assert back.api_id == 12345
+    assert back.api_hash == "secret-hash"
+    assert back.settings.allow_flashcall
+    assert !back.settings.current_number
+    assert back.settings.allow_app_hash
+    assert !back.settings.allow_missed_call
+}
+
+test "auth.signIn sets the phone_code flag only when present" {
+    let with_code = SignInRequest {
+        phone_number: "+15550101",
+        phone_code_hash: "hash-a",
+        phone_code: .Some("12345"),
+    }
+    let raw = encode_sign_in(with_code)?
+    let r = TlReader.new(raw.view_of())
+    assert r.read_u32()? == AUTH_SIGN_IN
+    assert (r.read_u32()? & 1) == 1
+    let back = decode_sign_in(raw.view_of())?
+    assert back.phone_code is .Some("12345")
+    let no_code = SignInRequest {
+        phone_number: "+15550101",
+        phone_code_hash: "hash-a",
+        phone_code: .None,
+    }
+    let raw2 = encode_sign_in(no_code)?
+    let r2 = TlReader.new(raw2.view_of())
+    assert r2.read_u32()? == AUTH_SIGN_IN
+    assert r2.read_u32()? == 0
+    let back2 = decode_sign_in(raw2.view_of())?
+    assert back2.phone_code is .None
+}
+
+test "auth.checkPassword round-trips SRP values" {
+    let srp_a: Vec<u8> = [1, 2, 3, 4]
+    let srp_m1: Vec<u8> = [9, 8, 7, 6, 5]
+    let req = CheckPasswordRequest { srp_id: 77, srp_a: srp_a, srp_m1: srp_m1 }
+    let raw = encode_check_password(req)?
+    let back = decode_check_password(raw.view_of())?
+    assert back.srp_id == 77
+    assert back.srp_a.len() == 4 && back.srp_a[2] == 3
+    assert back.srp_m1.len() == 5 && back.srp_m1[0] == 9
+}
+
+test "upload part constructors round-trip" {
+    let data: Vec<u8> = []
+    let i: u64 = 0
+    while i < 300 {
+        data.push((i % 256).to_u8())
+        i += 1
+    }
+    let small = SaveFilePartRequest { file_id: 99, file_part: 2, bytes: data.clone() }
+    let raw = encode_save_file_part(small)?
+    let back = decode_save_file_part(raw.view_of())?
+    assert back.file_id == 99 && back.file_part == 2
+    assert back.bytes.len() == 300 && back.bytes[299] == data[299]
+    let big = SaveBigFilePartRequest { file_id: 100, file_part: 0, file_total_parts: 8, bytes: data }
+    let raw_big = encode_save_big_file_part(big)?
+    let back_big = decode_save_big_file_part(raw_big.view_of())?
+    assert back_big.file_id == 100
+    assert back_big.file_total_parts == 8
+    assert back_big.bytes.len() == 300
+    let bool_true: [u8; 4] = [0xb5, 0x75, 0x72, 0x99]
+    let bool_false: [u8; 4] = [0x37, 0x97, 0x79, 0xbc]
+    assert parse_bool_result(bool_true) is .Some(true)
+    assert parse_bool_result(bool_false) is .Some(false)
+    assert parse_bool_result(b"\x00\x00\x00\x00") is .None
+}
+
+test "messages.getHistory round-trips every paging field" {
+    let req = GetHistoryRequest {
+        peer: .Channel { channel_id: 500, access_hash: 0x777 },
+        offset_id: 1000,
+        offset_date: 1_700_000_000,
+        add_offset: -1,
+        limit: 50,
+        max_id: 2000,
+        min_id: 10,
+        hash: 1234567890123,
+    }
+    let raw = encode_get_history(req)
+    let back = decode_get_history(raw.view_of())?
+    assert back.peer is .Channel { .. }
+    assert match back.peer {
+        .Channel { channel_id, access_hash } => channel_id == 500 && access_hash == 0x777
+        _ => false
+    }
+    assert back.offset_id == 1000
+    assert back.offset_date == 1_700_000_000
+    assert back.add_offset == -1
+    assert back.limit == 50
+    assert back.max_id == 2000
+    assert back.min_id == 10
+    assert back.hash == 1234567890123
+}
+
+test "channel message ids encode as inputMessageID vector" {
+    let ids: Vec<i32> = [7, 8, 9]
+    let req = GetChannelMessagesRequest {
+        channel: InputChannel { channel_id: 42, access_hash: 43 },
+        ids: ids,
+    }
+    let raw = encode_channel_messages(req)
+    let back = decode_channel_messages(raw.view_of())?
+    assert back.channel.channel_id == 42
+    assert back.ids.len() == 3
+    assert back.ids[0] == 7 && back.ids[2] == 9
+}
+
+test "channel difference and join encode the flags correctly" {
+    let diff = GetChannelDifferenceRequest {
+        force: true,
+        channel: InputChannel { channel_id: 11, access_hash: 12 },
+        pts: 5000,
+        limit: 100,
+    }
+    let raw = encode_get_difference(diff)
+    let r = TlReader.new(raw.view_of())
+    assert r.read_u32()? == CHANNELS_GET_DIFFERENCE
+    assert r.read_u32()? == 1
+    let back = decode_get_difference(raw.view_of())?
+    assert back.force
+    assert back.pts == 5000
+    assert back.limit == 100
+    let join = JoinChannelRequest { channel: InputChannel { channel_id: 11, access_hash: 12 } }
+    let raw_join = encode_join_channel(join)
+    let join_back = decode_join_channel(raw_join.view_of())?
+    assert join_back.channel.channel_id == 11
+    assert join_back.channel.access_hash == 12
+    let wrong = try { let _ = decode_join_channel(raw.view_of())?; false } catch { _ => true }
+    assert wrong
+}
+
+test "messages.sendMedia encodes flags, file and document attribute" {
+    let req = SendMediaRequest {
+        peer: .Channel { channel_id: 7, access_hash: 8 },
+        file: InputFile.Uploaded { id: 55, parts: 3, name: "a.bin", md5_checksum: "deadbeef" },
+        mime_type: "application/octet-stream",
+        file_name: "a.bin",
+        message: "caption",
+        random_id: 999,
+        silent: true,
+        background: false,
+        clear_draft: true,
+        noforwards: true,
+        force_file: true,
+    }
+    let raw = encode_send_media(req)?
+    let r = TlReader.new(raw.view_of())
+    assert r.read_u32()? == MESSAGES_SEND_MEDIA
+    let flags = r.read_u32()?
+    assert (flags & 32) != 0 && (flags & 64) == 0
+    assert (flags & 128) != 0 && (flags & 16384) != 0
+    let back = decode_send_media(raw.view_of())?
+    assert back.force_file
+    assert back.silent && back.clear_draft && back.noforwards
+    assert !back.background
+    assert back.mime_type == "application/octet-stream"
+    assert back.file_name == "a.bin"
+    assert back.message == "caption"
+    assert back.random_id == 999
+    assert match back.file {
+        .Uploaded { id, parts, name, md5_checksum } => id == 55 && parts == 3 && name == "a.bin" && md5_checksum == "deadbeef"
+        _ => false
+    }
+}

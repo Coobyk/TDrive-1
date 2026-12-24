@@ -1,0 +1,140 @@
+//! Backup scope, encrypted upload policy and platform capability metadata.
+//!
+//! The app resolves the authenticated account and My Drive before backup runs.
+//! The ledger and every upload handoff stay bound to that scope, and photo
+//! backup always hands off encrypted originals.
+
+namespace tdrive.backup
+
+pub const MAX_SCAN_PAGE: u64 = 128
+pub const MAX_STAGED_BYTES: u64 = 4_294_967_296
+pub const MAX_STAGED_RESOURCES: u64 = 2
+pub const MAX_WORKERS: u32 = 2
+pub const MIN_FREE_BYTES: u64 = 536_870_912
+
+@derive(Copy, Eq)
+pub struct BackupScope {
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+}
+
+pub fn BackupScope.valid(s: BackupScope) -> bool {
+    s.account_id != 0 && s.drive_id > 0
+}
+
+pub fn BackupScope.matches(a: BackupScope, b: BackupScope) -> bool {
+    a.account_id == b.account_id && a.drive_id == b.drive_id
+}
+
+pub struct UploadPolicy {
+    pub encrypt: bool = true
+    pub require_encryption: bool = true
+    pub destination_parent_id: str = ""
+    pub destination_folder: str = "Photo backup"
+    pub max_plaintext_bytes: u64 = tdrive.core.MAX_FILE_BYTES
+}
+
+pub fn UploadPolicy.validate(p: UploadPolicy) -> Result<(), tdrive.core.Error> {
+    if p.require_encryption && !p.encrypt {
+        return .Err(tdrive.core.Error.Forbidden("photo backup requires encrypted uploads"))
+    }
+    if p.max_plaintext_bytes == 0 || p.max_plaintext_bytes > tdrive.core.MAX_FILE_BYTES {
+        return .Err(tdrive.core.Error.InvalidInput("plaintext backup budget is out of range"))
+    }
+    if p.destination_folder.trim().is_empty() {
+        return .Err(tdrive.core.Error.InvalidInput("backup destination folder is required"))
+    }
+    .Ok(())
+}
+
+pub fn fits_backup_limit(size: u64, p: UploadPolicy) -> bool {
+    if size > p.max_plaintext_bytes {
+        return false
+    }
+    !tdrive.core.exceeds_file_limit(tdrive.core.encrypted_stored_size(size))
+}
+
+@derive(std.Json)
+pub struct PlatformLimits {
+    pub platform: str = "unknown"
+    pub supports_selected_folders: bool = false
+    pub supports_background_uploads: bool = false
+    pub supports_wifi_only: bool = false
+    pub supports_resumable_scan: bool = false
+    pub max_scan_page: u64 = MAX_SCAN_PAGE
+    pub max_staged_bytes: u64 = MAX_STAGED_BYTES
+    pub max_staged_resources: u64 = MAX_STAGED_RESOURCES
+    pub max_workers: u32 = MAX_WORKERS
+    pub min_free_bytes: u64 = MIN_FREE_BYTES
+    pub notes: str = ""
+}
+
+/// Conservative capability metadata for a platform. Nothing here promises
+/// headless scheduling or uploads after the application process stops.
+pub fn platform_limits(platform: str) -> PlatformLimits {
+    let p = std.text.lower(platform)
+    if p == "desktop" {
+        return PlatformLimits {
+            platform: "desktop".clone(),
+            supports_selected_folders: true,
+            supports_background_uploads: false,
+            supports_wifi_only: false,
+            supports_resumable_scan: false,
+            notes: "Scans run while TDrive is open; an interrupted desktop walk restarts and the ledger suppresses known versions."
+        }
+    }
+    if p == "android" {
+        return PlatformLimits {
+            platform: "android".clone(),
+            supports_selected_folders: true,
+            supports_background_uploads: false,
+            supports_wifi_only: true,
+            supports_resumable_scan: true,
+            notes: "Paged MediaStore scans survive restart; a granted foreground transfer may finish, but there is no headless scheduler."
+        }
+    }
+    if p == "ios" {
+        return PlatformLimits {
+            platform: "ios".clone(),
+            supports_selected_folders: true,
+            supports_background_uploads: false,
+            supports_wifi_only: false,
+            supports_resumable_scan: false,
+            notes: "Selected folders use security-scoped bookmarks; iterator tokens are process-local and restart at the folder root."
+        }
+    }
+    PlatformLimits {
+        platform: p,
+        notes: "Unknown platform: assume no optional backup capability."
+    }
+}
+
+test "backup scope and policy validation" {
+    let scope = BackupScope { account_id: 7, drive_id: 100 }
+    assert scope.valid()
+    assert scope.matches(BackupScope { account_id: 7, drive_id: 100 })
+    assert !scope.matches(BackupScope { account_id: 7, drive_id: 101 })
+    assert !BackupScope { account_id: 0, drive_id: 100 }.valid()
+    assert UploadPolicy {}.validate().is_ok()
+    assert UploadPolicy { encrypt: false }.validate().is_err()
+    assert UploadPolicy { require_encryption: false, encrypt: false }.validate().is_ok()
+    assert UploadPolicy { destination_folder: "  " }.validate().is_err()
+    assert fits_backup_limit(0, UploadPolicy {})
+    assert !fits_backup_limit(tdrive.core.MAX_FILE_BYTES, UploadPolicy {})
+}
+
+test "platform limits are conservative" {
+    let desktop = platform_limits("Desktop")
+    assert desktop.supports_selected_folders
+    assert !desktop.supports_background_uploads
+    let android = platform_limits("android")
+    assert android.supports_wifi_only
+    assert android.supports_resumable_scan
+    assert !android.supports_background_uploads
+    let ios = platform_limits("ios")
+    assert ios.supports_selected_folders
+    assert !ios.supports_resumable_scan
+    let unknown = platform_limits("plan9")
+    assert !unknown.supports_selected_folders
+    assert !unknown.supports_background_uploads
+}

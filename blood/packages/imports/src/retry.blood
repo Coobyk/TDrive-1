@@ -1,0 +1,295 @@
+//! Per-index import failure categories and the retry report.
+//!
+//! The report mirrors backend/services/file/import_retry.go: only failures
+//! whose category is retryable and whose original local source is still
+//! unchanged become reusable retry sources. Uncertain remote acceptance is
+//! never resent, and a Skip-policy sibling waits for the uncertain original
+//! to sync before it may be retried.
+
+namespace tdrive.imports
+
+@derive(Copy, Eq)
+pub enum FailureCategory {
+    NotSent
+    SourceUnavailable
+    SourceChanged
+    SourceMissing
+    TransientTransport
+    UncertainOutcome
+    ProjectionPending
+    Canceled
+    Permanent
+    NotSupported
+    NameConflict
+    NameUnconfirmed
+    EmptyFile
+    TooLarge
+}
+
+/// Stable failure code reported per batch input, matching the upload contract.
+pub fn failure_code(category: FailureCategory) -> str {
+    match category {
+        .NotSent => "not_sent"
+        .SourceUnavailable => "source_unavailable"
+        .SourceChanged => "source_changed"
+        .SourceMissing => "source_missing"
+        .TransientTransport => "temporary_failure"
+        .UncertainOutcome => "outcome_unknown"
+        .ProjectionPending => "projection_pending"
+        .Canceled => "canceled"
+        .Permanent => "upload_failed"
+        .NotSupported => "not_supported"
+        .NameConflict => "name_conflict"
+        .NameUnconfirmed => "name_unconfirmed"
+        .EmptyFile => "empty_file"
+        .TooLarge => "file_too_large"
+    }
+}
+
+pub fn failure_retryable(category: FailureCategory) -> bool {
+    match category {
+        .NotSent | .SourceUnavailable | .SourceMissing | .TransientTransport => true,
+        _ => false,
+    }
+}
+
+pub fn failure_uncertain(category: FailureCategory) -> bool {
+    match category {
+        .UncertainOutcome | .ProjectionPending => true,
+        _ => false,
+    }
+}
+
+pub fn failure_from_error(error: tdrive.core.Error) -> FailureCategory {
+    match error {
+        .NotFound => .SourceMissing,
+        .Conflict(_) => .NameConflict,
+        .TooLarge => .TooLarge,
+        .EmptyFile => .EmptyFile,
+        .Cancelled => .Canceled,
+        .Timeout => .TransientTransport,
+        .Unavailable(_) => .SourceUnavailable,
+        .Io(_) => .TransientTransport,
+        .Uncertain => .UncertainOutcome,
+        .NotSupported => .NotSupported,
+        .Forbidden(_) | .InvalidInput(_) | .Unauthorized | .WrongPassword | .Protocol(_) => .Permanent,
+    }
+}
+
+@derive(Eq)
+pub struct UploadFailure {
+    pub index: u64
+    pub category: FailureCategory
+    pub message: str = ""
+}
+
+@derive(Eq)
+pub struct RetrySource {
+    pub index: u64
+    pub source_ref: str
+    pub rel_path: str
+    pub parent_rel: str
+    pub size: u64
+    pub modified_at: u64 = 0
+    pub skip_existing: bool = false
+    pub temporary: bool = false
+}
+
+@derive(Eq)
+pub struct SourceSnapshot {
+    pub source_ref: str
+    pub exists: bool = true
+    pub size: u64 = 0
+    pub modified_at: u64 = 0
+}
+
+pub struct RetryReport {
+    pub sources: Vec<RetrySource> = []
+    pub retired_uncertain: u64 = 0
+    pub retired_changed: u64 = 0
+    pub retired_missing: u64 = 0
+    pub retired_unretryable: u64 = 0
+    pub waited_for_sync: u64 = 0
+}
+
+priv fn source_for(sources: [RetrySource], index: u64) -> Option<RetrySource> {
+    for source in sources {
+        if source.index == index {
+            return .Some(RetrySource {
+                index: source.index,
+                source_ref: source.source_ref.clone(),
+                rel_path: source.rel_path.clone(),
+                parent_rel: source.parent_rel.clone(),
+                size: source.size,
+                modified_at: source.modified_at,
+                skip_existing: source.skip_existing,
+                temporary: source.temporary,
+            })
+        }
+    }
+    .None
+}
+
+priv fn snapshot_for(snapshots: [SourceSnapshot], source_ref: str) -> Option<SourceSnapshot> {
+    for snap in snapshots {
+        if snap.source_ref == source_ref {
+            return .Some(SourceSnapshot {
+                source_ref: snap.source_ref.clone(),
+                exists: snap.exists,
+                size: snap.size,
+                modified_at: snap.modified_at,
+            })
+        }
+    }
+    .None
+}
+
+priv fn sibling_key(source: RetrySource) -> str {
+    let name = base_name_of_retry(source.rel_path)
+    "${source.parent_rel}/$name"
+}
+
+priv fn base_name_of_retry(rel_path: str) -> str {
+    let i = rel_path.len()
+    while i > 0 {
+        if rel_path.byte(i - 1) == '/' {
+            return rel_path[i..rel_path.len()].clone()
+        }
+        i -= 1
+    }
+    rel_path.clone()
+}
+
+/// Build the retry report from per-index failures and the current source
+/// snapshots. Only unchanged, retryable original sources are retained.
+pub fn retry_report(sources: [RetrySource], failures: [UploadFailure], current: [SourceSnapshot]) -> RetryReport {
+    let report = RetryReport {}
+    let uncertain_siblings = Set.new<str>()
+    for failure in failures {
+        if failure_uncertain(failure.category) {
+            let .Some(source) = source_for(sources, failure.index) else {
+                continue
+            }
+            uncertain_siblings.insert(sibling_key(source))
+        }
+    }
+    for failure in failures {
+        let .Some(source) = source_for(sources, failure.index) else {
+            continue
+        }
+        if failure_uncertain(failure.category) {
+            report.retired_uncertain += 1
+            continue
+        }
+        if !failure_retryable(failure.category) {
+            report.retired_unretryable += 1
+            continue
+        }
+        if source.temporary {
+            report.retired_unretryable += 1
+            continue
+        }
+        if source.skip_existing && uncertain_siblings.contains(sibling_key(source)) {
+            report.waited_for_sync += 1
+            continue
+        }
+        let .Some(snap) = snapshot_for(current, source.source_ref) else {
+            report.retired_missing += 1
+            continue
+        }
+        if !snap.exists {
+            report.retired_missing += 1
+            continue
+        }
+        if snap.size != source.size || snap.modified_at != source.modified_at {
+            report.retired_changed += 1
+            continue
+        }
+        report.sources.push(source)
+    }
+    report
+}
+
+test "retry report retains unchanged retryable sources only" {
+    let sources: Vec<RetrySource> = [
+        RetrySource { index: 0, source_ref: "/src/a.txt", rel_path: "Trip/a.txt", parent_rel: "", size: 5, modified_at: 7 },
+        RetrySource { index: 1, source_ref: "/src/b.txt", rel_path: "Trip/b.txt", parent_rel: "", size: 5, modified_at: 7 },
+        RetrySource { index: 2, source_ref: "/src/c.txt", rel_path: "Trip/c.txt", parent_rel: "", size: 5, modified_at: 7 },
+    ]
+    let failures: Vec<UploadFailure> = [
+        UploadFailure { index: 0, category: .TransientTransport },
+        UploadFailure { index: 1, category: .TransientTransport },
+        UploadFailure { index: 2, category: .TransientTransport },
+    ]
+    let snapshots: Vec<SourceSnapshot> = [
+        SourceSnapshot { source_ref: "/src/a.txt", exists: true, size: 5, modified_at: 7 },
+        SourceSnapshot { source_ref: "/src/b.txt", exists: true, size: 6, modified_at: 7 },
+        SourceSnapshot { source_ref: "/src/c.txt", exists: false, size: 5, modified_at: 7 },
+    ]
+    let report = retry_report(sources, failures, snapshots)
+    assert report.sources.len() == 1
+    assert report.sources[0].rel_path == "Trip/a.txt"
+    assert report.retired_changed == 1
+    assert report.retired_missing == 1
+}
+
+test "retry report never resends uncertain outcomes" {
+    let sources: Vec<RetrySource> = [
+        RetrySource { index: 0, source_ref: "/src/a.txt", rel_path: "Trip/a.txt", parent_rel: "", size: 5, modified_at: 7 },
+    ]
+    let failures: Vec<UploadFailure> = [UploadFailure { index: 0, category: .UncertainOutcome }]
+    let snapshots: Vec<SourceSnapshot> = [
+        SourceSnapshot { source_ref: "/src/a.txt", exists: true, size: 5, modified_at: 7 },
+    ]
+    let report = retry_report(sources, failures, snapshots)
+    assert report.sources.len() == 0
+    assert report.retired_uncertain == 1
+}
+
+test "retry report waits for an uncertain sibling before skip retry" {
+    let sources: Vec<RetrySource> = [
+        RetrySource { index: 0, source_ref: "/src/a.txt", rel_path: "Trip/a.txt", parent_rel: "", size: 5, modified_at: 7, skip_existing: true },
+        RetrySource { index: 1, source_ref: "/src/a.txt", rel_path: "Trip/a.txt", parent_rel: "", size: 5, modified_at: 7, skip_existing: true },
+    ]
+    let failures: Vec<UploadFailure> = [
+        UploadFailure { index: 0, category: .UncertainOutcome },
+        UploadFailure { index: 1, category: .TransientTransport },
+    ]
+    let snapshots: Vec<SourceSnapshot> = [
+        SourceSnapshot { source_ref: "/src/a.txt", exists: true, size: 5, modified_at: 7 },
+    ]
+    let report = retry_report(sources, failures, snapshots)
+    assert report.sources.len() == 0
+    assert report.retired_uncertain == 1
+    assert report.waited_for_sync == 1
+}
+
+test "temporary extracted sources are never retained" {
+    let sources: Vec<RetrySource> = [
+        RetrySource { index: 0, source_ref: "/tmp/arc/a.txt", rel_path: "bundle/a.txt", parent_rel: "", size: 5, modified_at: 7, temporary: true },
+    ]
+    let failures: Vec<UploadFailure> = [UploadFailure { index: 0, category: .TransientTransport }]
+    let snapshots: Vec<SourceSnapshot> = [
+        SourceSnapshot { source_ref: "/tmp/arc/a.txt", exists: true, size: 5, modified_at: 7 },
+    ]
+    let report = retry_report(sources, failures, snapshots)
+    assert report.sources.len() == 0
+    assert report.retired_unretryable == 1
+}
+
+test "failure categories map codes and retryability" {
+    assert failure_code(.NotSent) == "not_sent"
+    assert failure_code(.UncertainOutcome) == "outcome_unknown"
+    assert failure_code(.Canceled) == "canceled"
+    assert failure_code(.SourceMissing) == "source_missing"
+    assert failure_retryable(.TransientTransport)
+    assert failure_retryable(.SourceUnavailable)
+    assert failure_retryable(.SourceMissing)
+    assert !failure_retryable(.UncertainOutcome)
+    assert !failure_retryable(.NameConflict)
+    assert !failure_retryable(.Canceled)
+    assert failure_uncertain(.ProjectionPending)
+    assert failure_from_error(.NotFound) is .SourceMissing
+    assert failure_from_error(.TooLarge) is .TooLarge
+    assert failure_from_error(.Uncertain) is .UncertainOutcome
+}

@@ -1,0 +1,52 @@
+//! Stable Telegram random IDs derived from a durable operation id and step.
+//!
+//! The operation id (the upload uuid) is persisted before any send, so every
+//! retry of a part or the manifest reuses the same positive 63-bit id and
+//! Telegram deduplicates a send whose receipt was lost.
+
+namespace tdrive.uploads
+
+@overflow(wrap)
+priv fn hash_append(seed: u64, data: [u8]) -> u64 {
+    let h = seed
+    for byte in data {
+        h ^= byte.to_u64()
+        h *= 1_099_511_628_211
+    }
+    h
+}
+
+/// Stable positive 63-bit random id for one operation step.
+pub fn stable_random_id(operation_id: str, step: str) -> i64 {
+    let seed = hash_append(14_695_981_039_346_656_037, std.bytes.of_str(operation_id))
+    let mixed = hash_append(seed, std.bytes.of_str(step))
+    let id = (mixed & 0x7FFF_FFFF_FFFF_FFFF).to_i64()
+    if id == 0 {
+        1
+    } else {
+        id
+    }
+}
+
+pub fn body_random_id(operation_id: str) -> i64 {
+    stable_random_id(operation_id, "body")
+}
+
+pub fn part_random_id(operation_id: str, index: u32) -> i64 {
+    stable_random_id(operation_id, "part:$index")
+}
+
+pub fn manifest_random_id(operation_id: str) -> i64 {
+    stable_random_id(operation_id, "manifest")
+}
+
+test "random ids are stable and positive per operation step" {
+    let a = body_random_id("upload-1")
+    assert a > 0
+    assert body_random_id("upload-1") == a
+    assert manifest_random_id("upload-1") == manifest_random_id("upload-1")
+    assert part_random_id("upload-1", 0) == part_random_id("upload-1", 0)
+    assert part_random_id("upload-1", 0) != part_random_id("upload-1", 1)
+    assert body_random_id("upload-1") != manifest_random_id("upload-1")
+    assert body_random_id("upload-1") != body_random_id("upload-2")
+}

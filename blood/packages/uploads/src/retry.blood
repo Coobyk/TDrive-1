@@ -1,0 +1,201 @@
+//! Retry classification and backoff policy.
+//!
+//! Retry decisions are split by failure class so a caller can distinguish
+//! preflight and source errors from temporary transport failures, server
+//! flood waits, cancellation and uncertain remote acceptance.
+
+namespace tdrive.uploads
+
+@derive(Copy, Eq)
+pub enum FailureKind {
+    Preflight
+    SourceUnavailable
+    SourceChanged
+    TransientTransport
+    FloodWait
+    UncertainOutcome
+    ProjectionPending
+    Cancelled
+    Permanent
+    NotSupported
+    ResumableJob
+    NameConflict
+    NameUnconfirmed
+    EmptyFile
+    TooLarge
+}
+
+/// Stable failure code reported per batch input. Codes mirror the Go file
+/// service contract so callers branch on them instead of display text.
+pub fn failure_code(kind: FailureKind) -> str {
+    match kind {
+        .Preflight => "not_sent"
+        .SourceUnavailable => "source_unavailable"
+        .SourceChanged => "source_changed"
+        .TransientTransport => "temporary_failure"
+        .FloodWait => "temporary_failure"
+        .UncertainOutcome => "outcome_unknown"
+        .ProjectionPending => "projection_pending"
+        .Cancelled => "canceled"
+        .Permanent => "upload_failed"
+        .NotSupported => "not_supported"
+        .ResumableJob => "resumable_upload"
+        .NameConflict => "name_conflict"
+        .NameUnconfirmed => "name_unconfirmed"
+        .EmptyFile => "empty_file"
+        .TooLarge => "file_too_large"
+    }
+}
+
+/// Whether a fresh manual upload is safe after this failure. Accepted-but-
+/// unindexed files, unknown outcomes and durable resumable jobs stay closed.
+pub fn failure_retryable(kind: FailureKind) -> bool {
+    match kind {
+        .Preflight | .SourceUnavailable | .TransientTransport | .FloodWait => true
+        _ => false,
+    }
+}
+
+/// Whether the remote outcome is unknown and parts must be preserved until a
+/// later reconciliation resolves the manifest.
+pub fn failure_is_uncertain(kind: FailureKind) -> bool {
+    kind is .UncertainOutcome
+}
+
+@derive(Copy, Eq)
+pub struct RetryPolicy {
+    pub base_backoff_ms: u64 = 2000
+    pub max_backoff_ms: u64 = 30_000
+    pub max_transient_retries: u32 = 4
+    /// Zero means wait through every server-directed flood wait while the
+    /// transfer context is live, matching upload behaviour.
+    pub max_flood_waits: u32 = 0
+}
+
+pub fn default_retry_policy() -> RetryPolicy {
+    RetryPolicy {}
+}
+
+/// Bounded exponential backoff capped at `max_backoff_ms` (30 s by default).
+pub fn backoff_ms(policy: RetryPolicy, retry_index: u32) -> u64 {
+    if policy.base_backoff_ms == 0 {
+        return 0
+    }
+    let cap = policy.max_backoff_ms
+    if cap == 0 {
+        return policy.base_backoff_ms
+    }
+    let current = policy.base_backoff_ms
+    let step: u32 = 0
+    while step < retry_index {
+        if current >= cap || current > cap / 2 {
+            return cap
+        }
+        current = current * 2
+        step += 1
+    }
+    std.num.min(current, cap)
+}
+
+@derive(Copy, Eq)
+pub enum RetryAction {
+    RetryNow
+    WaitRetry(u64)
+    Stop
+    StopUncertain
+    StopCancelled
+}
+
+/// Decide what to do after one failed send attempt.
+///
+/// `idempotent` reflects whether the transport supports Telegram random-id
+/// deduplication: only then may an uncertain acceptance be retried.
+pub fn classify_retry(
+    policy: RetryPolicy,
+    kind: FailureKind,
+    retry_after_ms: u64,
+    transient_retries: u32,
+    flood_waits: u32,
+    idempotent: bool,
+) -> RetryAction {
+    match kind {
+        .FloodWait => {
+            if policy.max_flood_waits > 0 && flood_waits >= policy.max_flood_waits {
+                return .Stop
+            }
+            .WaitRetry(retry_after_ms)
+        }
+        .TransientTransport => {
+            if transient_retries >= policy.max_transient_retries {
+                return .Stop
+            }
+            .WaitRetry(backoff_ms(policy, transient_retries))
+        }
+        .UncertainOutcome => {
+            if !idempotent {
+                return .StopUncertain
+            }
+            if transient_retries >= policy.max_transient_retries {
+                return .StopUncertain
+            }
+            .WaitRetry(backoff_ms(policy, transient_retries))
+        }
+        .Cancelled => .StopCancelled,
+        _ => .Stop,
+    }
+}
+
+test "backoff doubles and caps at 30 seconds" {
+    let policy = default_retry_policy()
+    assert backoff_ms(policy, 0) == 2000
+    assert backoff_ms(policy, 1) == 4000
+    assert backoff_ms(policy, 2) == 8000
+    assert backoff_ms(policy, 3) == 16000
+    assert backoff_ms(policy, 4) == 30_000
+    assert backoff_ms(policy, 9) == 30_000
+    let tiny = RetryPolicy { base_backoff_ms: 1, max_backoff_ms: 30_000, max_transient_retries: 4, max_flood_waits: 0 }
+    assert backoff_ms(tiny, 0) == 1
+    assert backoff_ms(tiny, 20) == 30_000
+}
+
+test "transient failures retry with backoff until the budget ends" {
+    let policy = RetryPolicy { base_backoff_ms: 2000, max_backoff_ms: 30_000, max_transient_retries: 2, max_flood_waits: 0 }
+    assert classify_retry(policy, .TransientTransport, 0, 0, 0, true) is .WaitRetry(2000)
+    assert classify_retry(policy, .TransientTransport, 0, 1, 0, true) is .WaitRetry(4000)
+    assert classify_retry(policy, .TransientTransport, 0, 2, 0, true) is .Stop
+}
+
+test "flood waits follow the server-directed wait" {
+    let unlimited = default_retry_policy()
+    assert classify_retry(unlimited, .FloodWait, 45_000, 0, 0, true) is .WaitRetry(45_000)
+    assert classify_retry(unlimited, .FloodWait, 45_000, 0, 99, true) is .WaitRetry(45_000)
+    let bounded = RetryPolicy { base_backoff_ms: 2000, max_backoff_ms: 30_000, max_transient_retries: 4, max_flood_waits: 1 }
+    assert classify_retry(bounded, .FloodWait, 5000, 0, 0, true) is .WaitRetry(5000)
+    assert classify_retry(bounded, .FloodWait, 5000, 0, 1, true) is .Stop
+}
+
+test "uncertain acceptance retries only with idempotent sends" {
+    let policy = default_retry_policy()
+    assert classify_retry(policy, .UncertainOutcome, 0, 0, 0, true) is .WaitRetry(2000)
+    assert classify_retry(policy, .UncertainOutcome, 0, 0, 0, false) is .StopUncertain
+    assert classify_retry(policy, .UncertainOutcome, 0, 4, 0, true) is .StopUncertain
+    assert classify_retry(policy, .Cancelled, 0, 0, 0, true) is .StopCancelled
+    assert classify_retry(policy, .Permanent, 0, 0, 0, true) is .Stop
+    assert classify_retry(policy, .SourceChanged, 0, 0, 0, true) is .Stop
+}
+
+test "failure codes are distinct and retry eligibility is honest" {
+    assert failure_code(.Preflight) == "not_sent"
+    assert failure_code(.ProjectionPending) == "projection_pending"
+    assert failure_code(.UncertainOutcome) == "outcome_unknown"
+    assert failure_code(.ResumableJob) == "resumable_upload"
+    assert failure_code(.Cancelled) == "canceled"
+    assert failure_retryable(.Preflight)
+    assert failure_retryable(.TransientTransport)
+    assert failure_retryable(.SourceUnavailable)
+    assert !failure_retryable(.ProjectionPending)
+    assert !failure_retryable(.UncertainOutcome)
+    assert !failure_retryable(.ResumableJob)
+    assert !failure_retryable(.Cancelled)
+    assert failure_is_uncertain(.UncertainOutcome)
+}

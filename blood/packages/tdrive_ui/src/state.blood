@@ -1,0 +1,1211 @@
+//! Pure application state and reducer for the TDrive desktop shell.
+//!
+//! `update` mutates the state and returns `Effects`; it never performs I/O, so
+//! the shell can be tested without a window or a backend.
+
+namespace tdrive_ui.state
+
+@derive(Copy, Eq)
+pub enum Section {
+    MyDrive
+    Shared
+    Gallery
+    Media
+    Activity
+    Settings
+}
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Startup
+    SignIn
+    VaultUnlock
+    Main
+}
+
+@derive(Copy, Eq)
+pub enum SortKey {
+    Name
+    Size
+    Updated
+}
+
+@derive(Copy, Eq)
+pub enum ThemeMode {
+    Dark
+    Light
+}
+
+@derive(Copy, Eq)
+pub enum Modal {
+    None
+    NewFolder
+    Rename
+    DeleteConfirm
+    Preview
+    JoinDrive
+    Vault
+}
+
+@derive(Copy, Eq)
+pub enum KeyNav {
+    Up
+    Down
+    Open
+    Back
+    Forward
+    Parent
+    Search
+    Escape
+    Delete
+    NewFolder
+}
+
+@derive(Copy, Eq)
+pub enum ToastTone {
+    Info
+    Ok
+    Warn
+    Danger
+}
+
+pub struct Toast {
+    pub id: u64 = 0
+    pub tone: ToastTone = .Info
+    pub text: str = ""
+}
+
+pub struct Entry {
+    pub id: str = ""
+    pub name: str = ""
+    pub is_folder: bool = false
+    pub size: u64 = 0
+    pub updated: i64 = 0
+    pub encrypted: bool = false
+}
+
+pub struct Crumb {
+    pub label: str = ""
+    pub path: str = "/"
+}
+
+pub struct PathRef {
+    pub path: str = "/"
+    pub folder_id: str = ""
+}
+
+pub struct FolderLoad {
+    pub drive_id: i64 = 0
+    pub path: str = "/"
+}
+
+pub struct RenameRequest {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+pub struct DeleteRequest {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+pub struct Effects {
+    pub auth_start: bool = false
+    pub auth_code_submit: bool = false
+    pub vault_unlock: Option<str> = .None
+    pub load: Option<FolderLoad> = .None
+    pub search: Option<str> = .None
+    pub retry: Option<str> = .None
+    pub cancel: Option<str> = .None
+    pub begin_upload: bool = false
+    pub create_folder: Option<str> = .None
+    pub rename: Option<RenameRequest> = .None
+    pub delete: Option<DeleteRequest> = .None
+    pub join: Option<str> = .None
+    pub gallery_load: bool = false
+    pub preview: Option<str> = .None
+    pub save_prefs: bool = false
+    pub quit: bool = false
+}
+
+@derive(Eq)
+pub enum Msg {
+    SignIn
+    PhoneChanged(str)
+    CodeChanged(str)
+    AuthDone(bool)
+    VaultUnlock
+    VaultPasswordChanged(str)
+    VaultUnlocked(bool)
+    ChooseDrive(i64)
+    ChooseSection(Section)
+    OpenFolder(str)
+    GoBack
+    GoForward
+    GoParent
+    OpenCrumb(str)
+    Select(str)
+    SearchChanged(str)
+    SortBy(SortKey)
+    Refresh
+    ToggleActivity
+    ToggleTheme
+    OpenModal(Modal)
+    CloseModal
+    NewFolderNameChanged(str)
+    RenameNameChanged(str)
+    ConfirmNewFolder
+    ConfirmRename
+    ConfirmDelete
+    TransferRetry(str)
+    TransferCancel(str)
+    UploadFile
+    UploadPicked(str, u64)
+    Preview(str)
+    ClosePreview
+    GalleryNext
+    GalleryPrev
+    GalleryLoadMore
+    JoinLinkChanged(str)
+    ConfirmJoin
+    VaultDialogUnlock(str)
+    DismissToast(u64)
+    Key(KeyNav)
+    Tick
+}
+
+pub const GALLERY_PAGE_SIZE: u64 = 6
+
+pub struct State {
+    pub auth: tdrive.core.AuthState = .Unconfigured
+    pub auth_phone: str = ""
+    pub auth_code: str = ""
+    pub auth_error: str = ""
+    pub vault: tdrive.core.VaultStatus = tdrive.core.VaultStatus {}
+    pub vault_password: str = ""
+    pub vault_error: str = ""
+    pub vault_hint: str = ""
+    pub drives: Vec<tdrive.core.Drive> = []
+    pub active_drive: i64 = 0
+    pub section: Section = .MyDrive
+    pub path: str = "/"
+    pub folder_id: str = ""
+    pub back_stack: Vec<PathRef> = []
+    pub forward_stack: Vec<PathRef> = []
+    pub folders: Vec<tdrive.core.Folder> = []
+    pub files: Vec<tdrive.core.FileEntry> = []
+    pub selected: str = ""
+    pub search: str = ""
+    pub sort: SortKey = .Name
+    pub sort_desc: bool = false
+    pub loading: bool = false
+    pub error: str = ""
+    pub modal: Modal = .None
+    pub new_folder_name: str = ""
+    pub rename_name: str = ""
+    pub transfers: Vec<tdrive.core.TransferProgress> = []
+    pub uploads: Vec<tdrive.core.TransferProgress> = []
+    pub gallery: tdrive.core.GalleryPage = tdrive.core.GalleryPage {}
+    pub gallery_page: u64 = 0
+    pub join_link: str = ""
+    pub join_pending: bool = false
+    pub toasts: Vec<Toast> = []
+    pub next_toast_id: u64 = 1
+    pub theme: ThemeMode = .Dark
+    pub show_activity: bool = true
+    pub preview_id: str = ""
+    pub pending_upload_name: str = ""
+    pub pending_upload_size: u64 = 0
+}
+
+pub fn screen(s: State) -> Screen {
+    if s.auth is .SignedIn {
+        if s.vault.state is .Locked {
+            return .VaultUnlock
+        }
+        return .Main
+    }
+    if s.auth is .Unconfigured {
+        return .Startup
+    }
+    .SignIn
+}
+
+pub fn State.push_toast(mut s: State, tone: ToastTone, text: str) {
+    let id = s.next_toast_id
+    s.next_toast_id += 1
+    s.toasts.push(Toast { id: id, tone: tone, text: text.clone() })
+    if s.toasts.len() > 6 {
+        let overflow = s.toasts.len() - 6
+        s.toasts = s.toasts.slice(overflow, s.toasts.len())
+    }
+}
+
+pub fn State.dismiss_toast(mut s: State, id: u64) {
+    let kept: Vec<Toast> = []
+    for item in s.toasts {
+        if item.id != id {
+            kept.push(item.clone())
+        }
+    }
+    s.toasts = kept
+}
+
+pub fn join_path(base: str, name: str) -> str {
+    let clean = tdrive.core.normalize_path(base)
+    if clean == "/" {
+        "/$name"
+    } else {
+        "$clean/$name"
+    }
+}
+
+pub fn breadcrumb(path: str) -> Vec<Crumb> {
+    let out: Vec<Crumb> = []
+    out.push(Crumb { label: "My Drive", path: "/" })
+    let normalized = tdrive.core.normalize_path(path)
+    if normalized == "/" {
+        return out
+    }
+    let accumulated = ""
+    for part in normalized.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        accumulated = "$accumulated/$part"
+        out.push(Crumb { label: part.clone(), path: accumulated.clone() })
+    }
+    out
+}
+
+pub fn active_drive(s: State) -> Option<tdrive.core.Drive> {
+    for drive in s.drives {
+        if drive.id == s.active_drive {
+            return .Some(drive.clone())
+        }
+    }
+    .None
+}
+
+pub fn active_drive_title(s: State) -> str {
+    let drive = active_drive(s)
+    if drive is .Some(d) {
+        return d.title.clone()
+    }
+    "TDrive"
+}
+
+pub fn folder_id_at(s: State, path: str) -> str {
+    let name = tdrive.core.base_name(path)
+    if name.is_empty() {
+        return ""
+    }
+    for folder in s.folders {
+        if folder.drive_id == s.active_drive && folder.name == name {
+            return folder.id.clone()
+        }
+    }
+    ""
+}
+
+fn lower_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    std.text.lower(haystack).contains(needle)
+}
+
+fn entry_before(a: Entry, b: Entry, key: SortKey, desc: bool) -> bool {
+    let order: i64 = match key {
+        .Name => {
+            let left = std.text.lower(a.name)
+            let right = std.text.lower(b.name)
+            if left < right { -1 } else if left > right { 1 } else { 0 }
+        }
+        .Size => if a.size < b.size { -1 } else if a.size > b.size { 1 } else { 0 },
+        .Updated => if a.updated < b.updated { -1 } else if a.updated > b.updated { 1 } else { 0 },
+    }
+    if desc {
+        order > 0
+    } else {
+        order < 0
+    }
+}
+
+/// Entries in the current folder, filtered by the search box and sorted.
+pub fn visible_entries(s: State) -> Vec<Entry> {
+    let needle = std.text.lower(s.search.trim())
+    let entries: Vec<Entry> = []
+    for folder in s.folders {
+        if folder.tombstoned || folder.drive_id != s.active_drive || folder.parent_id != s.folder_id {
+            continue
+        }
+        if !lower_contains(folder.name, needle) {
+            continue
+        }
+        entries.push(Entry {
+            id: folder.id.clone(),
+            name: folder.name.clone(),
+            is_folder: true,
+            size: 0,
+            updated: 0,
+            encrypted: false,
+        })
+    }
+    for file in s.files {
+        if file.deleted_at != 0 || file.drive_id != s.active_drive || file.parent_id != s.folder_id {
+            continue
+        }
+        if !lower_contains(file.name, needle) {
+            continue
+        }
+        entries.push(Entry {
+            id: file.id.clone(),
+            name: file.name.clone(),
+            is_folder: false,
+            size: file.size,
+            updated: file.upload_time,
+            encrypted: file.encrypted,
+        })
+    }
+    let pass = 0
+    while pass < entries.len() {
+        let i: u64 = 0
+        while i + 1 < entries.len() {
+            if entry_before(entries[i + 1], entries[i], s.sort, s.sort_desc) {
+                let tmp = entries[i].clone()
+                entries[i] = entries[i + 1].clone()
+                entries[i + 1] = tmp
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    entries
+}
+
+pub fn selected_entry(s: State) -> Option<Entry> {
+    for entry in visible_entries(s) {
+        if entry.id == s.selected {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+pub fn State.select_index(mut s: State, index: u64) {
+    s.selected = ""
+    let entries = visible_entries(s)
+    if entries.len() == 0 {
+        return
+    }
+    let picked = if index < entries.len() { index } else { entries.len() - 1 }
+    s.selected = entries[picked].id.clone()
+}
+
+pub fn State.move_selection(mut s: State, delta: i64) {
+    let entries = visible_entries(s)
+    let count = entries.len().to_i64()
+    if count == 0 {
+        return
+    }
+    let current: i64 = 0
+    for entry in entries {
+        if entry.id == s.selected {
+            break
+        }
+        current += 1
+    }
+    let start = if current >= count { -1 } else { current }
+    let next = if start < 0 {
+        if delta > 0 { 0 } else { count - 1 }
+    } else {
+        std.num.clamp(start + delta, 0, count - 1)
+    }
+    s.selected = entries[next.to_u64()].id.clone()
+}
+
+pub fn State.go_to(mut s: State, path: str, folder_id: str) {
+    let next = tdrive.core.normalize_path(path)
+    if next != s.path {
+        s.back_stack.push(PathRef { path: s.path.clone(), folder_id: s.folder_id.clone() })
+        s.forward_stack.clear()
+    }
+    s.path = next
+    s.folder_id = folder_id.clone()
+    s.selected = ""
+    s.error = ""
+}
+
+pub fn State.open_folder(mut s: State, id: str) {
+    let target_name = ""
+    let target_id = ""
+    for folder in s.folders {
+        if folder.id == id {
+            target_name = folder.name.clone()
+            target_id = folder.id.clone()
+        }
+    }
+    if target_id.is_empty() {
+        return
+    }
+    let next = tdrive_ui.state.join_path(s.path, target_name)
+    s.go_to(next, target_id)
+    s.loading = true
+}
+
+pub fn State.go_back(mut s: State) {
+    if s.back_stack.is_empty() {
+        return
+    }
+    let previous = s.back_stack.pop() ?? PathRef {}
+    s.forward_stack.push(PathRef { path: s.path.clone(), folder_id: s.folder_id.clone() })
+    s.path = previous.path
+    s.folder_id = previous.folder_id
+    s.selected = ""
+}
+
+pub fn State.go_forward(mut s: State) {
+    if s.forward_stack.is_empty() {
+        return
+    }
+    let next = s.forward_stack.pop() ?? PathRef {}
+    s.back_stack.push(PathRef { path: s.path.clone(), folder_id: s.folder_id.clone() })
+    s.path = next.path
+    s.folder_id = next.folder_id
+    s.selected = ""
+}
+
+pub fn State.go_parent(mut s: State) {
+    if s.path == "/" {
+        return
+    }
+    let next = tdrive.core.parent_path(s.path)
+    let next_id = tdrive_ui.state.folder_id_at(s, next)
+    s.go_to(next, next_id)
+}
+
+pub fn State.open_selected(mut s: State) {
+    let entry = selected_entry(s)
+    if entry is .Some(e) {
+        if e.is_folder {
+            s.open_folder(e.id)
+        }
+    }
+}
+
+pub fn State.sort_by(mut s: State, key: SortKey) {
+    if s.sort == key {
+        s.sort_desc = !s.sort_desc
+    } else {
+        s.sort = key
+        s.sort_desc = false
+    }
+}
+
+pub fn transfer_ratio(t: tdrive.core.TransferProgress) -> f32 {
+    if t.bytes_total == 0 {
+        return 0.0
+    }
+    let raw = t.bytes_done.to_f64() / t.bytes_total.to_f64()
+    std.num.clamp(raw, 0.0, 1.0).to_f32()
+}
+
+pub fn format_bytes(n: u64) -> str {
+    if n < 1024 {
+        return "${n} B"
+    }
+    if n < 1_048_576 {
+        return "${n / 1024} KB"
+    }
+    if n < 1_073_741_824 {
+        return "${n / 1_048_576} MB"
+    }
+    "${n / 1_073_741_824} GB"
+}
+
+pub fn gallery_total_pages(s: State) -> u64 {
+    if s.gallery.items.len() == 0 {
+        return 1
+    }
+    (s.gallery.items.len() + tdrive_ui.state.GALLERY_PAGE_SIZE - 1) / tdrive_ui.state.GALLERY_PAGE_SIZE
+}
+
+pub fn gallery_page_items(s: State) -> Vec<tdrive.core.GalleryItem> {
+    let out: Vec<tdrive.core.GalleryItem> = []
+    let start = s.gallery_page * tdrive_ui.state.GALLERY_PAGE_SIZE
+    let i = start
+    while i < s.gallery.items.len() && i < start + tdrive_ui.state.GALLERY_PAGE_SIZE {
+        out.push(s.gallery.items[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn State.find_file(s: State, id: str) -> Option<tdrive.core.FileEntry> {
+    for file in s.files {
+        if file.id == id {
+            return .Some(file.clone())
+        }
+    }
+    .None
+}
+
+pub fn preview_name(s: State) -> str {
+    let file = s.find_file(s.preview_id)
+    if file is .Some(f) {
+        return f.name.clone()
+    }
+    let entry = selected_entry(s)
+    if entry is .Some(e) {
+        return e.name.clone()
+    }
+    ""
+}
+
+fn remove_selected(mut s: State) {
+    let id = s.selected.clone()
+    if id.is_empty() {
+        return
+    }
+    let kept_files: Vec<tdrive.core.FileEntry> = []
+    for file in s.files {
+        if file.id != id {
+            kept_files.push(file.clone())
+        }
+    }
+    s.files = kept_files
+    let kept_folders: Vec<tdrive.core.Folder> = []
+    for folder in s.folders {
+        if folder.id != id {
+            kept_folders.push(folder.clone())
+        }
+    }
+    s.folders = kept_folders
+    s.selected = ""
+}
+
+pub fn update(mut s: State, move msg: Msg) -> Effects {
+    let fx = Effects {}
+    match move msg {
+        Msg.SignIn => {
+            if s.auth_phone.trim().is_empty() {
+                s.auth_error = "Enter your phone number"
+                s.push_toast(.Danger, "Enter your phone number")
+            } else {
+                s.auth = .WaitingCode
+                s.auth_error = ""
+                fx.auth_start = true
+            }
+        }
+        Msg.PhoneChanged(text) => {
+            s.auth_phone = text
+        }
+        Msg.CodeChanged(text) => {
+            s.auth_code = text
+        }
+        Msg.AuthDone(ok) => {
+            if ok {
+                s.auth = .SignedIn
+                s.auth_error = ""
+                s.push_toast(.Ok, "Signed in")
+                fx.load = .Some(FolderLoad { drive_id: s.active_drive, path: s.path.clone() })
+            } else {
+                s.auth = .Failed
+                s.auth_error = "Authentication failed"
+                s.push_toast(.Danger, "Authentication failed")
+            }
+        }
+        Msg.VaultUnlock => {
+            let password = s.vault_password.clone()
+            if password.is_empty() {
+                s.vault_error = "Enter your vault password"
+                s.push_toast(.Warn, "Enter your vault password")
+            } else {
+                fx.vault_unlock = .Some(password)
+            }
+        }
+        Msg.VaultPasswordChanged(text) => {
+            s.vault_password = text
+        }
+        Msg.VaultUnlocked(ok) => {
+            if ok {
+                s.vault.state = .Unlocked
+                s.vault_password = ""
+                s.vault_error = ""
+                s.push_toast(.Ok, "Vault unlocked")
+            } else {
+                s.vault.state = .Locked
+                s.vault_error = "Wrong vault password"
+                s.push_toast(.Danger, "Wrong vault password")
+            }
+        }
+        Msg.VaultDialogUnlock(password) => {
+            if password.is_empty() {
+                s.vault_error = "Enter your vault password"
+            } else {
+                fx.vault_unlock = .Some(password)
+            }
+        }
+        Msg.ChooseDrive(id) => {
+            s.active_drive = id
+            s.section = .MyDrive
+            s.path = "/"
+            s.folder_id = ""
+            s.back_stack.clear()
+            s.forward_stack.clear()
+            s.selected = ""
+            s.loading = true
+            fx.load = .Some(FolderLoad { drive_id: id, path: "/" })
+        }
+        Msg.ChooseSection(section) => {
+            s.section = section
+            s.error = ""
+            if section is .Gallery && s.gallery.items.len() == 0 {
+                fx.gallery_load = true
+            }
+        }
+        Msg.OpenFolder(id) => {
+            s.open_folder(id)
+            if !s.loading {
+                s.push_toast(.Warn, "Folder not found")
+            }
+        }
+        Msg.GoBack => {
+            s.go_back()
+        }
+        Msg.GoForward => {
+            s.go_forward()
+        }
+        Msg.GoParent => {
+            s.go_parent()
+        }
+        Msg.OpenCrumb(path) => {
+            let target_id = tdrive_ui.state.folder_id_at(s, path)
+            s.go_to(path, target_id)
+        }
+        Msg.Select(id) => {
+            s.selected = id
+        }
+        Msg.SearchChanged(text) => {
+            s.search = text.clone()
+            s.gallery_page = 0
+            fx.search = .Some(text)
+        }
+        Msg.SortBy(key) => {
+            s.sort_by(key)
+        }
+        Msg.Refresh => {
+            s.loading = true
+            s.error = ""
+            fx.load = .Some(FolderLoad { drive_id: s.active_drive, path: s.path.clone() })
+            s.push_toast(.Info, "Refreshing folder")
+        }
+        Msg.ToggleActivity => {
+            s.show_activity = !s.show_activity
+        }
+        Msg.ToggleTheme => {
+            s.theme = if s.theme is .Dark { .Light } else { .Dark }
+            fx.save_prefs = true
+        }
+        Msg.OpenModal(modal) => {
+            s.modal = modal
+            match modal {
+                .NewFolder => {
+                    s.new_folder_name = ""
+                }
+                .Rename => {
+                    let entry = selected_entry(s)
+                    if entry is .Some(e) {
+                        s.rename_name = e.name.clone()
+                    }
+                }
+                .Preview => {
+                    let entry = selected_entry(s)
+                    if entry is .Some(e) {
+                        s.preview_id = e.id.clone()
+                        fx.preview = .Some(e.id.clone())
+                    } else {
+                        s.modal = .None
+                        s.push_toast(.Warn, "Select a file to preview")
+                    }
+                }
+                .JoinDrive => {
+                    s.join_link = ""
+                }
+                _ => {}
+            }
+        }
+        Msg.CloseModal => {
+            s.modal = .None
+        }
+        Msg.NewFolderNameChanged(text) => {
+            s.new_folder_name = text
+        }
+        Msg.RenameNameChanged(text) => {
+            s.rename_name = text
+        }
+        Msg.ConfirmNewFolder => {
+            let name = s.new_folder_name.trim().clone()
+            if name.is_empty() {
+                s.push_toast(.Warn, "Folder name cannot be empty")
+            } else {
+                let folder_id = tdrive.core.folder_id("local-${s.next_toast_id}")
+                s.folders.push(tdrive.core.Folder {
+                    id: folder_id,
+                    drive_id: s.active_drive,
+                    name: name.clone(),
+                    parent_id: s.folder_id.clone(),
+                })
+                s.modal = .None
+                s.new_folder_name = ""
+                fx.create_folder = .Some(name)
+                s.push_toast(.Ok, "Folder created")
+            }
+        }
+        Msg.ConfirmRename => {
+            let name = s.rename_name.trim().clone()
+            if name.is_empty() {
+                s.push_toast(.Warn, "Name cannot be empty")
+            } else if s.selected.is_empty() {
+                s.push_toast(.Warn, "Select an item to rename")
+                s.modal = .None
+            } else {
+                for folder in mut s.folders {
+                    if folder.id == s.selected {
+                        folder.name = name.clone()
+                    }
+                }
+                for file in mut s.files {
+                    if file.id == s.selected {
+                        file.name = name.clone()
+                    }
+                }
+                fx.rename = .Some(RenameRequest { id: s.selected.clone(), name: name.clone() })
+                s.modal = .None
+                s.push_toast(.Ok, "Renamed")
+            }
+        }
+        Msg.ConfirmDelete => {
+            if s.selected.is_empty() {
+                s.push_toast(.Warn, "Select an item to delete")
+                s.modal = .None
+            } else {
+                let name = s.selected.clone()
+                let entry = selected_entry(s)
+                let label = if entry is .Some(e) { e.name.clone() } else { name.clone() }
+                fx.delete = .Some(DeleteRequest { id: name.clone(), name: label.clone() })
+                remove_selected(mut s)
+                s.modal = .None
+                s.push_toast(.Ok, "Moved to trash")
+            }
+        }
+        Msg.TransferRetry(id) => {
+            for item in mut s.transfers {
+                if item.id == id {
+                    item.status = .Running
+                    item.retries += 1
+                    item.error = ""
+                }
+            }
+            for item in mut s.uploads {
+                if item.id == id {
+                    item.status = .Running
+                    item.retries += 1
+                    item.error = ""
+                }
+            }
+            fx.retry = .Some(id)
+            s.push_toast(.Info, "Retrying transfer")
+        }
+        Msg.TransferCancel(id) => {
+            for item in mut s.transfers {
+                if item.id == id {
+                    item.status = .Cancelled
+                }
+            }
+            for item in mut s.uploads {
+                if item.id == id {
+                    item.status = .Cancelled
+                }
+            }
+            fx.cancel = .Some(id)
+            s.push_toast(.Info, "Transfer cancelled")
+        }
+        Msg.UploadFile => {
+            let name = if s.pending_upload_name.is_empty() {
+                "upload-${s.next_toast_id}.bin".clone()
+            } else {
+                s.pending_upload_name.clone()
+            }
+            let size = if s.pending_upload_size == 0 { 8_000_000 } else { s.pending_upload_size }
+            let id = "up-${s.next_toast_id}"
+            s.uploads.push(tdrive.core.TransferProgress {
+                id: id,
+                direction: .Upload,
+                status: .Queued,
+                name: name.clone(),
+                bytes_total: size,
+                speed_bps: 250_000,
+            })
+            s.pending_upload_name = ""
+            s.pending_upload_size = 0
+            fx.begin_upload = true
+            s.push_toast(.Info, "Queued ${name}")
+        }
+        Msg.UploadPicked(name, size) => {
+            let id = "up-${s.next_toast_id}"
+            s.uploads.push(tdrive.core.TransferProgress {
+                id: id,
+                direction: .Upload,
+                status: .Queued,
+                name: name.clone(),
+                bytes_total: size,
+                speed_bps: 250_000,
+            })
+            fx.begin_upload = true
+            s.push_toast(.Info, "Queued ${name}")
+        }
+        Msg.Preview(id) => {
+            s.preview_id = id.clone()
+            s.modal = .Preview
+            fx.preview = .Some(id)
+        }
+        Msg.ClosePreview => {
+            s.modal = .None
+        }
+        Msg.GalleryNext => {
+            let total = tdrive_ui.state.gallery_total_pages(s)
+            if s.gallery_page + 1 < total {
+                s.gallery_page += 1
+            } else if s.gallery.has_more {
+                fx.gallery_load = true
+            }
+        }
+        Msg.GalleryPrev => {
+            if s.gallery_page > 0 {
+                s.gallery_page -= 1
+            }
+        }
+        Msg.GalleryLoadMore => {
+            fx.gallery_load = true
+        }
+        Msg.JoinLinkChanged(text) => {
+            s.join_link = text
+        }
+        Msg.ConfirmJoin => {
+            let link = s.join_link.trim().clone()
+            if link.is_empty() {
+                s.push_toast(.Warn, "Paste an invite link")
+            } else {
+                s.join_pending = true
+                s.modal = .None
+                fx.join = .Some(link)
+                s.push_toast(.Info, "Join request sent")
+            }
+        }
+        Msg.DismissToast(id) => {
+            s.dismiss_toast(id)
+        }
+        Msg.Key(key) => match key {
+            .Up => {
+                s.move_selection(-1)
+            }
+            .Down => {
+                s.move_selection(1)
+            }
+            .Open => {
+                let entry = selected_entry(s)
+                if entry is .Some(e) {
+                    if e.is_folder {
+                        s.open_folder(e.id)
+                    } else {
+                        s.preview_id = e.id.clone()
+                        s.modal = .Preview
+                        fx.preview = .Some(e.id)
+                    }
+                }
+            }
+            .Back => {
+                s.go_back()
+            }
+            .Forward => {
+                s.go_forward()
+            }
+            .Parent => {
+                s.go_parent()
+            }
+            .Search => {
+                s.push_toast(.Info, "Type to filter the current folder")
+            }
+            .Escape => {
+                if s.modal is .None {
+                    s.search = ""
+                    s.selected = ""
+                } else {
+                    s.modal = .None
+                }
+            }
+            .Delete => {
+                if !s.selected.is_empty() {
+                    s.modal = .DeleteConfirm
+                }
+            }
+            .NewFolder => {
+                s.modal = .NewFolder
+                s.new_folder_name = ""
+            }
+        },
+        Msg.Tick => {
+            for item in mut s.transfers {
+                if item.status is .Running && item.bytes_total > 0 {
+                    let next = item.bytes_done + item.speed_bps
+                    if next >= item.bytes_total {
+                        item.bytes_done = item.bytes_total
+                        item.status = .Done
+                    } else {
+                        item.bytes_done = next
+                    }
+                }
+            }
+            for item in mut s.uploads {
+                if item.status is .Queued {
+                    item.status = .Running
+                } else if item.status is .Running && item.bytes_total > 0 {
+                    let next = item.bytes_done + item.speed_bps
+                    if next >= item.bytes_total {
+                        item.bytes_done = item.bytes_total
+                        item.status = .Done
+                    } else {
+                        item.bytes_done = next
+                    }
+                }
+            }
+        }
+    }
+    fx
+}
+
+test "screen follows auth and vault state" {
+    assert tdrive_ui.state.screen(tdrive_ui.state.State {}) is .Startup
+    let signed_in = tdrive_ui.state.State { auth: .SignedIn }
+    assert tdrive_ui.state.screen(signed_in) is .Main
+    let locked = tdrive_ui.state.State {
+        auth: .SignedIn,
+        vault: tdrive.core.VaultStatus { state: .Locked, password_set: true },
+    }
+    assert tdrive_ui.state.screen(locked) is .VaultUnlock
+}
+
+test "sign in requires a phone number and starts auth" {
+    let s = tdrive_ui.state.State {}
+    let fx = tdrive_ui.state.update(mut s, Msg.SignIn)
+    assert !fx.auth_start
+    assert s.auth is .Unconfigured
+    assert !s.auth_error.is_empty()
+    tdrive_ui.state.update(mut s, Msg.PhoneChanged("+491234"))
+    let started = tdrive_ui.state.update(mut s, Msg.SignIn)
+    assert started.auth_start
+    assert s.auth is .WaitingCode
+}
+
+test "breadcrumb splits normalized paths" {
+    let crumbs = tdrive_ui.state.breadcrumb("/Photos/2026")
+    assert crumbs.len() == 3
+    assert crumbs[0].label == "My Drive"
+    assert crumbs[0].path == "/"
+    assert crumbs[1].label == "Photos"
+    assert crumbs[1].path == "/Photos"
+    assert crumbs[2].label == "2026"
+    assert crumbs[2].path == "/Photos/2026"
+    assert tdrive_ui.state.breadcrumb("/").len() == 1
+    assert tdrive_ui.state.breadcrumb("//a//b/").len() == 3
+}
+
+test "folder navigation keeps back and forward history" {
+    let s = tdrive_ui.state.State {
+        folders: [
+            tdrive.core.Folder { id: "d:photos", name: "Photos" },
+            tdrive.core.Folder { id: "d:2026", name: "2026", parent_id: "d:photos" },
+        ],
+    }
+    s.open_folder("d:photos")
+    assert s.path == "/Photos"
+    assert s.folder_id == "d:photos"
+    s.open_folder("d:2026")
+    assert s.path == "/Photos/2026"
+    assert s.back_stack.len() == 2
+    s.go_back()
+    assert s.path == "/Photos"
+    assert s.forward_stack.len() == 1
+    s.go_forward()
+    assert s.path == "/Photos/2026"
+    s.go_parent()
+    assert s.path == "/Photos"
+    assert s.back_stack.len() == 3
+}
+
+test "selection moves over visible entries" {
+    let s = tdrive_ui.state.State {
+        active_drive: 1,
+        files: [
+            tdrive.core.FileEntry { id: "f:a", drive_id: 1, name: "alpha.txt", size: 10 },
+            tdrive.core.FileEntry { id: "f:b", drive_id: 1, name: "beta.txt", size: 20 },
+        ],
+    }
+    tdrive_ui.state.update(mut s, Msg.Key(.Down))
+    assert s.selected == "f:a"
+    tdrive_ui.state.update(mut s, Msg.Key(.Down))
+    assert s.selected == "f:b"
+    tdrive_ui.state.update(mut s, Msg.Key(.Down))
+    assert s.selected == "f:b"
+    tdrive_ui.state.update(mut s, Msg.Key(.Up))
+    assert s.selected == "f:a"
+}
+
+test "search filters entries by name" {
+    let s = tdrive_ui.state.State {
+        active_drive: 1,
+        files: [
+            tdrive.core.FileEntry { id: "f:a", drive_id: 1, name: "Report.pdf" },
+            tdrive.core.FileEntry { id: "f:b", drive_id: 1, name: "photo.jpg" },
+        ],
+    }
+    tdrive_ui.state.update(mut s, Msg.SearchChanged("rep"))
+    let hits = tdrive_ui.state.visible_entries(s)
+    assert hits.len() == 1
+    assert hits[0].name == "Report.pdf"
+}
+
+test "sorting toggles direction when the key repeats" {
+    let s = tdrive_ui.state.State {
+        active_drive: 1,
+        sort: .Size,
+        files: [
+            tdrive.core.FileEntry { id: "f:a", drive_id: 1, name: "b.txt", size: 10 },
+            tdrive.core.FileEntry { id: "f:b", drive_id: 1, name: "a.txt", size: 20 },
+        ],
+    }
+    tdrive_ui.state.update(mut s, Msg.SortBy(.Name))
+    assert tdrive_ui.state.visible_entries(s)[0].name == "a.txt"
+    tdrive_ui.state.update(mut s, Msg.SortBy(.Name))
+    assert s.sort_desc
+    assert tdrive_ui.state.visible_entries(s)[0].name == "b.txt"
+}
+
+test "new folder validates and emits an effect" {
+    let s = tdrive_ui.state.State { active_drive: 1 }
+    tdrive_ui.state.update(mut s, Msg.OpenModal(.NewFolder))
+    let empty = tdrive_ui.state.update(mut s, Msg.ConfirmNewFolder)
+    assert empty.create_folder is .None
+    assert s.modal is .NewFolder
+    tdrive_ui.state.update(mut s, Msg.NewFolderNameChanged("Invoices"))
+    let fx = tdrive_ui.state.update(mut s, Msg.ConfirmNewFolder)
+    assert fx.create_folder is .Some
+    assert s.folders.len() == 1
+    assert s.folders[0].name == "Invoices"
+    assert s.modal is .None
+}
+
+test "retry restarts a failed transfer" {
+    let s = tdrive_ui.state.State {
+        transfers: [
+            tdrive.core.TransferProgress {
+                id: "t1",
+                status: .Failed,
+                name: "video.mp4",
+                bytes_done: 10,
+                bytes_total: 100,
+                retries: 1,
+                error: "timeout",
+                retryable: true,
+            },
+        ],
+    }
+    let fx = tdrive_ui.state.update(mut s, Msg.TransferRetry("t1"))
+    assert fx.retry is .Some
+    assert s.transfers[0].status is .Running
+    assert s.transfers[0].retries == 2
+    assert s.transfers[0].error.is_empty()
+}
+
+test "tick advances running transfers to done" {
+    let s = tdrive_ui.state.State {
+        transfers: [
+            tdrive.core.TransferProgress {
+                id: "t1",
+                status: .Running,
+                bytes_done: 90,
+                bytes_total: 100,
+                speed_bps: 20,
+            },
+        ],
+    }
+    tdrive_ui.state.update(mut s, Msg.Tick)
+    assert s.transfers[0].bytes_done == 100
+    assert s.transfers[0].status is .Done
+    assert tdrive_ui.state.transfer_ratio(s.transfers[0]) == 1.0
+}
+
+test "gallery paging is bounded" {
+    let s = tdrive_ui.state.State {
+        gallery: tdrive.core.GalleryPage {
+            items: [
+                tdrive.core.GalleryItem { name: "1.jpg" },
+                tdrive.core.GalleryItem { name: "2.jpg" },
+                tdrive.core.GalleryItem { name: "3.jpg" },
+                tdrive.core.GalleryItem { name: "4.jpg" },
+                tdrive.core.GalleryItem { name: "5.jpg" },
+                tdrive.core.GalleryItem { name: "6.jpg" },
+                tdrive.core.GalleryItem { name: "7.jpg" },
+            ],
+        },
+    }
+    assert tdrive_ui.state.gallery_total_pages(s) == 2
+    assert tdrive_ui.state.gallery_page_items(s).len() == 6
+    tdrive_ui.state.update(mut s, Msg.GalleryNext)
+    assert s.gallery_page == 1
+    assert tdrive_ui.state.gallery_page_items(s).len() == 1
+    tdrive_ui.state.update(mut s, Msg.GalleryNext)
+    assert s.gallery_page == 1
+    tdrive_ui.state.update(mut s, Msg.GalleryPrev)
+    assert s.gallery_page == 0
+}
+
+test "vault unlock requires a password" {
+    let s = tdrive_ui.state.State {
+        auth: .SignedIn,
+        vault: tdrive.core.VaultStatus { state: .Locked, password_set: true },
+    }
+    let empty = tdrive_ui.state.update(mut s, Msg.VaultUnlock)
+    assert empty.vault_unlock is .None
+    assert !s.vault_error.is_empty()
+    tdrive_ui.state.update(mut s, Msg.VaultPasswordChanged("secret"))
+    let fx = tdrive_ui.state.update(mut s, Msg.VaultUnlock)
+    assert fx.vault_unlock is .Some
+    tdrive_ui.state.update(mut s, Msg.VaultUnlocked(false))
+    assert s.vault.state is .Locked
+    tdrive_ui.state.update(mut s, Msg.VaultUnlocked(true))
+    assert s.vault.state is .Unlocked
+}
+
+test "delete confirm removes the selected row and emits an effect" {
+    let s = tdrive_ui.state.State {
+        active_drive: 1,
+        files: [tdrive.core.FileEntry { id: "f:a", drive_id: 1, name: "old.txt" }],
+        selected: "f:a",
+    }
+    let fx = tdrive_ui.state.update(mut s, Msg.ConfirmDelete)
+    assert fx.delete is .Some
+    assert s.files.len() == 0
+    assert s.selected.is_empty()
+}
+
+test "theme toggles and requests preference save" {
+    let s = tdrive_ui.state.State {}
+    let fx = tdrive_ui.state.update(mut s, Msg.ToggleTheme)
+    assert s.theme is .Light
+    assert fx.save_prefs
+    tdrive_ui.state.update(mut s, Msg.ToggleTheme)
+    assert s.theme is .Dark
+}

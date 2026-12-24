@@ -1,0 +1,381 @@
+//! Personal-drive setup: candidate discovery, ranking, selection and creation.
+//!
+//! Discovery is read-only. Ranking puts a default-titled TDrive channel first,
+//! then channels that already contain activity, then the oldest channel. Only
+//! the first candidate can be recommended and only when it carries the default
+//! title. Selection revalidates against the creator-owned list, and creation
+//! retains a pending remote channel until the local commit adopts it so a
+//! retry never creates a duplicate.
+
+namespace tdrive.auth
+
+pub const STATUS_READY: str = "ready"
+pub const STATUS_SELECTION_REQUIRED: str = "selection_required"
+pub const STATUS_CREATING: str = "creating"
+pub const DEFAULT_CHANNEL_TITLE: str = "TDrive"
+pub const DEFAULT_CHANNEL_ABOUT: str = "TDrive personal storage"
+pub const UNTITLED_CHANNEL: str = "Untitled channel"
+
+pub struct OwnedChannel {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub created_at: i64 = 0
+    pub has_activity: bool = false
+}
+
+pub struct DriveCandidate {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub created_at: i64 = 0
+    pub has_activity: bool = false
+    pub recommended: bool = false
+    pub activity_hint: str = ""
+}
+
+pub struct PersonalDriveSetup {
+    pub status: str = STATUS_SELECTION_REQUIRED
+    pub active_channel_id: i64 = 0
+    pub configured_channel_id: i64 = 0
+    pub active_title: str = ""
+    pub pending_created_id: i64 = 0
+    pub pending_title: str = ""
+    pub candidates: Vec<DriveCandidate> = []
+    pub last_error: str = ""
+}
+
+pub struct DriveSetupSummary {
+    pub status: str = ""
+    pub active_channel_id: i64 = 0
+    pub configured_channel_id: i64 = 0
+    pub candidate_count: u64 = 0
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b - 'A' + 'a')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn clean_title(title: str) -> str {
+    let trimmed = title.trim()
+    if trimmed.is_empty() {
+        return UNTITLED_CHANNEL.clone()
+    }
+    trimmed
+}
+
+priv fn is_default_title(title: str) -> bool {
+    ascii_lower(title.trim()) == "tdrive"
+}
+
+priv fn compare_channels(a: view OwnedChannel, b: view OwnedChannel) -> std.Ordering {
+    let a_default = is_default_title(a.title)
+    let b_default = is_default_title(b.title)
+    if a_default != b_default {
+        if a_default {
+            return .Less
+        }
+        return .Greater
+    }
+    if a.has_activity != b.has_activity {
+        if a.has_activity {
+            return .Less
+        }
+        return .Greater
+    }
+    if a.created_at != b.created_at {
+        if a.created_at < b.created_at {
+            return .Less
+        }
+        return .Greater
+    }
+    let a_title = ascii_lower(a.title)
+    let b_title = ascii_lower(b.title)
+    if a_title != b_title {
+        if a_title < b_title {
+            return .Less
+        }
+        return .Greater
+    }
+    if a.id < b.id {
+        return .Less
+    }
+    if a.id > b.id {
+        return .Greater
+    }
+    .Equal
+}
+
+pub fn rank_channels(owned: Vec<OwnedChannel>) -> Vec<DriveCandidate> {
+    let seen: Vec<i64> = []
+    let unique: Vec<OwnedChannel> = []
+    for channel in owned {
+        if channel.id <= 0 {
+            continue
+        }
+        if seen.contains(channel.id) {
+            continue
+        }
+        seen.push(channel.id)
+        unique.push(OwnedChannel {
+            id: channel.id,
+            title: channel.title.trim(),
+            created_at: channel.created_at,
+            has_activity: channel.has_activity,
+        })
+    }
+    unique.sort_by { a, b => compare_channels(a, b) }
+    let result: Vec<DriveCandidate> = []
+    let index: u64 = 0
+    while index < unique.len() {
+        let channel = unique[index]
+        let recommended = index == 0 && is_default_title(channel.title)
+        let hint = if channel.has_activity { "has_activity" } else { "empty" }
+        result.push(DriveCandidate {
+            id: channel.id,
+            title: clean_title(channel.title),
+            created_at: channel.created_at,
+            has_activity: channel.has_activity,
+            recommended,
+            activity_hint: hint,
+        })
+        index += 1
+    }
+    result
+}
+
+pub fn prepare_drive_setup(configured_channel_id: i64) -> Result<PersonalDriveSetup, AuthError> {
+    if configured_channel_id < 0 {
+        return .Err(AuthError.InvalidSelection)
+    }
+    if configured_channel_id > 0 {
+        return .Ok(PersonalDriveSetup {
+            status: STATUS_READY.clone(),
+            active_channel_id: configured_channel_id,
+            configured_channel_id,
+        })
+    }
+    .Ok(PersonalDriveSetup {})
+}
+
+pub fn discover_drive_candidates(mut setup: PersonalDriveSetup, owned: Vec<OwnedChannel>) -> Vec<DriveCandidate> {
+    let candidates = rank_channels(owned)
+    setup.candidates.clear()
+    for candidate in candidates {
+        setup.candidates.push(candidate.clone())
+    }
+    candidates
+}
+
+pub fn select_existing_drive(
+    mut setup: PersonalDriveSetup,
+    channel_id: i64,
+    owned: Vec<OwnedChannel>,
+) -> Result<PersonalDriveSetup, AuthError> {
+    if channel_id <= 0 {
+        return .Err(AuthError.InvalidSelection)
+    }
+    if setup.configured_channel_id != 0 {
+        setup.active_channel_id = setup.configured_channel_id
+        setup.status = STATUS_READY.clone()
+        return .Ok(setup.clone())
+    }
+    let matched = false
+    let selected_title: str = ""
+    for channel in owned {
+        if channel.id == channel_id {
+            matched = true
+            selected_title = clean_title(channel.title)
+            break
+        }
+    }
+    if !matched {
+        setup.last_error = "candidate_missing"
+        return .Err(AuthError.CandidateMissing)
+    }
+    setup.configured_channel_id = channel_id
+    setup.active_channel_id = channel_id
+    setup.active_title = selected_title
+    setup.status = STATUS_READY.clone()
+    setup.last_error = ""
+    .Ok(setup.clone())
+}
+
+pub fn begin_create_drive(
+    mut setup: PersonalDriveSetup,
+    new_channel_id: i64,
+    title: str,
+) -> Result<PersonalDriveSetup, AuthError> {
+    if setup.configured_channel_id != 0 {
+        setup.active_channel_id = setup.configured_channel_id
+        setup.status = STATUS_READY.clone()
+        return .Ok(setup.clone())
+    }
+    if setup.pending_created_id != 0 {
+        return .Ok(setup.clone())
+    }
+    if new_channel_id <= 0 {
+        return .Err(AuthError.InvalidSelection)
+    }
+    setup.pending_created_id = new_channel_id
+    setup.pending_title = clean_title(title)
+    setup.status = STATUS_CREATING.clone()
+    .Ok(setup.clone())
+}
+
+pub fn commit_created_drive(mut setup: PersonalDriveSetup) -> Result<PersonalDriveSetup, AuthError> {
+    if setup.pending_created_id <= 0 {
+        return .Err(AuthError.InvalidState("no pending personal drive to commit"))
+    }
+    setup.configured_channel_id = setup.pending_created_id
+    setup.active_channel_id = setup.pending_created_id
+    setup.active_title = setup.pending_title.clone()
+    setup.pending_created_id = 0
+    setup.pending_title = ""
+    setup.status = STATUS_READY.clone()
+    setup.last_error = ""
+    .Ok(setup.clone())
+}
+
+pub fn create_empty_drive(
+    mut setup: PersonalDriveSetup,
+    new_channel_id: i64,
+    title: str,
+) -> Result<PersonalDriveSetup, AuthError> {
+    if setup.configured_channel_id != 0 {
+        setup.active_channel_id = setup.configured_channel_id
+        setup.status = STATUS_READY.clone()
+        return .Ok(setup.clone())
+    }
+    setup = begin_create_drive(mut setup, new_channel_id, title)?
+    commit_created_drive(mut setup)
+}
+
+pub fn setup_summary(setup: PersonalDriveSetup) -> DriveSetupSummary {
+    DriveSetupSummary {
+        status: setup.status.clone(),
+        active_channel_id: setup.active_channel_id,
+        configured_channel_id: setup.configured_channel_id,
+        candidate_count: setup.candidates.len(),
+    }
+}
+
+test "candidate ranking prefers default title then activity then age" {
+    let owned: Vec<OwnedChannel> = [
+        OwnedChannel { id: 1, title: "TDrive", created_at: 300, has_activity: false },
+        OwnedChannel { id: 2, title: "archive", created_at: 100, has_activity: true },
+        OwnedChannel { id: 3, title: "  tdrive  ", created_at: 200, has_activity: true },
+        OwnedChannel { id: 0, title: "ignored", created_at: 1 },
+        OwnedChannel { id: 2, title: "archive duplicate", created_at: 50, has_activity: false },
+        OwnedChannel { id: 4, title: "TDrive", created_at: 250, has_activity: false },
+    ]
+    let ranked = rank_channels(owned)
+    assert ranked.len() == 4
+    assert ranked[0].id == 3
+    assert ranked[0].recommended
+    assert ranked[0].has_activity
+    assert ranked[0].activity_hint == "has_activity"
+    assert ranked[1].id == 4
+    assert !ranked[1].recommended
+    assert ranked[1].activity_hint == "empty"
+    assert ranked[2].id == 1
+    assert ranked[3].id == 2
+    assert ranked[3].activity_hint == "has_activity"
+    assert !ranked[3].recommended
+}
+
+test "no candidate is recommended without the default title" {
+    let owned: Vec<OwnedChannel> = [
+        OwnedChannel { id: 7, title: "Archive", created_at: 1, has_activity: true },
+        OwnedChannel { id: 8, title: "Photos", created_at: 2 },
+    ]
+    let ranked = rank_channels(owned)
+    assert ranked.len() == 2
+    assert ranked[0].id == 7
+    assert !ranked[0].recommended
+    assert !ranked[1].recommended
+}
+
+test "prepare reports whether selection is required" {
+    let setup = prepare_drive_setup(0)?
+    assert setup.status == STATUS_SELECTION_REQUIRED
+    assert setup.active_channel_id == 0
+    let ready = prepare_drive_setup(100)?
+    assert ready.status == STATUS_READY
+    assert ready.active_channel_id == 100
+    assert ready.configured_channel_id == 100
+    assert prepare_drive_setup(-1) is .Err(.InvalidSelection)
+}
+
+test "discover lists candidates with activity hints" {
+    let setup = prepare_drive_setup(0)?
+    let owned: Vec<OwnedChannel> = [
+        OwnedChannel { id: 5, title: "TDrive", created_at: 10, has_activity: false },
+        OwnedChannel { id: 6, title: "Old", created_at: 2, has_activity: true },
+    ]
+    let listed = discover_drive_candidates(mut setup, owned)
+    assert listed.len() == 2
+    assert setup.candidates.len() == 2
+    assert setup.candidates[0].recommended
+    assert setup.candidates[1].activity_hint == "has_activity"
+    assert setup_summary(setup).candidate_count == 2
+}
+
+test "selecting an existing channel validates against the owned list" {
+    let setup = prepare_drive_setup(0)?
+    let owned: Vec<OwnedChannel> = [
+        OwnedChannel { id: 5, title: "TDrive", created_at: 10 },
+        OwnedChannel { id: 6, title: "Archive", created_at: 2 },
+    ]
+    assert select_existing_drive(mut setup, 0, owned) is .Err(.InvalidSelection)
+    assert select_existing_drive(mut setup, 999, owned) is .Err(.CandidateMissing)
+    assert setup.configured_channel_id == 0
+    let selected = select_existing_drive(mut setup, 6, owned)?
+    assert selected.status == STATUS_READY
+    assert selected.active_channel_id == 6
+    assert selected.configured_channel_id == 6
+    assert selected.active_title == "Archive"
+    let configured = prepare_drive_setup(5)?
+    let kept = select_existing_drive(mut configured, 6, owned)?
+    assert kept.active_channel_id == 5
+    assert kept.configured_channel_id == 5
+}
+
+test "creating an empty drive adopts a pending channel on retry" {
+    let setup = prepare_drive_setup(0)?
+    let began = begin_create_drive(mut setup, 900, "  My TDrive  ")?
+    assert began.status == STATUS_CREATING
+    assert began.pending_created_id == 900
+    let retry = begin_create_drive(mut began, 999, "duplicate")?
+    assert retry.pending_created_id == 900
+    let committed = commit_created_drive(mut retry)?
+    assert committed.status == STATUS_READY
+    assert committed.active_channel_id == 900
+    assert committed.configured_channel_id == 900
+    assert committed.pending_created_id == 0
+    assert committed.active_title == "My TDrive"
+}
+
+test "create empty drive defaults its title and never duplicates a configured drive" {
+    let setup = prepare_drive_setup(0)?
+    let created = create_empty_drive(mut setup, 901, "  ")?
+    assert created.status == STATUS_READY
+    assert created.active_channel_id == 901
+    assert created.active_title == UNTITLED_CHANNEL
+    let configured = prepare_drive_setup(100)?
+    let kept = create_empty_drive(mut configured, 902, "ignored")?
+    assert kept.active_channel_id == 100
+    assert kept.pending_created_id == 0
+    let fresh = prepare_drive_setup(0)?
+    assert create_empty_drive(mut fresh, 0, "bad") is .Err(.InvalidSelection)
+    assert commit_created_drive(mut fresh) is .Err(.InvalidState(_))
+}

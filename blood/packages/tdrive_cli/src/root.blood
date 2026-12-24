@@ -1,0 +1,14 @@
+//! TDrive CLI entry point.
+//!
+//! `main` reads argv and delegates to the pure router in `router.blood`; the
+//! router builds a `Route`, and `transport.blood` renders or sends it.
+
+namespace tdrive_cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { DaemonTransport.Unavailable } {
+            run(std.os.args())
+        }
+    }
+}

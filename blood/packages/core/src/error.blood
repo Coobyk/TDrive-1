@@ -1,0 +1,85 @@
+//! Stable domain error codes shared by every Blood package.
+//!
+//! Callers branch on `Error.code`, never on display text. The codes mirror the
+//! frontend/CLI operation error contract in the Go implementation.
+
+namespace tdrive.core
+
+@derive(Eq)
+pub enum Error {
+    NotFound
+    Conflict(str)
+    Forbidden(str)
+    InvalidInput(str)
+    Unavailable(str)
+    TooLarge
+    EmptyFile
+    Cancelled
+    Unauthorized
+    WrongPassword
+    Io(str)
+    Protocol(str)
+    Timeout
+    NotSupported
+    Uncertain
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .NotFound => "not_found"
+        .Conflict(_) => "conflict"
+        .Forbidden(_) => "forbidden"
+        .InvalidInput(_) => "invalid_input"
+        .Unavailable(_) => "backend_unavailable"
+        .TooLarge => "file_too_large"
+        .EmptyFile => "empty_file"
+        .Cancelled => "cancelled"
+        .Unauthorized => "unauthorized"
+        .WrongPassword => "invalid_encryption_password"
+        .Io(_) => "io_error"
+        .Protocol(_) => "protocol_error"
+        .Timeout => "timeout"
+        .NotSupported => "not_supported"
+        .Uncertain => "uncertain_outcome"
+    }
+}
+
+pub fn Error.retryable(e: Error) -> bool {
+    match e {
+        .Unavailable(_) | .Timeout | .Io(_) | .Uncertain => true
+        _ => false
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotFound => "not found"
+        .Conflict(m) => m.clone()
+        .Forbidden(m) => m.clone()
+        .InvalidInput(m) => m.clone()
+        .Unavailable(m) => m.clone()
+        .TooLarge => "file exceeds the supported size"
+        .EmptyFile => "empty files are not stored"
+        .Cancelled => "operation cancelled"
+        .Unauthorized => "authentication required"
+        .WrongPassword => "wrong password or tampered key material"
+        .Io(m) => m.clone()
+        .Protocol(m) => m.clone()
+        .Timeout => "operation timed out"
+        .NotSupported => "operation is not supported"
+        .Uncertain => "the remote outcome is uncertain"
+    }
+}
+
+pub fn Error.from_io(message: str) -> Error {
+    .Io(message.clone())
+}
+
+test "error codes are stable" {
+    assert Error.code(.NotFound) == "not_found"
+    assert Error.code(.WrongPassword) == "invalid_encryption_password"
+    assert Error.code(.Conflict("name exists")) == "conflict"
+    assert Error.retryable(.Timeout)
+    assert !Error.retryable(.Forbidden("no"))
+    assert Error.message(.EmptyFile) == "empty files are not stored"
+}

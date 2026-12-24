@@ -1,0 +1,5 @@
+Package {
+    name: "mount_dav"
+    version: "0.1.0"
+    deps: [Dep { name: "core", source: .Path { path: "../core" } }]
+}

@@ -1,0 +1,780 @@
+//! Request builders, response parsers and validation.
+//!
+//! Validation belongs at the service boundary: callers pass untrusted IDs,
+//! offsets and page sizes, and malformed transport replies fail with a stable
+//! protocol error instead of reaching projection.
+
+namespace tdrive.tg_client
+
+priv fn index_any(value: str, first: u8, second: u8, third: u8) -> Option<u64> {
+    let at: u64 = 0
+    while at < value.len() {
+        let byte = value.byte(at)
+        if byte == first || byte == second || byte == third {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+pub fn parse_invite_hash(link: str) -> str fails { TgError } {
+    let text = link.trim().clone()
+    if text.is_empty() {
+        fail invalid_input("invite link is empty")
+    }
+    let after_scheme = if text.starts_with("https://") {
+        text[8..text.len()].clone()
+    } else if text.starts_with("http://") {
+        text[7..text.len()].clone()
+    } else {
+        text.clone()
+    }
+    let after_host = if after_scheme.starts_with("t.me/") {
+        after_scheme[5..after_scheme.len()].clone()
+    } else if after_scheme.starts_with("telegram.me/") {
+        after_scheme[12..after_scheme.len()].clone()
+    } else if after_scheme.starts_with("telegram.dog/") {
+        after_scheme[13..after_scheme.len()].clone()
+    } else {
+        after_scheme.clone()
+    }
+    let after_join = if after_host.starts_with("joinchat/") {
+        after_host[9..after_host.len()].clone()
+    } else if after_host.starts_with("+") {
+        after_host[1..after_host.len()].clone()
+    } else {
+        after_host.clone()
+    }
+    let hash = if index_any(after_join, '/', '?', '#') is .Some(at) {
+        after_join[0..at].clone()
+    } else {
+        after_join.clone()
+    }
+    if hash.is_empty() {
+        fail invalid_input("invite link has no hash")
+    }
+    for at in 0..hash.len() {
+        let byte = hash.byte(at)
+        let allowed = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9') || byte == '_' || byte == '-'
+        if !allowed {
+            fail invalid_input("invite hash contains invalid characters")
+        }
+    }
+    hash.clone()
+}
+
+pub fn request_send_code(phone: str) -> Request fails { TgError } {
+    let cleaned = phone.trim()
+    if cleaned.is_empty() {
+        fail invalid_input("phone number is required")
+    }
+    Request.SendCode { phone: cleaned.clone() }
+}
+
+pub fn request_sign_in(phone: str, code: str, phone_code_hash: str) -> Request fails { TgError } {
+    let phone_clean = phone.trim()
+    let code_clean = code.trim()
+    let hash_clean = phone_code_hash.trim()
+    if phone_clean.is_empty() {
+        fail invalid_input("phone number is required")
+    }
+    if code_clean.is_empty() {
+        fail invalid_input("login code is required")
+    }
+    if hash_clean.is_empty() {
+        fail invalid_input("phone code hash is required")
+    }
+    Request.SignIn {
+        phone: phone_clean.clone(),
+        code: code_clean.clone(),
+        phone_code_hash: hash_clean.clone(),
+    }
+}
+
+pub fn request_sign_in_password(password: str) -> Request fails { TgError } {
+    if password.is_empty() {
+        fail invalid_input("two-factor password is required")
+    }
+    Request.SignInPassword { password: password.clone() }
+}
+
+pub fn request_restore_session() -> Request {
+    Request.RestoreSession
+}
+
+pub fn request_who_am_i() -> Request {
+    Request.WhoAmI
+}
+
+pub fn request_list_channels(include_archived: bool) -> Request {
+    Request.ListChannels { include_archived: include_archived }
+}
+
+pub fn request_lookup_personal_drive() -> Request {
+    Request.LookupPersonalDrive
+}
+
+pub fn request_create_personal_drive(title: str, about: str) -> Request fails { TgError } {
+    let clean = title.trim()
+    if clean.is_empty() {
+        fail invalid_input("channel title is required")
+    }
+    Request.CreatePersonalDrive { title: clean.clone(), about: about.clone() }
+}
+
+pub fn request_history(peer: Peer, min_id: i64, offset_id: i64, limit: u32) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    if min_id < 0 || offset_id < 0 {
+        fail invalid_input("history cursor must be non-negative")
+    }
+    let page = if limit == 0 { HISTORY_PAGE_SIZE } else { limit }
+    if page > HISTORY_PAGE_SIZE {
+        fail invalid_input("history limit exceeds one page")
+    }
+    Request.GetHistory { peer: peer, min_id: min_id, offset_id: offset_id, limit: page }
+}
+
+pub fn request_difference(peer: Peer, pts: i64, limit: u32) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    if pts < 0 {
+        fail invalid_input("pts must be non-negative")
+    }
+    let page = if limit == 0 { HISTORY_PAGE_SIZE } else { limit }
+    if page > HISTORY_PAGE_SIZE {
+        fail invalid_input("difference limit exceeds one page")
+    }
+    Request.GetChannelDifference { peer: peer, pts: pts, limit: page }
+}
+
+pub fn request_channel_pts(peer: Peer) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    Request.GetChannelPts { peer: peer }
+}
+
+pub fn request_channel_metadata(peer: Peer) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    Request.GetChannelMetadata { peer: peer }
+}
+
+pub fn request_upload_part(
+    peer: Peer,
+    random_id: i64,
+    upload_uuid: str,
+    part_index: u32,
+    part_count: u32,
+    offset: u64,
+    total_size: u64,
+    name: str,
+    caption: str,
+    bytes: Vec<u8>,
+) -> Request fails { TgError } {
+    let _ = validate_upload_size(total_size)?
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    if random_id <= 0 {
+        fail invalid_input("random id must be positive")
+    }
+    if upload_uuid.is_empty() {
+        fail invalid_input("upload uuid is required")
+    }
+    if part_count == 0 || part_index >= part_count {
+        fail invalid_input("invalid upload part index")
+    }
+    if bytes.len() == 0 {
+        fail invalid_input("upload part is empty")
+    }
+    if bytes.len() > UPLOAD_CHUNK_BYTES {
+        fail invalid_input("upload part exceeds 512 KiB")
+    }
+    if offset >= total_size || bytes.len() > total_size - offset {
+        fail invalid_input("upload part extends past the stored size")
+    }
+    if name.trim().is_empty() {
+        fail invalid_input("upload name is required")
+    }
+    if caption.is_empty() {
+        fail invalid_input("upload caption is required")
+    }
+    Request.UploadPart {
+        peer: peer,
+        random_id: random_id,
+        upload_uuid: upload_uuid.clone(),
+        part_index: part_index,
+        part_count: part_count,
+        offset: offset,
+        total_size: total_size,
+        name: name.clone(),
+        caption: caption.clone(),
+        bytes: bytes.clone(),
+    }
+}
+
+pub fn request_download_part(document: DocumentRef, offset: u64, want: u64) -> Request fails { TgError } {
+    let downloadable = document.peer.valid() && document.msg_id > 0 && document.size > 0 &&
+        document.document_id > 0 && document.access_hash != 0 &&
+        (document.file_reference.len() > 0 || document.inline_bytes.len() > 0 || document.photo_size_type.len() > 0)
+    if !downloadable {
+        fail invalid_input("invalid document reference")
+    }
+    let selection = range_request(offset, want, document.size)?
+    Request.DownloadPart { document: document.clone(), offset: selection.offset, want: selection.want }
+}
+
+pub fn request_resend_media(
+    peer: Peer,
+    random_id: i64,
+    document: DocumentRef,
+    caption: str,
+) -> Request fails { TgError } {
+    if !peer.valid() || peer.kind != .Channel {
+        fail invalid_input("existing media can only be resent to a channel")
+    }
+    if random_id <= 0 {
+        fail invalid_input("random id must be positive")
+    }
+    if !document.valid() {
+        fail invalid_input("invalid media document")
+    }
+    if caption.is_empty() {
+        fail invalid_input("resend caption is required")
+    }
+    Request.ResendMedia { peer: peer, random_id: random_id, document: document.clone(), caption: caption.clone() }
+}
+
+pub fn request_send_control(
+    peer: Peer,
+    random_id: i64,
+    text: str,
+    silent: bool,
+) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    if random_id <= 0 {
+        fail invalid_input("random id must be positive")
+    }
+    if text.is_empty() {
+        fail invalid_input("control message text is required")
+    }
+    Request.SendControl { peer: peer, random_id: random_id, text: text.clone(), silent: silent }
+}
+
+pub fn request_delete_messages(peer: Peer, msg_ids: Vec<i64>) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    if msg_ids.len() == 0 {
+        fail invalid_input("no message ids to delete")
+    }
+    let unique: Vec<i64> = []
+    for id in msg_ids {
+        if id <= 0 {
+            fail invalid_input("message id must be positive")
+        }
+        if !unique.contains(id) {
+            unique.push(id)
+        }
+    }
+    Request.DeleteMessages { peer: peer, msg_ids: unique }
+}
+
+pub fn request_poll_updates(scope: OperationScope, cursor: i64) -> Request fails { TgError } {
+    if scope.account_id <= 0 {
+        fail invalid_input("account scope is required")
+    }
+    if cursor < 0 {
+        fail invalid_input("update cursor must be non-negative")
+    }
+    Request.PollUpdates { scope: scope, cursor: cursor }
+}
+
+pub fn request_check_invite(hash: str) -> Request fails { TgError } {
+    let clean = hash.trim()
+    if clean.is_empty() {
+        fail invalid_input("invite hash is required")
+    }
+    Request.CheckInvite { hash: clean.clone() }
+}
+
+pub fn request_join_by_invite(hash: str) -> Request fails { TgError } {
+    let clean = hash.trim()
+    if clean.is_empty() {
+        fail invalid_input("invite hash is required")
+    }
+    Request.JoinByInvite { hash: clean.clone() }
+}
+
+pub fn request_request_join(hash: str) -> Request fails { TgError } {
+    let clean = hash.trim()
+    if clean.is_empty() {
+        fail invalid_input("invite hash is required")
+    }
+    Request.RequestJoin { hash: clean.clone() }
+}
+
+pub fn request_list_join_requests(peer: Peer) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    Request.ListJoinRequests { peer: peer }
+}
+
+pub fn request_resolve_join_request(
+    peer: Peer,
+    user_id: i64,
+    access_hash: i64,
+    approved: bool,
+) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    if user_id <= 0 {
+        fail invalid_input("join request user id is required")
+    }
+    Request.ResolveJoinRequest {
+        peer: peer,
+        user_id: user_id,
+        access_hash: access_hash,
+        approved: approved,
+    }
+}
+
+pub fn request_lookup_channel_title(peer: Peer) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    Request.LookupChannelTitle { peer: peer }
+}
+
+pub fn request_export_invite_link(peer: Peer, request_needed: bool) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    Request.ExportInviteLink { peer: peer, request_needed: request_needed }
+}
+
+pub fn request_leave_channel(peer: Peer) -> Request fails { TgError } {
+    if !peer.valid() {
+        fail invalid_input("invalid channel peer")
+    }
+    Request.LeaveChannel { peer: peer }
+}
+
+pub fn parse_code_sent(response: Response) -> (str, bool) fails { TgError } {
+    match response {
+        .CodeSent { phone_code_hash, already_authorized } => {
+            if !already_authorized && phone_code_hash.is_empty() {
+                fail protocol("sent code response has no phone code hash")
+            }
+            (phone_code_hash.clone(), already_authorized)
+        }
+        _ => fail protocol("expected a sent-code response")
+    }
+}
+
+pub fn parse_authorized(response: Response) -> tdrive.core.User fails { TgError } {
+    match response {
+        .Authorized { user } => {
+            if user.id <= 0 {
+                fail protocol("authorized user has no id")
+            }
+            user.clone()
+        }
+        _ => fail protocol("expected an authorized response")
+    }
+}
+
+pub fn parse_session(response: Response) -> (bool, tdrive.core.User) fails { TgError } {
+    match response {
+        .SessionStatus { authorized, user } => (authorized, user.clone()),
+        _ => fail protocol("expected a session status response")
+    }
+}
+
+pub fn parse_user(response: Response) -> tdrive.core.User fails { TgError } {
+    match response {
+        .User { user } => {
+            if user.id <= 0 {
+                fail protocol("user has no id")
+            }
+            user.clone()
+        }
+        _ => fail protocol("expected a user response")
+    }
+}
+
+pub fn parse_channels(response: Response) -> Vec<ChannelInfo> fails { TgError } {
+    match response {
+        .Channels { channels } => {
+            let out: Vec<ChannelInfo> = []
+            for channel in channels {
+                if channel.valid() {
+                    out.push(channel.clone())
+                }
+            }
+            out
+        }
+        _ => fail protocol("expected a channels response")
+    }
+}
+
+pub fn parse_channel(response: Response) -> ChannelInfo fails { TgError } {
+    match response {
+        .Channel { channel } => {
+            if !channel.valid() {
+                fail protocol("channel metadata is incomplete")
+            }
+            channel.clone()
+        }
+        _ => fail protocol("expected a channel response")
+    }
+}
+
+pub fn parse_pts(response: Response) -> i64 fails { TgError } {
+    match response {
+        .Pts { pts } => {
+            if pts < 0 {
+                fail protocol("channel pts is negative")
+            }
+            pts
+        }
+        _ => fail protocol("expected a pts response")
+    }
+}
+
+pub fn parse_history_page(response: Response, peer: Peer, limit: u32) -> HistoryPage fails { TgError } {
+    let messages = match response {
+        .History { messages } => messages.clone(),
+        _ => fail protocol("expected a history response")
+    }
+    let page_limit = if limit == 0 { HISTORY_PAGE_SIZE } else { limit }
+    if messages.len() > page_limit.to_u64() {
+        fail protocol("history page exceeds the requested limit")
+    }
+    let previous: i64 = 0
+    let first = true
+    for message in messages {
+        if message.msg_id <= 0 {
+            fail protocol("history message has no id")
+        }
+        if message.channel_id != 0 && message.channel_id != peer.channel_id {
+            fail protocol("history message belongs to another channel")
+        }
+        if message.peer_kind != peer.kind {
+            fail protocol("history message belongs to another peer kind")
+        }
+        if !first && message.msg_id >= previous {
+            fail protocol("history page is not newest-first")
+        }
+        previous = message.msg_id
+        first = false
+    }
+    let next_offset_id = if messages.len() > 0 { messages[messages.len() - 1].msg_id } else { 0 }
+    HistoryPage {
+        messages: messages,
+        next_offset_id: next_offset_id,
+        has_more: messages.len() == page_limit.to_u64(),
+    }
+}
+
+pub fn parse_difference_page(response: Response, requested_pts: i64) -> DifferencePage fails { TgError } {
+    let difference = match response {
+        .Difference { difference } => difference.clone(),
+        _ => fail protocol("expected a channel difference response")
+    }
+    if difference.pts < 0 {
+        fail protocol("channel difference pts is negative")
+    }
+    if !difference.too_long && !difference.final && difference.pts <= requested_pts {
+        fail protocol("channel difference made no progress")
+    }
+    for message in difference.new_messages {
+        if message.msg_id <= 0 {
+            fail protocol("difference message has no id")
+        }
+    }
+    let deleted: Vec<i64> = []
+    for id in difference.deleted_ids {
+        if id <= 0 {
+            fail protocol("difference deleted id is not positive")
+        }
+        if !deleted.contains(id) {
+            deleted.push(id)
+        }
+    }
+    DifferencePage {
+        pts: difference.pts,
+        final: if difference.too_long { true } else { difference.final },
+        too_long: difference.too_long,
+        new_messages: difference.new_messages,
+        deleted_ids: deleted,
+        needs_history_rescan: difference.too_long,
+    }
+}
+
+pub fn parse_upload_receipt(response: Response, expected_size: u64) -> UploadReceipt fails { TgError } {
+    match response {
+        .UploadedPart { msg_id, size, document_id, access_hash } => {
+            if msg_id <= 0 {
+                fail uncertain("upload part")
+            }
+            if size != 0 && size != expected_size {
+                fail protocol("uploaded part size does not match the request")
+            }
+            UploadReceipt {
+                msg_id: msg_id,
+                size: if size == 0 { expected_size } else { size },
+                document_id: document_id,
+                access_hash: access_hash,
+            }
+        }
+        _ => fail protocol("expected an upload receipt")
+    }
+}
+
+pub fn parse_download_chunk(response: Response, want: u64) -> DownloadChunk fails { TgError } {
+    match response {
+        .DownloadedPart { bytes, eof } => {
+            if bytes.len() > want {
+                fail protocol("download returned more bytes than requested")
+            }
+            DownloadChunk { eof: eof || bytes.len() < want, bytes: bytes.clone() }
+        }
+        _ => fail protocol("expected a downloaded part response")
+    }
+}
+
+pub fn parse_send_receipt(response: Response, operation: str) -> SendReceipt fails { TgError } {
+    let msg_id = match response {
+        .MediaResent { msg_id } => msg_id,
+        .ControlSent { msg_id } => msg_id,
+        _ => fail protocol("expected a send receipt")
+    }
+    if msg_id <= 0 {
+        fail uncertain(operation)
+    }
+    SendReceipt { msg_id: msg_id }
+}
+
+pub fn parse_delete_outcome(requested: Vec<i64>, response: Response) -> DeleteOutcome fails { TgError } {
+    let removed = match response {
+        .Deleted { msg_ids } => msg_ids.clone(),
+        _ => fail protocol("expected a delete response")
+    }
+    let deleted: Vec<i64> = []
+    let missing: Vec<i64> = []
+    for id in requested {
+        if removed.contains(id) {
+            deleted.push(id)
+        } else {
+            missing.push(id)
+        }
+    }
+    DeleteOutcome { requested: requested.clone(), deleted: deleted, already_missing: missing }
+}
+
+pub fn parse_update_batch(response: Response) -> UpdateBatch fails { TgError } {
+    match response {
+        .UpdateBatch { batch } => batch.clone(),
+        _ => fail protocol("expected an update batch response")
+    }
+}
+
+pub fn parse_invite_info(response: Response) -> InviteInfo fails { TgError } {
+    match response {
+        .Invite { info } => info.clone(),
+        _ => fail protocol("expected an invite response")
+    }
+}
+
+pub fn parse_joined_peer(response: Response) -> Peer fails { TgError } {
+    match response {
+        .Joined { peer } => {
+            if !peer.valid() {
+                fail protocol("joined peer is invalid")
+            }
+            peer
+        }
+        _ => fail protocol("expected a joined response")
+    }
+}
+
+pub fn parse_invite_link(response: Response) -> str fails { TgError } {
+    match response {
+        .InviteLink { link } => {
+            if link.trim().is_empty() {
+                fail protocol("invite link is empty")
+            }
+            link.clone()
+        }
+        _ => fail protocol("expected an invite link response")
+    }
+}
+
+pub fn parse_join_requests(response: Response) -> Vec<tdrive.core.JoinRequest> fails { TgError } {
+    match response {
+        .JoinRequests { requests } => requests.clone(),
+        _ => fail protocol("expected a join request list")
+    }
+}
+
+pub fn parse_title(response: Response) -> str fails { TgError } {
+    match response {
+        .Title { title } => title.clone(),
+        _ => fail protocol("expected a title response")
+    }
+}
+
+pub fn parse_done(response: Response) -> bool fails { TgError } {
+    match response {
+        .Done => true,
+        _ => fail protocol("expected a completion response")
+    }
+}
+
+test "invite links parse to hashes" {
+    assert parse_invite_hash("https://t.me/+AbC_123-x")? == "AbC_123-x"
+    assert parse_invite_hash("t.me/joinchat/XYZ?foo=1")? == "XYZ"
+    assert parse_invite_hash("telegram.me/abc/")? == "abc"
+    let empty: bool = try {
+        let _ = parse_invite_hash("  ")?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert empty
+    let bad: bool = try {
+        let _ = parse_invite_hash("https://t.me/+abc bad")?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert bad
+}
+
+test "request builders validate untrusted input" {
+    let peer = Peer.channel(10, 20)
+    let part = request_upload_part(peer, 1, "u", 0, 1, 0, 4, "name.bin", "TDX1|x", b"data")?
+    match part {
+        .UploadPart { random_id, offset, .. } => {
+            assert random_id == 1
+            assert offset == 0
+        }
+        _ => assert false,
+    }
+    let bad_random: bool = try {
+        let _ = request_send_control(peer, 0, "TDX1", true)?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert bad_random
+    let bad_range: bool = try {
+        let _ = request_download_part(DocumentRef {
+            peer: peer, msg_id: 1, size: 100, document_id: 2, access_hash: 3, file_reference: b"r",
+        }, 1, 10)?
+        true
+    } catch {
+        TgError.Core(.InvalidInput(_)) => true
+        _ => false
+    }
+    assert bad_range
+}
+
+test "history parser enforces ordering, scope and page size" {
+    let peer = Peer.channel(10, 20)
+    let page = parse_history_page(.History { messages: [
+        HistoryMessage { channel_id: 10, msg_id: 9, peer_kind: .Channel },
+        HistoryMessage { channel_id: 10, msg_id: 7, peer_kind: .Channel },
+    ] }, peer, 2)?
+    assert page.messages.len() == 2
+    assert page.next_offset_id == 7
+    assert page.has_more
+
+    let wrong_order: bool = try {
+        let _ = parse_history_page(.History { messages: [
+            HistoryMessage { channel_id: 10, msg_id: 7, peer_kind: .Channel },
+            HistoryMessage { channel_id: 10, msg_id: 9, peer_kind: .Channel },
+        ] }, peer, 2)?
+        false
+    } catch {
+        TgError.Core(.Protocol(_)) => true
+        _ => false
+    }
+    assert wrong_order
+
+    let wrong_channel: bool = try {
+        let _ = parse_history_page(.History { messages: [
+            HistoryMessage { channel_id: 11, msg_id: 9, peer_kind: .Channel },
+        ] }, peer, 10)?
+        false
+    } catch {
+        TgError.Core(.Protocol(_)) => true
+        _ => false
+    }
+    assert wrong_channel
+}
+
+test "difference parser validates progress and too-long fallback" {
+    let page = parse_difference_page(.Difference { difference: ChannelDifference {
+        pts: 10, final: false, too_long: false,
+        new_messages: [HistoryMessage { msg_id: 3 }],
+        deleted_ids: [4, 4, 5],
+    } }, 8)?
+    assert page.pts == 10
+    assert !page.final
+    assert page.deleted_ids.len() == 2
+
+    let stale: bool = try {
+        let _ = parse_difference_page(.Difference { difference: ChannelDifference {
+            pts: 8, final: false,
+        } }, 8)?
+        false
+    } catch {
+        TgError.Core(.Protocol(_)) => true
+        _ => false
+    }
+    assert stale
+
+    let too_long = parse_difference_page(.Difference { difference: ChannelDifference {
+        pts: 20, final: false, too_long: true,
+    } }, 8)?
+    assert too_long.needs_history_rescan
+    assert too_long.final
+}
+
+test "receipt parsers distinguish uncertain sends and deletions" {
+    let unknown: bool = try {
+        let _ = parse_upload_receipt(.UploadedPart {
+            msg_id: 0, size: 10, document_id: 1, access_hash: 2,
+        }, 10)?
+        false
+    } catch {
+        TgError.OutcomeUnknown { .. } => true
+        _ => false
+    }
+    assert unknown
+
+    let deleted = parse_delete_outcome([1, 2, 3], .Deleted { msg_ids: [1, 3] })?
+    assert deleted.deleted.len() == 2
+    assert deleted.already_missing.len() == 1
+    assert deleted.already_missing[0] == 2
+
+    let chunk = parse_download_chunk(.DownloadedPart { bytes: b"abc", eof: false }, 5)?
+    assert chunk.bytes.len() == 3
+    assert chunk.eof
+}

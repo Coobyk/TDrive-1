@@ -1,0 +1,825 @@
+//! Pure argv parser and command router.
+//!
+//! `parse` turns argv into a validated `Request`; `route` turns that request
+//! into a `Route` carrying either local output or one explicit daemon RPC.
+//! Nothing here performs I/O or changes the daemon's active drive.
+
+namespace tdrive_cli
+
+pub const CLI_VERSION: str = "0.1.0"
+pub const CLI_COMMIT: str = "blood"
+pub const PROTOCOL_VERSION: u64 = 1
+
+pub struct Request {
+    pub command: Command
+    pub options: Options
+    pub operands: Vec<str>
+    pub flags: Vec<str>
+    pub help_topic: str
+}
+
+priv struct Token {
+    text: str
+    literal: bool
+}
+
+priv struct Split {
+    operands: Vec<str>
+    flags: Vec<str>
+}
+
+priv fn first_flag(tok: Token) -> bool {
+    !tok.literal && tok.text.starts_with("-") && tok.text != "-"
+}
+
+priv fn split_flag(s: str) -> (str, str, bool) {
+    if s.contains("=") {
+        let at = s.find("=") ?? 0
+        (s[0..at].clone(), s[at + 1..s.len()].clone(), true)
+    } else {
+        (s.clone(), "", false)
+    }
+}
+
+priv fn flag_allowed(allowed: Vec<str>, name: str) -> (bool, bool) {
+    let known = false
+    let takes_value = false
+    for a in allowed {
+        if a.ends_with("=") {
+            if a[0..a.len() - 1].clone() == name {
+                known = true
+                takes_value = true
+            }
+        } else if a == name {
+            known = true
+            takes_value = false
+        }
+    }
+    (known, takes_value)
+}
+
+priv fn split_tokens(tokens: Vec<Token>, start: u64, allowed: Vec<str>) -> Result<Split, CliError> {
+    let operands: Vec<str> = []
+    let flags: Vec<str> = []
+    let i: u64 = start
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        if !first_flag(tok.clone()) {
+            operands.push(tok.text.clone())
+            i += 1
+            continue
+        }
+        let (name, inline, has_inline) = split_flag(tok.text.clone())
+        let (known, takes_value) = flag_allowed(allowed.clone(), name.clone())
+        if !known {
+            return .Err(CliError.invalid("unknown option \"$name\""))
+        }
+        if takes_value {
+            let value: str = if has_inline {
+                inline.clone()
+            } else {
+                if i + 1 >= tokens.len() {
+                    return .Err(CliError.invalid("option \"$name\" requires a value"))
+                }
+                i += 1
+                tokens[i].text.clone()
+            }
+            if value.is_empty() {
+                return .Err(CliError.invalid("option \"$name\" requires a value"))
+            }
+            flags.push("$name=$value")
+        } else {
+            if has_inline {
+                return .Err(CliError.invalid("option \"$name\" does not take a value"))
+            }
+            flags.push(name.clone())
+        }
+        i += 1
+    }
+    .Ok(Split { operands, flags })
+}
+
+/// Parse global flags and route the command shape without validating JSON-only
+/// path rules. Every command-specific flag is rejected when not allowed.
+pub fn parse(argv: Vec<str>) -> Result<Request, CliError> {
+    let options = Options {}
+    let tokens: Vec<Token> = []
+    let help = false
+    let literal_mode = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if literal_mode {
+            tokens.push(Token { text: arg, literal: true })
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            literal_mode = true
+            i += 1
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            help = true
+            i += 1
+            continue
+        }
+        if arg == "--json" {
+            options.json = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("--json=") {
+            return .Err(CliError.invalid("--json does not take a value"))
+        }
+        if arg == "--non-interactive" {
+            options.non_interactive = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("--non-interactive=") {
+            return .Err(CliError.invalid("--non-interactive does not take a value"))
+        }
+        if arg == "--yes" {
+            options.yes = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("--yes=") {
+            return .Err(CliError.invalid("--yes does not take a value"))
+        }
+        if arg == "--password-stdin" {
+            options.password_stdin = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("--password-stdin=") {
+            return .Err(CliError.invalid("--password-stdin does not take a value"))
+        }
+        if arg == "--output" {
+            if i + 1 >= argv.len() {
+                return .Err(CliError.invalid("--output requires a value"))
+            }
+            let format = argv[i + 1].clone()
+            if format == "json" {
+                options.json = true
+            } else if format == "text" {
+                options.json = false
+            } else {
+                return .Err(CliError.invalid("unsupported output format \"$format\""))
+            }
+            i += 2
+            continue
+        }
+        if arg.starts_with("--output=") {
+            let format = arg[9..arg.len()].clone()
+            if format == "json" {
+                options.json = true
+            } else if format == "text" {
+                options.json = false
+            } else {
+                return .Err(CliError.invalid("unsupported output format \"$format\""))
+            }
+            i += 1
+            continue
+        }
+        if arg == "--drive-id" || arg.starts_with("--drive-id=") {
+            let raw = if arg.starts_with("--drive-id=") {
+                arg[11..arg.len()].clone()
+            } else {
+                if i + 1 >= argv.len() {
+                    return .Err(CliError.invalid("--drive-id requires a value"))
+                }
+                i += 1
+                argv[i].clone()
+            }
+            let id = std.text.parse_i64(raw.clone()) ?? 0
+            if id <= 0 {
+                return .Err(CliError.invalid("invalid drive ID \"$raw\""))
+            }
+            options.drive_id = id
+            i += 1
+            continue
+        }
+        if arg == "--timeout" || arg.starts_with("--timeout=") {
+            let raw = if arg.starts_with("--timeout=") {
+                arg[10..arg.len()].clone()
+            } else {
+                if i + 1 >= argv.len() {
+                    return .Err(CliError.invalid("--timeout requires a value"))
+                }
+                i += 1
+                argv[i].clone()
+            }
+            if !valid_duration(raw.clone()) {
+                return .Err(CliError.invalid("invalid timeout \"$raw\""))
+            }
+            options.timeout = raw.clone()
+            i += 1
+            continue
+        }
+        tokens.push(Token { text: arg, literal: false })
+        i += 1
+    }
+    if help {
+        let topic = help_topic_from(tokens)
+        return .Ok(Request { command: .Help, options, operands: [], flags: [], help_topic: topic })
+    }
+    if tokens.is_empty() {
+        if options.json {
+            return .Err(CliError.invalid("missing command; run tdrive commands --json"))
+        }
+        return .Ok(Request { command: .Help, options, operands: [], flags: [], help_topic: "" })
+    }
+    dispatch(tokens, move options)
+}
+
+priv fn help_topic_from(tokens: Vec<Token>) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < tokens.len() && parts.len() < 2 {
+        let tok = tokens[i].clone()
+        if first_flag(tok.clone()) {
+            break
+        }
+        parts.push(tok.text.clone())
+        i += 1
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn request_for(command: Command, move options: Options, move split: Split) -> Request {
+    Request {
+        command,
+        options,
+        operands: split.operands,
+        flags: split.flags,
+        help_topic: ""
+    }
+}
+
+priv fn check_operand_count(move split: Split, min: u64, max: u64, usage: str) -> Result<Split, CliError> {
+    let count = split.operands.len()
+    if count < min || count > max {
+        return .Err(CliError.invalid("usage: $usage"))
+    }
+    .Ok(split)
+}
+
+priv fn dispatch(tokens: Vec<Token>, move options: Options) -> Result<Request, CliError> {
+    let first = tokens[0].clone()
+    if first_flag(first.clone()) {
+        return .Err(CliError.invalid("unknown option \"${first.text}\""))
+    }
+    let name = first.text.clone()
+    if name == "version" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 0, "tdrive version")?
+        return .Ok(request_for(.Version, move options, move split))
+    }
+    if name == "commands" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 0, "tdrive commands")?
+        return .Ok(request_for(.Commands, move options, move split))
+    }
+    if name == "setup" {
+        let split = check_operand_count(split_tokens(tokens, 1, ["--api-id=", "--api-hash=", "--api-hash-stdin"])?, 0, 0, "tdrive setup [--api-id ID] [--api-hash HASH|--api-hash-stdin]")?
+        return .Ok(request_for(.Setup, move options, move split))
+    }
+    if name == "login" {
+        let split = check_operand_count(split_tokens(tokens, 1, ["--personal-drive-id=", "--create-personal-drive"])?, 0, 1, "tdrive login [phone]")?
+        if split.operands.len() == 0 && options.non_interactive {
+            return .Err(CliError.interaction("login requires a phone number in non-interactive mode"))
+        }
+        return .Ok(request_for(.Login, move options, move split))
+    }
+    if name == "whoami" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 0, "tdrive whoami")?
+        return .Ok(request_for(.Whoami, move options, move split))
+    }
+    if name == "drives" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 0, "tdrive drives")?
+        return .Ok(request_for(.Drives, move options, move split))
+    }
+    if name == "status" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 0, "tdrive status")?
+        return .Ok(request_for(.DaemonStatus, move options, move split))
+    }
+    if name == "drive" {
+        return dispatch_drive(tokens, move options)
+    }
+    if name == "ls" {
+        let split = check_operand_count(split_tokens(tokens, 1, ["-l", "--long"])?, 0, 1, "tdrive ls [-l|--long] [remote-path]")?
+        return .Ok(request_for(.Ls, move options, move split))
+    }
+    if name == "mkdir" {
+        let split = check_operand_count(split_tokens(tokens, 1, ["-p", "--parents"])?, 1, 1, "tdrive mkdir [-p|--parents] <remote-path>")?
+        return .Ok(request_for(.Mkdir, move options, move split))
+    }
+    if name == "put" {
+        let split = check_operand_count(split_tokens(tokens, 1, ["--extract"])?, 2, 2, "tdrive put [--extract] <local-path> <remote-path>")?
+        return .Ok(request_for(.Put, move options, move split))
+    }
+    if name == "get" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 2, 2, "tdrive get <remote-path> <local-path>")?
+        return .Ok(request_for(.Get, move options, move split))
+    }
+    if name == "cat" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 1, 1, "tdrive cat <remote-path>")?
+        return .Ok(request_for(.Cat, move options, move split))
+    }
+    if name == "mv" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 2, 2, "tdrive mv <source> <destination>")?
+        return .Ok(request_for(.Mv, move options, move split))
+    }
+    if name == "rm" {
+        let split = check_operand_count(split_tokens(tokens, 1, ["-r", "-R", "--recursive"])?, 1, 1, "tdrive rm [-r|--recursive] <remote-path>")?
+        return .Ok(request_for(.Rm, move options, move split))
+    }
+    if name == "sync" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 1, "tdrive sync [drive-id]")?
+        return .Ok(request_for(.Sync, move options, move split))
+    }
+    if name == "rebuild" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 1, "tdrive rebuild [drive-id]")?
+        return .Ok(request_for(.Rebuild, move options, move split))
+    }
+    if name == "unlock" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 0, "tdrive unlock [--password-stdin]")?
+        return .Ok(request_for(.Unlock, move options, move split))
+    }
+    if name == "lock" {
+        let split = check_operand_count(split_tokens(tokens, 1, [])?, 0, 0, "tdrive lock")?
+        return .Ok(request_for(.Lock, move options, move split))
+    }
+    if name == "mount" {
+        return dispatch_mount(tokens, move options)
+    }
+    if name == "daemon" {
+        return dispatch_daemon(tokens, move options)
+    }
+    if name == "help" {
+        let split = split_tokens(tokens, 1, [])?
+        if split.operands.len() > 2 {
+            return .Err(CliError.invalid("usage: tdrive help [command]"))
+        }
+        return .Ok(Request {
+            command: .Help,
+            options,
+            operands: [],
+            flags: [],
+            help_topic: std.text.join(split.operands, " ")
+        })
+    }
+    .Err(CliError.invalid("unknown command \"$name\""))
+}
+
+priv fn dispatch_drive(tokens: Vec<Token>, move options: Options) -> Result<Request, CliError> {
+    let split = split_tokens(tokens, 1, ["--approval", "--require-approval", "--yes"])?
+    if split.operands.len() == 0 {
+        return .Err(CliError.invalid("missing drive command; run: tdrive help drive"))
+    }
+    let sub = split.operands[0].clone()
+    let rest: Vec<str> = if split.operands.len() > 1 {
+        split.operands[1..split.operands.len()].to_vec()
+    } else {
+        []
+    }
+    let count = rest.len()
+    if sub == "list" || sub == "ls" {
+        if count != 0 { return .Err(CliError.invalid("usage: tdrive drive list")) }
+        return .Ok(Request { command: .Drives, options, operands: [], flags: split.flags, help_topic: "" })
+    }
+    if sub == "use" {
+        if count != 1 { return .Err(CliError.invalid("usage: tdrive drive use <name|id>")) }
+        return .Ok(Request { command: .DriveUse, options, operands: rest, flags: split.flags, help_topic: "" })
+    }
+    if sub == "create" {
+        if count != 1 { return .Err(CliError.invalid("usage: tdrive drive create [--approval] <title>")) }
+        return .Ok(Request { command: .DriveCreate, options, operands: rest, flags: split.flags, help_topic: "" })
+    }
+    if sub == "link" {
+        if count > 1 { return .Err(CliError.invalid("usage: tdrive drive link [--approval] [name|id]")) }
+        return .Ok(Request { command: .DriveLink, options, operands: rest, flags: split.flags, help_topic: "" })
+    }
+    if sub == "join" {
+        if count != 1 { return .Err(CliError.invalid("usage: tdrive drive join <invite-link>")) }
+        return .Ok(Request { command: .DriveJoin, options, operands: rest, flags: split.flags, help_topic: "" })
+    }
+    if sub == "requests" {
+        if count > 1 { return .Err(CliError.invalid("usage: tdrive drive requests [name|id]")) }
+        return .Ok(Request { command: .DriveRequests, options, operands: rest, flags: split.flags, help_topic: "" })
+    }
+    if sub == "approve" {
+        if count < 1 || count > 2 { return .Err(CliError.invalid("usage: tdrive drive approve <user-id> [name|id]")) }
+        return .Ok(Request { command: .DriveApprove, options, operands: rest, flags: split.flags, help_topic: "" })
+    }
+    if sub == "deny" || sub == "reject" {
+        if count < 1 || count > 2 { return .Err(CliError.invalid("usage: tdrive drive deny <user-id> [name|id]")) }
+        return .Ok(Request { command: .DriveDeny, options, operands: rest, flags: split.flags, help_topic: "" })
+    }
+    if sub == "leave" {
+        if count > 1 { return .Err(CliError.invalid("usage: tdrive drive leave [name|id]")) }
+        return .Ok(Request { command: .DriveLeave, options, operands: rest, flags: split.flags, help_topic: "" })
+    }
+    .Err(CliError.invalid("unknown drive command \"$sub\""))
+}
+
+priv fn dispatch_mount(tokens: Vec<Token>, move options: Options) -> Result<Request, CliError> {
+    let split = split_tokens(tokens, 1, ["--drive=", "--windows-drive=", "--read-only", "-b", "--background"])?
+    if split.operands.len() > 1 {
+        return .Err(CliError.invalid("usage: tdrive mount [start|status|stop]"))
+    }
+    let sub = if split.operands.len() == 1 {
+        split.operands[0].clone()
+    } else {
+        "start"
+    }
+    if sub == "start" {
+        return .Ok(Request { command: .MountStart, options, operands: [], flags: split.flags, help_topic: "" })
+    }
+    if sub == "status" {
+        return .Ok(Request { command: .MountStatus, options, operands: [], flags: split.flags, help_topic: "" })
+    }
+    if sub == "stop" {
+        return .Ok(Request { command: .MountStop, options, operands: [], flags: split.flags, help_topic: "" })
+    }
+    .Err(CliError.invalid("unknown mount command \"$sub\""))
+}
+
+priv fn dispatch_daemon(tokens: Vec<Token>, move options: Options) -> Result<Request, CliError> {
+    let split = split_tokens(tokens, 1, ["-b", "--background"])?
+    if split.operands.len() != 1 {
+        return .Err(CliError.invalid("usage: tdrive daemon <status|start|stop>"))
+    }
+    let sub = split.operands[0].clone()
+    if sub == "start" {
+        return .Ok(Request { command: .DaemonStart, options, operands: [], flags: split.flags, help_topic: "" })
+    }
+    if sub == "status" {
+        return .Ok(Request { command: .DaemonStatus, options, operands: [], flags: split.flags, help_topic: "" })
+    }
+    if sub == "stop" {
+        return .Ok(Request { command: .DaemonStop, options, operands: [], flags: split.flags, help_topic: "" })
+    }
+    .Err(CliError.invalid("unknown daemon command \"$sub\""))
+}
+
+/// Validate a Go-style duration made of one or more `<digits><unit>` pieces.
+pub fn valid_duration(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    let saw_piece = false
+    while i < s.len() {
+        let start = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+        }
+        if i == start { return false }
+        let unit_start = i
+        while i < s.len() && !(s.byte(i) >= '0' && s.byte(i) <= '9') {
+            i += 1
+        }
+        let unit = s[unit_start..i].clone()
+        if unit != "ns" && unit != "us" && unit != "ms" && unit != "s" && unit != "m" && unit != "h" {
+            return false
+        }
+        saw_piece = true
+    }
+    saw_piece
+}
+
+/// Canonical absolute remote path: starts with `/`, no empty, dot or trailing
+/// segments, and no NUL byte.
+pub fn is_canonical_absolute(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") { return false }
+    if path == "/" { return true }
+    if path.ends_with("/") || path.contains("//") { return false }
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 0 { return false }
+        i += 1
+    }
+    for segment in path.split("/") {
+        if segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+priv fn flag_present(flags: Vec<str>, name: str) -> bool {
+    for f in flags {
+        if f == name { return true }
+        if f.starts_with("$name=") { return true }
+    }
+    false
+}
+
+priv fn rpc_method(c: Command) -> str {
+    match c {
+        .Setup => "setup"
+        .Login => "login"
+        .Whoami => "whoami"
+        .Drives => "drives"
+        .DriveUse => "drive.use"
+        .DriveCreate => "drive.create"
+        .DriveLink => "drive.link"
+        .DriveJoin => "drive.join"
+        .DriveRequests => "drive.requests"
+        .DriveApprove => "drive.approve"
+        .DriveDeny => "drive.deny"
+        .DriveLeave => "drive.leave"
+        .Ls => "ls"
+        .Mkdir => "mkdir"
+        .Put => "put"
+        .Get => "get"
+        .Cat => "cat"
+        .Mv => "mv"
+        .Rm => "rm"
+        .Sync => "sync"
+        .Rebuild => "rebuild"
+        .Unlock => "unlock"
+        .Lock => "lock"
+        .MountStart => "mount.start"
+        .MountStatus => "mount.status"
+        .MountStop => "mount.stop"
+        .DaemonStatus => "daemon.status"
+        .DaemonStart => "daemon.start"
+        .DaemonStop => "daemon.stop"
+        _ => ""
+    }
+}
+
+pub fn version_json() -> str {
+    "{\"version\":\"$CLI_VERSION\",\"commit\":\"$CLI_COMMIT\",\"protocol\":$PROTOCOL_VERSION}"
+}
+
+pub fn version_text() -> str {
+    "tdrive $CLI_VERSION ($CLI_COMMIT), daemon protocol $PROTOCOL_VERSION\n"
+}
+
+/// Route argv into a validated output plan. Pure apart from no host services.
+pub fn route(argv: Vec<str>) -> Result<Route, CliError> {
+    let req = parse(argv)?
+    let opts = req.options.clone()
+    if opts.json && !Command.supports_json(req.command) {
+        return .Err(CliError.unsupported("${Command.name(req.command)} does not support --json"))
+    }
+    if opts.drive_id > 0 && !Command.accepts_drive_id(req.command) {
+        return .Err(CliError.invalid("--drive-id is not supported by this command"))
+    }
+    if opts.json && Command.json_requires_drive(req.command) && opts.drive_id <= 0 {
+        return .Err(CliError.invalid("--drive-id is required for this JSON command"))
+    }
+    if (opts.json || opts.non_interactive) && Command.requires_yes(req.command) && !opts.yes {
+        return .Err(CliError.confirmation("${Command.name(req.command)} requires --yes in JSON or non-interactive mode"))
+    }
+    if req.command == .Unlock && (opts.json || opts.non_interactive) && !opts.password_stdin {
+        return .Err(CliError {
+            code: "encryption_password_required",
+            message: "vault unlock requires --password-stdin in JSON or non-interactive mode"
+        })
+    }
+    if req.command == .DriveLeave && !opts.json && req.operands.len() == 0 {
+        return .Err(CliError.invalid("usage: tdrive drive leave <name|id>"))
+    }
+    if opts.json {
+        let checked = validate_json_operands(req.clone())?
+        let _ = checked
+    }
+    if req.command == .Help {
+        return .Ok(Route {
+            command: .Help,
+            command_name: "help",
+            options: opts,
+            flags: req.flags,
+            operands: req.operands,
+            help_topic: req.help_topic
+        })
+    }
+    if req.command == .Version {
+        return .Ok(Route {
+            command: .Version,
+            command_name: "version",
+            options: opts,
+            flags: req.flags,
+            operands: req.operands,
+            local_json: version_json(),
+            text: version_text()
+        })
+    }
+    if req.command == .Commands {
+        return .Ok(Route {
+            command: .Commands,
+            command_name: "commands",
+            options: opts,
+            flags: req.flags,
+            operands: req.operands,
+            local_json: manifest_json(),
+            text: usage_text()
+        })
+    }
+    let clobber = if req.command == .Get && !opts.yes {
+        req.operands[1].clone()
+    } else {
+        ""
+    }
+    let regular = if req.command == .Put {
+        req.operands[0].clone()
+    } else {
+        ""
+    }
+    let call = RpcCall {
+        method: rpc_method(req.command),
+        drive_id: opts.drive_id,
+        operands: req.operands.clone(),
+        flags: req.flags.clone(),
+        json: opts.json,
+        non_interactive: opts.non_interactive,
+        yes: opts.yes,
+        password_stdin: opts.password_stdin,
+        timeout: opts.timeout.clone()
+    }
+    .Ok(Route {
+        command: req.command,
+        command_name: Command.name(req.command),
+        options: opts,
+        flags: req.flags,
+        operands: req.operands,
+        rpc: .Some(call),
+        clobber_check: clobber,
+        regular_file_check: regular
+    })
+}
+
+priv fn validate_json_operands(req: Request) -> Result<bool, CliError> {
+    match req.command {
+        .Ls => {
+            if req.operands.len() != 1 { return .Err(CliError.invalid("usage: tdrive ls <absolute-remote-path> --drive-id ID --json")) }
+            require_absolute(req.operands[0].clone())?
+            .Ok(true)
+        }
+        .Mkdir => {
+            if req.operands.len() != 1 { return .Err(CliError.invalid("usage: tdrive mkdir [--parents] <absolute-remote-path> --drive-id ID --json")) }
+            require_absolute(req.operands[0].clone())?
+            .Ok(true)
+        }
+        .Put => {
+            if req.operands.len() != 2 { return .Err(CliError.invalid("usage: tdrive put <local-file> <absolute-remote-path> --drive-id ID --json")) }
+            if flag_present(req.flags.clone(), "--extract") {
+                return .Err(CliError.unsupported("put --extract is not supported in JSON mode"))
+            }
+            if req.operands[0].is_empty() {
+                return .Err(CliError.invalid("local path is required"))
+            }
+            require_absolute(req.operands[1].clone())?
+            .Ok(true)
+        }
+        .Get => {
+            if req.operands.len() != 2 { return .Err(CliError.invalid("usage: tdrive get <absolute-remote-file> <local-file> --drive-id ID --json")) }
+            if req.operands[1].is_empty() {
+                return .Err(CliError.invalid("an explicit local file path is required in JSON mode"))
+            }
+            require_absolute(req.operands[0].clone())?
+            .Ok(true)
+        }
+        .Mv => {
+            if req.operands.len() != 2 { return .Err(CliError.invalid("usage: tdrive mv <absolute-source> <absolute-destination> --drive-id ID --json")) }
+            require_absolute(req.operands[0].clone())?
+            require_absolute(req.operands[1].clone())?
+            .Ok(true)
+        }
+        .Rm => {
+            if req.operands.len() != 1 { return .Err(CliError.invalid("usage: tdrive rm [--recursive] <absolute-remote-path> --drive-id ID --json")) }
+            require_absolute(req.operands[0].clone())?
+            .Ok(true)
+        }
+        .Sync | .Rebuild => {
+            if req.operands.len() != 0 {
+                return .Err(CliError.invalid("use --drive-id instead of a positional drive ID in JSON mode"))
+            }
+            .Ok(true)
+        }
+        .DriveRequests | .DriveLeave | .DriveLink => {
+            if req.operands.len() != 0 {
+                return .Err(CliError.invalid("use --drive-id instead of a drive operand in JSON mode"))
+            }
+            .Ok(true)
+        }
+        .DriveApprove | .DriveDeny => {
+            if req.operands.len() != 1 {
+                return .Err(CliError.invalid("usage: tdrive drive approve <user-id> --drive-id ID --json"))
+            }
+            .Ok(true)
+        }
+        _ => .Ok(true)
+    }
+}
+
+priv fn require_absolute(path: str) -> Result<bool, CliError> {
+    if !is_canonical_absolute(path) {
+        return .Err(CliError.invalid("remote path must be a canonical absolute path: \"$path\""))
+    }
+    .Ok(true)
+}
+
+test "global flags parse and reject unknown options" {
+    let req = parse(["ls", "/Photos", "--json", "--drive-id", "42", "--non-interactive", "--timeout", "30s"])?
+    assert req.command == .Ls
+    assert req.options.json
+    assert req.options.drive_id == 42
+    assert req.options.timeout == "30s"
+    assert req.operands[0] == "/Photos"
+    let bad = parse(["--json", "ls", "/Photos", "--bogus"])
+    assert bad.is_err()
+    let missing = parse(["--json"])
+    assert missing.is_err()
+}
+
+test "double dash makes operands literal" {
+    let req = parse(["put", "--drive-id", "7", "--", "-local.txt", "/remote.txt"])?
+    assert req.operands.len() == 2
+    assert req.operands[0] == "-local.txt"
+    assert req.operands[1] == "/remote.txt"
+}
+
+test "drive subcommands route" {
+    let req = parse(["drive", "approve", "12", "--drive-id", "9"])?
+    assert req.command == .DriveApprove
+    assert req.options.drive_id == 9
+    let bad = parse(["drive", "explode", "x"])
+    assert bad.is_err()
+}
+
+test "json scoping and confirmations" {
+    let nope = route(["ls", "/Photos", "--json"])
+    assert nope.is_err()
+    if nope is .Err(e) { assert e.code == "invalid_argument" }
+    let ls = route(["ls", "/Photos", "--json", "--drive-id", "5"])?
+    assert ls.rpc is .Some
+    if ls.rpc is .Some(call) {
+        assert call.method == "ls"
+        assert call.drive_id == 5
+    }
+    let rm = route(["rm", "/x", "--json", "--drive-id", "5"])
+    assert rm.is_err()
+    if rm is .Err(e) { assert e.code == "confirmation_required" }
+    let rm_ok = route(["rm", "/x", "--json", "--drive-id", "5", "--yes"])?
+    assert rm_ok.command == .Rm
+    let cat = route(["cat", "/x", "--json"])
+    assert cat.is_err()
+}
+
+test "get sets a no-clobber check unless --yes" {
+    let get = route(["get", "/a", "./a.txt", "--drive-id", "1", "--json"])?
+    assert get.clobber_check == "./a.txt"
+    let forced = route(["get", "/a", "./a.txt", "--drive-id", "1", "--json", "--yes"])?
+    assert forced.clobber_check.is_empty()
+}
+
+test "put json is single file and rejects extract" {
+    let put = route(["put", "a.txt", "/a.txt", "--drive-id", "1", "--json"])?
+    assert put.regular_file_check == "a.txt"
+    let extract = route(["put", "--extract", "a.zip", "/a", "--drive-id", "1", "--json"])
+    assert extract.is_err()
+}
+
+test "absolute path validation and durations" {
+    assert is_canonical_absolute("/")
+    assert is_canonical_absolute("/Photos/2026")
+    assert !is_canonical_absolute("Photos")
+    assert !is_canonical_absolute("/Photos/")
+    assert !is_canonical_absolute("/Photos//x")
+    assert !is_canonical_absolute("/Photos/../x")
+    assert valid_duration("30s")
+    assert valid_duration("1m30s")
+    assert !valid_duration("30")
+    assert !valid_duration("0x")
+}
+
+test "json restrictions for interactive and drive commands" {
+    let unlock = route(["unlock", "--json"])
+    assert unlock.is_err()
+    let unlock_ok = route(["unlock", "--json", "--password-stdin", "--non-interactive"])?
+    assert unlock_ok.command == .Unlock
+    let setup = route(["setup", "--json"])
+    assert setup.is_err()
+    let mount_start = route(["mount", "--json"])
+    assert mount_start.is_err()
+    let mount_status = route(["mount", "status", "--json"])?
+    assert mount_status.command == .MountStatus
+    let daemon_start = route(["daemon", "start", "--json"])
+    assert daemon_start.is_err()
+    let daemon_status = route(["daemon", "status", "--json"])?
+    assert daemon_status.command == .DaemonStatus
+    let drive_use = route(["drive", "use", "x", "--json"])
+    assert drive_use.is_err()
+    let requests = route(["drive", "requests", "--json", "--drive-id", "3"])?
+    assert requests.rpc is .Some
+    if requests.rpc is .Some(call) {
+        assert call.method == "drive.requests"
+        assert call.drive_id == 3
+    }
+    let rebuild = route(["rebuild", "--json", "--drive-id", "3"])
+    assert rebuild.is_err()
+    if rebuild is .Err(e) { assert e.code == "confirmation_required" }
+    let override = route(["ls", "--output", "text"])?
+    assert !override.options.json
+}

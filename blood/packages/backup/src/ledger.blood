@@ -1,0 +1,543 @@
+//! Durable photo/video backup ledger.
+//!
+//! The ledger is one versioned JSON document scoped to one account and drive.
+//! It records the canonical `tdrive.core.BackupItem` fields, retry state and
+//! the uncertain-outcome flag. Writes replace the document atomically through
+//! `std.sys.write_text`.
+//!
+//! Restart recovery keeps confirmed receipts and skipped records, resumes
+//! `Staged` records, and holds a leftover `Uploading` record as `Paused` with
+//! `uncertain = true`. An uncertain upload is never sent automatically.
+
+namespace tdrive.backup
+
+pub const LEDGER_VERSION: u32 = 1
+
+pub fn state_name(state: tdrive.core.BackupState) -> str {
+    match state {
+        .Discovered => "discovered"
+        .Staged => "staged"
+        .Uploading => "uploading"
+        .Uploaded => "uploaded"
+        .Skipped => "skipped"
+        .Failed => "failed"
+        .Paused => "paused"
+    }
+}
+
+pub fn state_from_name(name: str) -> Option<tdrive.core.BackupState> {
+    if name == "discovered" { return .Some(.Discovered) }
+    if name == "staged" { return .Some(.Staged) }
+    if name == "uploading" { return .Some(.Uploading) }
+    if name == "uploaded" { return .Some(.Uploaded) }
+    if name == "skipped" { return .Some(.Skipped) }
+    if name == "failed" { return .Some(.Failed) }
+    if name == "paused" { return .Some(.Paused) }
+    .None
+}
+
+priv fn relative_dir_of(relative_path: str) -> str {
+    let i = relative_path.len()
+    while i > 0 {
+        if relative_path.byte(i - 1) == '/' {
+            return relative_path[0..i - 1].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+@derive(std.Json)
+pub struct LedgerRecord {
+    pub id: str = ""
+    pub source_path: str = ""
+    pub relative_path: str = ""
+    pub size: u64 = 0
+    pub modified_at: i64 = 0
+    pub content_hash: str = ""
+    pub state: str = "discovered"
+    pub remote_id: str = ""
+    pub remote_message_id: i64 = 0
+    pub attempts: u32 = 0
+    pub last_error: str = ""
+    pub next_retry_at: i64 = 0
+    pub uncertain: bool = false
+    pub captured_at: i64 = 0
+    pub updated_at: i64 = 0
+    pub relative_dir: str = ""
+    pub staged_path: str = ""
+}
+
+@derive(std.Json)
+pub struct LedgerDocument {
+    pub version: u32 = LEDGER_VERSION
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+    pub manual_paused: bool = false
+    pub records: Vec<LedgerRecord> = []
+}
+
+pub struct Ledger {
+    pub version: u32 = LEDGER_VERSION
+    pub scope: BackupScope = BackupScope {}
+    pub manual_paused: bool = false
+    pub records: Vec<LedgerRecord> = []
+}
+
+pub fn Ledger.new(scope: BackupScope) -> Ledger {
+    Ledger { scope: scope }
+}
+
+pub fn LedgerRecord.backup_item(r: LedgerRecord) -> tdrive.core.BackupItem {
+    let state = state_from_name(r.state.clone()) ?? .Discovered
+    tdrive.core.BackupItem {
+        id: r.id.clone(),
+        source_path: r.source_path.clone(),
+        relative_path: r.relative_path.clone(),
+        size: r.size,
+        modified_at: r.modified_at,
+        content_hash: r.content_hash.clone(),
+        state: state,
+        remote_id: r.remote_id.clone(),
+        attempts: r.attempts,
+        last_error: r.last_error.clone()
+    }
+}
+
+priv fn find_identity(records: [LedgerRecord], source_path: str, relative_path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < records.len() {
+        if records[i].source_path == source_path && records[i].relative_path == relative_path {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Ledger.find_item(l: Ledger, item_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < l.records.len() {
+        if l.records[i].id == item_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn can_dedupe_state(state: str) -> bool {
+    state == "discovered" || state == "staged" || state == "uploading" || state == "uploaded"
+}
+
+priv fn find_content_hash(records: [LedgerRecord], content_hash: str) -> Option<u64> {
+    if content_hash.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < records.len() {
+        if records[i].content_hash == content_hash && can_dedupe_state(records[i].state) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum EnqueueOutcome {
+    Added
+    Unchanged
+    Changed
+    DuplicateContent
+    IgnoredSize
+    RejectedScope
+}
+
+pub fn Ledger.enqueue_item(mut l: Ledger, item: tdrive.core.BackupItem, now: i64) -> EnqueueOutcome {
+    if !l.scope.valid() {
+        return .RejectedScope
+    }
+    if find_identity(l.records, item.source_path, item.relative_path) is .Some(idx) {
+        let size_changed = l.records[idx].size != item.size
+        let mtime_changed = l.records[idx].modified_at != item.modified_at
+        let hash_changed = !item.content_hash.is_empty() && !l.records[idx].content_hash.is_empty() && l.records[idx].content_hash != item.content_hash
+        if size_changed || mtime_changed || hash_changed {
+            l.records[idx].size = item.size
+            l.records[idx].modified_at = item.modified_at
+            if !item.content_hash.is_empty() {
+                l.records[idx].content_hash = item.content_hash.clone()
+            }
+            l.records[idx].relative_dir = relative_dir_of(item.relative_path)
+            l.records[idx].state = "discovered".clone()
+            l.records[idx].remote_id = "".clone()
+            l.records[idx].remote_message_id = 0
+            l.records[idx].attempts = 0
+            l.records[idx].last_error = "".clone()
+            l.records[idx].next_retry_at = 0
+            l.records[idx].uncertain = false
+            l.records[idx].staged_path = "".clone()
+            l.records[idx].updated_at = now
+            return .Changed
+        }
+        return .Unchanged
+    }
+    if !fits_backup_limit(item.size, UploadPolicy {}) {
+        let id = if item.id.is_empty() { "${item.source_path}|${item.relative_path}" } else { item.id.clone() }
+        l.records.push(LedgerRecord {
+            id: id,
+            source_path: item.source_path.clone(),
+            relative_path: item.relative_path.clone(),
+            size: item.size,
+            modified_at: item.modified_at,
+            content_hash: item.content_hash.clone(),
+            state: "skipped".clone(),
+            last_error: "file exceeds the supported backup size".clone(),
+            relative_dir: relative_dir_of(item.relative_path),
+            updated_at: now
+        })
+        return .IgnoredSize
+    }
+    if find_content_hash(l.records, item.content_hash) is .Some(_) {
+        let id = if item.id.is_empty() { "${item.source_path}|${item.relative_path}" } else { item.id.clone() }
+        l.records.push(LedgerRecord {
+            id: id,
+            source_path: item.source_path.clone(),
+            relative_path: item.relative_path.clone(),
+            size: item.size,
+            modified_at: item.modified_at,
+            content_hash: item.content_hash.clone(),
+            state: "skipped".clone(),
+            last_error: "duplicate content".clone(),
+            relative_dir: relative_dir_of(item.relative_path),
+            updated_at: now
+        })
+        return .DuplicateContent
+    }
+    let id = if item.id.is_empty() { "${item.source_path}|${item.relative_path}" } else { item.id.clone() }
+    l.records.push(LedgerRecord {
+        id: id,
+        source_path: item.source_path.clone(),
+        relative_path: item.relative_path.clone(),
+        size: item.size,
+        modified_at: item.modified_at,
+        content_hash: item.content_hash.clone(),
+        state: "discovered".clone(),
+        relative_dir: relative_dir_of(item.relative_path),
+        updated_at: now
+    })
+    .Added
+}
+
+pub fn Ledger.set_state(mut l: Ledger, idx: u64, state: tdrive.core.BackupState, now: i64) {
+    l.records[idx].state = state_name(state)
+    l.records[idx].updated_at = now
+}
+
+pub struct RecoveryReport {
+    pub ready_discovered: u64 = 0
+    pub staged_resumed: u64 = 0
+    pub uploading_held_uncertain: u64 = 0
+    pub failed_due: u64 = 0
+    pub failed_waiting_retry: u64 = 0
+    pub paused_kept: u64 = 0
+    pub uploaded_kept: u64 = 0
+    pub skipped_kept: u64 = 0
+}
+
+/// Reconcile persisted work after a process restart. A leftover `Uploading`
+/// record is held as `Paused` with `uncertain = true` because its remote
+/// outcome is unknown; only an explicit retry may send it again.
+pub fn Ledger.recover(mut l: Ledger, now: i64) -> RecoveryReport {
+    let report = RecoveryReport {}
+    let i: u64 = 0
+    while i < l.records.len() {
+        let state = l.records[i].state.clone()
+        if state == "uploading" {
+            l.records[i].state = "paused".clone()
+            l.records[i].uncertain = true
+            l.records[i].last_error = "upload interrupted; remote outcome uncertain".clone()
+            l.records[i].next_retry_at = 0
+            l.records[i].updated_at = now
+            report.uploading_held_uncertain += 1
+        } else if state == "staged" {
+            report.staged_resumed += 1
+        } else if state == "discovered" {
+            report.ready_discovered += 1
+        } else if state == "failed" {
+            if l.records[i].next_retry_at <= now {
+                report.failed_due += 1
+            } else {
+                report.failed_waiting_retry += 1
+            }
+        } else if state == "paused" {
+            report.paused_kept += 1
+        } else if state == "uploaded" {
+            report.uploaded_kept += 1
+        } else if state == "skipped" {
+            report.skipped_kept += 1
+        }
+        i += 1
+    }
+    report
+}
+
+pub struct Progress {
+    pub discovered: u64 = 0
+    pub staged: u64 = 0
+    pub uploading: u64 = 0
+    pub uploaded: u64 = 0
+    pub skipped: u64 = 0
+    pub failed: u64 = 0
+    pub paused: u64 = 0
+    pub total_items: u64 = 0
+    pub done_items: u64 = 0
+    pub total_bytes: u64 = 0
+    pub uploaded_bytes: u64 = 0
+    pub active_bytes: u64 = 0
+    pub pending_bytes: u64 = 0
+}
+
+pub fn Ledger.progress(l: Ledger) -> Progress {
+    let p = Progress {}
+    for r in l.records {
+        if r.state == "discovered" {
+            p.discovered += 1
+            p.total_items += 1
+            p.total_bytes += r.size
+            p.pending_bytes += r.size
+        } else if r.state == "staged" {
+            p.staged += 1
+            p.total_items += 1
+            p.total_bytes += r.size
+            p.pending_bytes += r.size
+        } else if r.state == "uploading" {
+            p.uploading += 1
+            p.total_items += 1
+            p.total_bytes += r.size
+            p.active_bytes += r.size
+        } else if r.state == "uploaded" {
+            p.uploaded += 1
+            p.total_items += 1
+            p.done_items += 1
+            p.total_bytes += r.size
+            p.uploaded_bytes += r.size
+        } else if r.state == "skipped" {
+            p.skipped += 1
+        } else if r.state == "failed" {
+            p.failed += 1
+            p.total_items += 1
+            p.total_bytes += r.size
+            p.pending_bytes += r.size
+        } else if r.state == "paused" {
+            p.paused += 1
+            p.total_items += 1
+            p.total_bytes += r.size
+            p.pending_bytes += r.size
+        }
+    }
+    p
+}
+
+pub fn Ledger.uncertain_count(l: Ledger) -> u64 {
+    let count: u64 = 0
+    for r in l.records {
+        if r.uncertain {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn Ledger.to_document(l: Ledger) -> LedgerDocument {
+    LedgerDocument {
+        version: l.version,
+        account_id: l.scope.account_id,
+        drive_id: l.scope.drive_id,
+        manual_paused: l.manual_paused,
+        records: l.records.clone()
+    }
+}
+
+pub fn Ledger.from_document(doc: LedgerDocument) -> Result<Ledger, tdrive.core.Error> {
+    if doc.version != LEDGER_VERSION {
+        return .Err(tdrive.core.Error.InvalidInput("unsupported backup ledger version"))
+    }
+    let scope = BackupScope { account_id: doc.account_id, drive_id: doc.drive_id }
+    if !scope.valid() {
+        return .Err(tdrive.core.Error.InvalidInput("backup ledger is missing its account or drive"))
+    }
+    let records: Vec<LedgerRecord> = []
+    for rec in doc.records {
+        if state_from_name(rec.state.clone()).is_none() {
+            return .Err(tdrive.core.Error.InvalidInput("backup ledger contains an unknown state"))
+        }
+        records.push(rec.clone())
+    }
+    .Ok(Ledger {
+        version: doc.version,
+        scope: scope,
+        manual_paused: doc.manual_paused,
+        records: records
+    })
+}
+
+pub fn Ledger.to_json(l: Ledger) -> str {
+    std.json.encode(l.to_document())
+}
+
+pub fn Ledger.from_json(text: str) -> Result<Ledger, tdrive.core.Error> {
+    let doc: LedgerDocument = try {
+        std.json.decode<LedgerDocument>(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(tdrive.core.Error.InvalidInput("corrupt backup ledger"))
+    }
+    Ledger.from_document(doc)
+}
+
+pub fn Ledger.save(l: Ledger, path: str) needs { std.sys.Fs } fails { tdrive.core.Error } {
+    let text = l.to_json()
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail tdrive.core.Error.Io("failed to write backup ledger")
+    }
+}
+
+pub fn Ledger.load(path: str) -> Ledger needs { std.sys.Fs } fails { tdrive.core.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail tdrive.core.Error.Io("failed to read backup ledger")
+        std.Malformed { .. } => fail tdrive.core.Error.InvalidInput("backup ledger is not valid UTF-8")
+    }
+    Ledger.from_json(text)?
+}
+
+priv fn candidate(path: str, hash: str) -> tdrive.core.BackupItem {
+    let normalized = tdrive.core.normalize_path(path)
+    let relative = if normalized.starts_with("/") { normalized[1..normalized.len()].clone() } else { normalized.clone() }
+    tdrive.core.BackupItem {
+        id: "id:$path",
+        source_path: path.clone(),
+        relative_path: relative,
+        size: 12,
+        modified_at: 100,
+        content_hash: hash.clone()
+    }
+}
+
+test "ledger deduplicates unchanged version and detects content changes" {
+    let scope = BackupScope { account_id: 1, drive_id: 100 }
+    let l = Ledger.new(scope)
+    let first = l.enqueue_item(candidate("/p/a.jpg", "h1"), 10)
+    assert first is .Added
+    assert l.records.len() == 1
+    assert l.records[0].relative_dir == "p"
+    let again = l.enqueue_item(candidate("/p/a.jpg", "h1"), 11)
+    assert again is .Unchanged
+    let changed_hash = l.enqueue_item(tdrive.core.BackupItem {
+        id: "id:/p/a.jpg",
+        source_path: "/p/a.jpg",
+        relative_path: "p/a.jpg",
+        size: 12,
+        modified_at: 100,
+        content_hash: "h2"
+    }, 12)
+    assert changed_hash is .Changed
+    assert l.records[0].content_hash == "h2"
+    let changed_size = l.enqueue_item(tdrive.core.BackupItem {
+        id: "id:/p/a.jpg",
+        source_path: "/p/a.jpg",
+        relative_path: "p/a.jpg",
+        size: 13,
+        modified_at: 100,
+        content_hash: "h2"
+    }, 13)
+    assert changed_size is .Changed
+    assert l.records[0].size == 13
+    assert l.records[0].state == "discovered"
+}
+
+test "ledger content hash dedupes a second source" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 100 })
+    let first = l.enqueue_item(candidate("/p/a.jpg", "same"), 10)
+    assert first is .Added
+    let queued_duplicate = l.enqueue_item(candidate("/p/b.jpg", "same"), 11)
+    assert queued_duplicate is .DuplicateContent
+    assert l.records[1].state == "skipped"
+    l.records[0].state = "uploaded".clone()
+    l.records[0].remote_id = "f:1".clone()
+    let duplicate = l.enqueue_item(candidate("/p/c.jpg", "same"), 12)
+    assert duplicate is .DuplicateContent
+    assert l.records.len() == 3
+    assert l.records[2].state == "skipped"
+    let p = l.progress()
+    assert p.uploaded == 1
+    assert p.skipped == 2
+    assert p.uploaded_bytes == 12
+    assert p.pending_bytes == 0
+}
+
+test "ledger restart recovery holds uncertain uploads" {
+    let l = Ledger.new(BackupScope { account_id: 1, drive_id: 100 })
+    let _ = l.enqueue_item(candidate("/p/a.jpg", "h1"), 10)
+    let _ = l.enqueue_item(candidate("/p/b.jpg", "h2"), 10)
+    let _ = l.enqueue_item(candidate("/p/c.jpg", "h3"), 10)
+    l.records[0].state = "uploading".clone()
+    l.records[1].state = "staged".clone()
+    l.records[2].state = "uploaded".clone()
+    let report = l.recover(50)
+    assert report.uploading_held_uncertain == 1
+    assert report.staged_resumed == 1
+    assert report.uploaded_kept == 1
+    assert l.records[0].state == "paused"
+    assert l.records[0].uncertain
+    assert l.records[1].state == "staged"
+    assert l.uncertain_count() == 1
+}
+
+test "ledger json round trip preserves scope and pause" {
+    let l = Ledger.new(BackupScope { account_id: 5, drive_id: 200 })
+    l.manual_paused = true
+    let _ = l.enqueue_item(candidate("/p/a.jpg", "h1"), 10)
+    l.records[0].state = "staged".clone()
+    l.records[0].staged_path = "/tmp/stage/a.jpg".clone()
+    let text = l.to_json()
+    let loaded = Ledger.from_json(text)?
+    assert loaded.scope.account_id == 5
+    assert loaded.scope.drive_id == 200
+    assert loaded.manual_paused
+    assert loaded.records.len() == 1
+    assert loaded.records[0].state == "staged"
+    assert loaded.records[0].staged_path == "/tmp/stage/a.jpg"
+    assert loaded.version == LEDGER_VERSION
+}
+
+test "ledger rejects corrupt or unknown versions" {
+    let bad_json = Ledger.from_json("{not json")
+    assert bad_json.is_err()
+    let doc = LedgerDocument {
+        version: 99,
+        account_id: 5,
+        drive_id: 200
+    }
+    assert Ledger.from_document(doc).is_err()
+    let bad_state = LedgerDocument {
+        version: 1,
+        account_id: 5,
+        drive_id: 200,
+        records: [LedgerRecord { state: "mystery".clone() }]
+    }
+    assert Ledger.from_document(bad_state).is_err()
+}
+
+test "ledger persistence writes and loads" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("backup-ledger")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ledger.json")
+        let l = Ledger.new(BackupScope { account_id: 5, drive_id: 200 })
+        let _ = l.enqueue_item(candidate("/p/a.jpg", "h1"), 10)
+        l.save(path)?
+        let loaded = Ledger.load(path)?
+        assert loaded.scope.account_id == 5
+        assert loaded.records.len() == 1
+    }
+}

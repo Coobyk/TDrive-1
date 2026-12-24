@@ -1,0 +1,439 @@
+//! Routing, session, engine-host and updater integration tests.
+
+namespace tdrive.daemon
+
+priv fn first_code(frames: Vec<WireFrame>) -> str {
+    if frames.len() == 0 {
+        return "no-frames"
+    }
+    frames[0].error_code.clone()
+}
+
+priv fn join(items: Vec<str>, sep: str) -> str {
+    std.text.join(items, sep)
+}
+
+test "router covers every command with stable error codes" {
+    let backend = FakeBackend.new()
+    backend.vault_password = "hunter2"
+    FakeBackend.seed_text(mut backend, "hello")
+    let scope = Scope { account_id: 7, drive_id: 0 }
+
+    let status = dispatch(mut backend, "daemon.status", "", scope)
+    match status {
+        .Ok { payload } => assert payload.contains("4242"),
+        .Failed { .. } => assert false,
+    }
+    let ping = dispatch(mut backend, "daemon.ping", "", scope)
+    match ping {
+        .Ok { payload } => assert payload.contains("4242"),
+        .Failed { .. } => assert false,
+    }
+    let whoami = dispatch(mut backend, "auth.whoami", "", scope)
+    match whoami {
+        .Ok { payload } => assert payload.contains("Tester"),
+        .Failed { .. } => assert false,
+    }
+    let drives = dispatch(mut backend, "drive.list", "", scope)
+    match drives {
+        .Ok { payload } => assert payload.contains("Personal"),
+        .Failed { .. } => assert false,
+    }
+    let listed = dispatch(mut backend, "fs.list", "{\"path\":\"/\"}", scope)
+    match listed {
+        .Ok { payload } => assert payload.contains("drive_id"),
+        .Failed { .. } => assert false,
+    }
+    assert backend.calls.contains("list:10:/")
+    assert backend.active_drive_id == 10
+
+    let explicit = dispatch(mut backend, "fs.list", "{\"path\":\"/\",\"drive_id\":20}", scope)
+    match explicit {
+        .Ok { .. } => assert true,
+        .Failed { .. } => assert false,
+    }
+    assert backend.calls.contains("list:20:/")
+    assert backend.active_drive_id == 10
+
+    let put = dispatch(mut backend, "transfer.upload", "{\"path\":\"/a.txt\",\"local_path\":\"/tmp/a\"}", scope)
+    match put {
+        .Ok { payload } => assert payload.contains("a.txt"),
+        .Failed { code, message } => {
+            assert false
+        }
+    }
+    let get = dispatch(mut backend, "transfer.download", "{\"path\":\"/a.txt\",\"local_path\":\"/tmp/out\"}", scope)
+    match get {
+        .Ok { payload } => assert payload.contains("/tmp/out"),
+        .Failed { .. } => assert false,
+    }
+    let cat = dispatch(mut backend, "fs.cat", "{\"path\":\"/a.txt\"}", scope)
+    match cat {
+        .Ok { payload } => assert payload.contains("68656c6c6f"),
+        .Failed { .. } => assert false,
+    }
+    let mkdir = dispatch(mut backend, "fs.mkdir", "{\"path\":\"/docs\"}", scope)
+    match mkdir {
+        .Ok { payload } => assert payload.contains("docs"),
+        .Failed { .. } => assert false,
+    }
+    let moved = dispatch(mut backend, "fs.move", "{\"source\":\"/a\",\"destination\":\"/b\"}", scope)
+    match moved {
+        .Ok { .. } => assert true,
+        .Failed { .. } => assert false,
+    }
+    let removed = dispatch(mut backend, "fs.remove", "{\"path\":\"/b\"}", scope)
+    match removed {
+        .Ok { .. } => assert true,
+        .Failed { .. } => assert false,
+    }
+    let synced = dispatch(mut backend, "maintenance.sync", "", scope)
+    match synced {
+        .Ok { payload } => assert payload.contains("scanned"),
+        .Failed { .. } => assert false,
+    }
+    let rebuilt = dispatch(mut backend, "maintenance.rebuild", "", scope)
+    match rebuilt {
+        .Ok { payload } => assert payload.contains("operations"),
+        .Failed { .. } => assert false,
+    }
+    let mount = dispatch(mut backend, "mount.status", "", scope)
+    match mount {
+        .Ok { .. } => assert true,
+        .Failed { .. } => assert false,
+    }
+
+    let relative = dispatch(mut backend, "fs.list", "{\"path\":\"relative\"}", scope)
+    match relative {
+        .Failed { code, .. } => assert code == "invalid_request",
+        .Ok { .. } => assert false,
+    }
+    let unknown = dispatch(mut backend, "nope.command", "", scope)
+    match unknown {
+        .Failed { code, .. } => assert code == "unknown_command",
+        .Ok { .. } => assert false,
+    }
+    let bad_json = dispatch(mut backend, "fs.list", "{not json", scope)
+    match bad_json {
+        .Failed { code, .. } => assert code == "invalid_request",
+        .Ok { .. } => assert false,
+    }
+    backend.fail_list = true
+    let missing = dispatch(mut backend, "fs.list", "{\"path\":\"/\"}", scope)
+    match missing {
+        .Failed { code, .. } => assert code == "not_found",
+        .Ok { .. } => assert false,
+    }
+}
+
+test "vault unlock validates the password without leaking it" {
+    let backend = FakeBackend.new()
+    backend.vault_password = "hunter2"
+    let scope = Scope { account_id: 7, drive_id: 10 }
+    let empty = dispatch(mut backend, "vault.unlock", "{\"password\":\"\"}", scope)
+    match empty {
+        .Failed { code, .. } => assert code == "invalid_input",
+        .Ok { .. } => assert false,
+    }
+    let wrong = dispatch(mut backend, "vault.unlock", "{\"password\":\"guess-9876\"}", scope)
+    match wrong {
+        .Failed { code, message } => {
+            assert code == "invalid_encryption_password"
+            assert !message.contains("guess-9876")
+        }
+        .Ok { .. } => assert false,
+    }
+    let right = dispatch(mut backend, "vault.unlock", "{\"password\":\"hunter2\"}", scope)
+    match right {
+        .Ok { payload } => {
+            assert payload.contains("\"unlocked\":true")
+            assert !payload.contains("hunter2")
+        }
+        .Failed { .. } => assert false,
+    }
+}
+
+test "session requires handshake and enforces protocol version" {
+    let backend = FakeBackend.new()
+    let session = Session.new(1)
+    let early = Session.push_frame(
+        mut session,
+        mut backend,
+        WireFrame.request("r1", "daemon.status", ""),
+    )
+    assert first_code(early) == CODE_HANDSHAKE_REQUIRED
+
+    let mismatch = Session.push_frame(
+        mut session,
+        mut backend,
+        WireFrame.handshake("h1", 99, "cli"),
+    )
+    assert first_code(mismatch) == CODE_UNSUPPORTED_VERSION
+    let after = Session.push_frame(
+        mut session,
+        mut backend,
+        WireFrame.request("r2", "daemon.status", ""),
+    )
+    assert first_code(after) == CODE_UNSUPPORTED_VERSION
+}
+
+test "session handshakes, correlates ids and dispatches over split reads" {
+    let backend = FakeBackend.new()
+    let session = Session.new(1)
+    let hello = Session.push_frame(
+        mut session,
+        mut backend,
+        WireFrame.handshake("h1", PROTOCOL_VERSION, "cli"),
+    )
+    assert hello.len() == 1
+    assert hello[0].kind == KIND_HELLO
+    assert hello[0].id == "h1"
+    assert session.handshake is .Ready
+
+    let request = encode_frame(WireFrame.request("r7", "daemon.status", ""))
+    let bytes = std.bytes.of_str(request)
+    let first = Session.push_chunk(mut session, mut backend, bytes[0..5])
+    assert first.len() == 0
+    let second = Session.push_chunk(mut session, mut backend, bytes[5..bytes.len()])
+    assert second.len() == 1
+    assert second[0].kind == KIND_RESPONSE
+    assert second[0].id == "r7"
+    assert second[0].ok
+    assert second[0].payload.contains("4242")
+}
+
+test "malformed frames report a stable code and leave the session usable" {
+    let backend = FakeBackend.new()
+    let session = Session.new(1)
+    let _ = Session.push_frame(mut session, mut backend, WireFrame.handshake("h1", PROTOCOL_VERSION, "cli"))
+    let bad = std.bytes.of_str("not-json\n")
+    let replies = Session.push_chunk(mut session, mut backend, bad)
+    assert replies.len() == 1
+    assert replies[0].error_code == CODE_MALFORMED_FRAME
+    let good = encode_frame(WireFrame.request("r1", "daemon.status", ""))
+    let ok = Session.push_chunk(mut session, mut backend, std.bytes.of_str(good))
+    assert ok.len() == 1
+    assert ok[0].ok
+    assert ok[0].id == "r1"
+}
+
+test "concurrent requests, duplicate ids and cancellation" {
+    let backend = FakeBackend.new()
+    let session = Session.new(1)
+    let _ = Session.push_frame(mut session, mut backend, WireFrame.handshake("h1", PROTOCOL_VERSION, "cli"))
+    assert Session.begin_request(mut session, "slow")
+    assert Session.begin_request(mut session, "other")
+    assert session.in_flight.len() == 2
+
+    let duplicate = Session.push_frame(
+        mut session,
+        mut backend,
+        WireFrame.request("slow", "daemon.status", ""),
+    )
+    assert first_code(duplicate) == CODE_DUPLICATE_REQUEST
+
+    let cancelled = Session.push_frame(
+        mut session,
+        mut backend,
+        WireFrame.cancel("c1", "slow"),
+    )
+    assert cancelled.len() == 2
+    assert cancelled[0].id == "slow"
+    assert cancelled[0].error_code == CODE_CANCELLED
+    assert cancelled[1].id == "c1"
+    assert cancelled[1].ok
+    assert !session.is_in_flight("slow")
+    assert session.is_in_flight("other")
+    assert session.cancelled.contains("slow")
+
+    let unknown = Session.push_frame(
+        mut session,
+        mut backend,
+        WireFrame.cancel("c2", "missing"),
+    )
+    assert first_code(unknown) == CODE_UNKNOWN_REQUEST
+}
+
+test "disconnect cancels every in-flight request and drops queued events" {
+    let session = Session.new(1)
+    assert Session.begin_request(mut session, "a")
+    assert Session.begin_request(mut session, "b")
+    Session.queue_event(mut session, WireFrame.event("", "progress", "{}"))
+    let ids = Session.disconnect(mut session)
+    assert ids.contains("a") && ids.contains("b")
+    assert session.is_in_flight("a") == false
+    assert session.cancelled.contains("a")
+    assert session.events.len() == 0
+    assert session.connected == false
+
+    let bounded = Session.with_config(2, SessionConfig { max_line_bytes: MAX_LINE_BYTES, max_events: 2 })
+    Session.queue_event(mut bounded, WireFrame.event("", "one", "{}"))
+    Session.queue_event(mut bounded, WireFrame.event("", "two", "{}"))
+    Session.queue_event(mut bounded, WireFrame.event("", "three", "{}"))
+    let events = Session.drain_events(mut bounded)
+    assert events.len() == 2
+    assert events[0].event == "two"
+    assert events[1].event == "three"
+}
+
+test "engine host starts and stops in dependency order" {
+    let host = EngineHost.new(move FakeBackend.new(), move MemoryLock.new(), Logger.with_secrets([]))
+    assert EngineHost.start(mut host, test_host_config())
+    assert host.phase is .Running
+    assert join(host.trace, ",") == "paths,logging,updater,engine,backup,lock,mount,sweep,update_cleanup"
+    assert join(host.engine.lifecycle, ",") == "open_engine,open_backup,mount_start,sweep,cleanup_update"
+    assert host.lock.held()
+    assert host.mount.running
+    assert host.updater.cleanup_done
+
+    let cancelled = EngineHost.shutdown(mut host)
+    assert cancelled.len() == 0
+    assert host.phase is .Stopped
+    assert join(host.trace, ",") == "paths,logging,updater,engine,backup,lock,mount,sweep,update_cleanup,connections_cancelled,mount_stop,backup_stop,engine_close,lock_release,logging_close"
+    assert join(host.engine.lifecycle, ",") == "open_engine,open_backup,mount_start,sweep,cleanup_update,mount_stop,close_backup,close_engine"
+    assert !host.lock.held()
+    assert host.log.closed
+}
+
+test "database failure prevents construction and runs no later stage" {
+    let backend = FakeBackend.new()
+    backend.engine_fatal = true
+    let host = EngineHost.new(backend, MemoryLock.new(), Logger.with_secrets([]))
+    assert !EngineHost.start(mut host, test_host_config())
+    assert host.phase is .Failed
+    assert host.last_error_stage == "engine"
+    assert host.last_error_code == CODE_STORAGE_UNAVAILABLE
+    assert host.trace.len() == 3
+    assert host.lock.acquire_calls == 0
+    assert host.engine.lifecycle.contains("open_engine")
+    assert !host.engine.lifecycle.contains("open_backup")
+}
+
+test "telegram offline leaves the engine running with a warning" {
+    let backend = FakeBackend.new()
+    backend.engine_offline = true
+    backend.online = false
+    let host = EngineHost.new(backend, MemoryLock.new(), Logger.with_secrets([]))
+    assert EngineHost.start(mut host, test_host_config())
+    assert host.phase is .Running
+    assert host.warnings.contains("telegram_offline")
+    assert host.lock.held()
+    assert !EngineHost.status(mut host).online
+}
+
+test "backup failure rolls back the engine and skips lock and mount" {
+    let backend = FakeBackend.new()
+    backend.backup_fatal = true
+    let host = EngineHost.new(backend, MemoryLock.new(), Logger.with_secrets([]))
+    assert !EngineHost.start(mut host, test_host_config())
+    assert host.last_error_stage == "backup"
+    assert host.engine.lifecycle.contains("close_engine")
+    assert !host.engine.lifecycle.contains("mount_start")
+    assert host.lock.acquire_calls == 0
+}
+
+test "owner lock contention rolls back the engine and backup" {
+    let lock = MemoryLock.new()
+    OwnerLock.acquire(mut lock, "gui", 99, 5) catch { _ => assert false }
+    let host = EngineHost.new(FakeBackend.new(), lock, Logger.with_secrets([]))
+    assert !EngineHost.start(mut host, test_host_config())
+    assert host.last_error_stage == "lock"
+    assert host.last_error_code == CODE_OWNER_LOCKED
+    assert host.engine.lifecycle.contains("close_backup")
+    assert host.engine.lifecycle.contains("close_engine")
+    assert !host.engine.lifecycle.contains("mount_start")
+}
+
+test "mount failure rolls back the lock and never cleans the update" {
+    let backend = FakeBackend.new()
+    backend.mount_fatal = true
+    let host = EngineHost.new(backend, MemoryLock.new(), Logger.with_secrets([]))
+    assert !EngineHost.start(mut host, test_host_config())
+    assert host.last_error_stage == "mount"
+    assert !host.lock.held()
+    assert host.engine.lifecycle.contains("close_backup")
+    assert host.engine.lifecycle.contains("close_engine")
+    assert !host.engine.lifecycle.contains("sweep")
+    assert !host.engine.lifecycle.contains("cleanup_update")
+    assert !host.trace.contains("sweep")
+}
+
+test "event sink fans out and drops the oldest frame on overflow" {
+    let hub = EventHub.with_capacity(2)
+    EventHub.subscribe(mut hub, 1)
+    EventHub.subscribe(mut hub, 2)
+    EventHub.subscribe(mut hub, 3)
+    assert EventHub.emit(mut hub, WireFrame.event("", "one", "{}")) == 3
+    assert EventHub.emit(mut hub, WireFrame.event("", "two", "{}")) == 3
+    assert EventHub.emit(mut hub, WireFrame.event("", "three", "{}")) == 3
+    let one = EventHub.drain(mut hub, 1)
+    assert one.len() == 2
+    assert one[0].event == "two"
+    assert one[1].event == "three"
+    match EventHub.find(hub, 1) {
+        .Some(index) => assert hub.subscriptions[index].dropped == 1,
+        .None => assert false,
+    }
+    assert EventHub.drain(mut hub, 2).len() == 2
+    assert EventHub.drain(mut hub, 3).len() == 2
+}
+
+test "host requests carry a fixed scope and disconnect cancels in-flight work" {
+    let host = EngineHost.new(move FakeBackend.new(), move MemoryLock.new(), Logger.with_secrets([]))
+    assert EngineHost.start(mut host, test_host_config())
+    EngineHost.connect(mut host, 1)
+    EngineHost.connect(mut host, 2)
+
+    let replies = EngineHost.dispatch_request(mut host, 1, "r1", "fs.list", "{\"path\":\"/\"}")
+    assert replies.len() == 1
+    assert replies[0].ok
+    assert host.engine.calls.contains("list:10:/")
+
+    assert ConnectionTracker.begin(
+        mut host.connections,
+        1,
+        "inflight",
+        Scope { account_id: 7, drive_id: 10 },
+    )
+    EngineHost.set_active_drive(mut host, 7, 30)
+    match ConnectionTracker.find(host.connections, "inflight") {
+        .Some(scope) => assert scope.drive_id == 10,
+        .None => assert false,
+    }
+    let cancelled = EngineHost.disconnect(mut host, 1)
+    assert cancelled.len() == 1
+    assert cancelled[0] == "inflight"
+    assert ConnectionTracker.is_cancelled(host.connections, "inflight")
+    assert ConnectionTracker.is_connected(host.connections, 2)
+    assert ConnectionTracker.is_connected(host.connections, 1) == false
+}
+
+test "host fanout delivers events only to connected sessions" {
+    let host = EngineHost.new(move FakeBackend.new(), move MemoryLock.new(), Logger.with_secrets([]))
+    assert EngineHost.start(mut host, test_host_config())
+    EngineHost.connect(mut host, 1)
+    EngineHost.connect(mut host, 2)
+    assert EngineHost.fanout_event(mut host, "transfer_progress", "{\"done\":1}") == 2
+    let one = EngineHost.drain_events(mut host, 1)
+    let two = EngineHost.drain_events(mut host, 2)
+    assert one.len() == 1 && one[0].event == "transfer_progress"
+    assert two.len() == 1 && two[0].event == "transfer_progress"
+}
+
+test "startup checks the update manifest and cleans up only when allowed" {
+    let config = test_host_config()
+    config.manifest = .Some(accepted_manifest())
+    let backend = FakeBackend.new()
+    backend.cleanup_update_ok = false
+    let host = EngineHost.new(backend, MemoryLock.new(), Logger.with_secrets([]))
+    assert EngineHost.start(mut host, config)
+    assert host.updater.phase is .Available
+    assert !host.updater.cleanup_done
+    assert host.engine.lifecycle.contains("cleanup_update")
+
+    let config2 = test_host_config()
+    config2.manifest = .Some(accepted_manifest())
+    let host2 = EngineHost.new(move FakeBackend.new(), move MemoryLock.new(), Logger.with_secrets([]))
+    assert EngineHost.start(mut host2, config2)
+    assert host2.updater.cleanup_done
+}

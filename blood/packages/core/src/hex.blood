@@ -1,0 +1,61 @@
+//! Lower-case hex helpers for hashes, ids and wire diagnostics.
+
+namespace tdrive.core
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        let hi = (b >> 4) & 0x0f
+        let lo = b & 0x0f
+        out.push_byte(HEX_DIGITS.byte(hi.to_u64()))
+        out.push_byte(HEX_DIGITS.byte(lo.to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+pub fn hex_decode(text: str) -> Vec<u8> fails { Error } {
+    if text.len() % 2 != 0 {
+        fail Error.InvalidInput("odd hex length")
+    }
+    let out = Vec.with_capacity(text.len() / 2)
+    let i: u64 = 0
+    while i < text.len() {
+        let .Some(hi) = hex_value(text.byte(i)) else {
+            fail Error.InvalidInput("invalid hex digit")
+        }
+        let .Some(lo) = hex_value(text.byte(i + 1)) else {
+            fail Error.InvalidInput("invalid hex digit")
+        }
+        out.push(hi * 16 + lo)
+        i += 2
+    }
+    out
+}
+
+test "hex round trips" {
+    let data: Vec<u8> = [0u8, 15, 16, 255]
+    let encoded = hex_encode(data)
+    assert encoded == "000f10ff"
+    let decoded = hex_decode("000F10ff")?
+    assert decoded.len() == 4
+    assert decoded[0] == 0 && decoded[1] == 15 && decoded[2] == 16 && decoded[3] == 255
+    let bad = hex_decode("abc") catch {
+        _ => Vec.with_capacity(0)
+    }
+    assert bad.len() == 0
+}

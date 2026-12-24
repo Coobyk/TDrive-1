@@ -1,0 +1,503 @@
+//! Import job state machine, per-entry upload handoff, progress and staging.
+//!
+//! The state machine is transport-agnostic: a caller plans a folder/archive,
+//! starts the job, takes per-entry handoffs in batches, reports an outcome for
+//! each index, and gets a summary (including an estimate for files the walk
+//! never reached). Staging paths are tracked and cleaned on both success and
+//! failure; cleanup is idempotent.
+
+namespace tdrive.imports
+
+pub struct Staging {
+    pub paths: Vec<str> = []
+    pub removed: Vec<str> = []
+    pub cleaned: bool = false
+    pub cleanup_count: u64 = 0
+}
+
+pub fn Staging.track(mut s: Staging, path: str) {
+    if !path.is_empty() {
+        s.paths.push(path.clone())
+    }
+}
+
+/// Return the tracked paths to remove and mark the staging area cleaned.
+/// A second call is a no-op returning an empty list.
+pub fn Staging.cleanup(mut s: Staging) -> Vec<str> {
+    if s.cleaned {
+        return []
+    }
+    s.cleaned = true
+    s.cleanup_count += 1
+    let out = s.paths.clone()
+    s.removed = out.clone()
+    s.paths.clear()
+    out
+}
+
+pub fn Staging.is_cleaned(s: Staging) -> bool {
+    s.cleaned
+}
+
+@derive(Copy, Eq)
+pub enum JobState {
+    Planned
+    Uploading
+    Completed
+    Cancelled
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum EntryState {
+    Pending
+    Uploading
+    Uploaded
+    Skipped
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum EntryOutcome {
+    Uploaded
+    Skipped
+    Failed(FailureCategory)
+    Cancelled
+    Uncertain
+}
+
+@derive(Eq)
+pub struct JobEntry {
+    pub index: u64 = 0
+    pub rel_path: str = ""
+    pub parent_rel: str = ""
+    pub name: str = ""
+    pub size: u64 = 0
+    pub modified_at: u64 = 0
+    pub source_ref: str = ""
+    pub skip_existing: bool = false
+    pub keep_both: bool = false
+    pub state: EntryState = .Pending
+}
+
+@derive(Eq)
+pub struct Handoff {
+    pub index: u64
+    pub rel_path: str
+    pub parent_rel: str
+    pub name: str
+    pub size: u64
+    pub skip_existing: bool = false
+    pub keep_both: bool = false
+}
+
+@derive(Eq)
+pub struct EntryResult {
+    pub index: u64
+    pub outcome: EntryOutcome
+}
+
+@derive(Copy, Eq)
+pub struct BatchProgress {
+    pub total: u64 = 0
+    pub pending: u64 = 0
+    pub uploading: u64 = 0
+    pub uploaded: u64 = 0
+    pub skipped: u64 = 0
+    pub failed: u64 = 0
+    pub done: u64 = 0
+    pub scheduled: u64 = 0
+}
+
+pub struct ImportJob {
+    pub state: JobState = .Planned
+    pub root_name: str = ""
+    pub root_reused: bool = false
+    pub root_object_id: str = ""
+    pub folders: Vec<PlannedFolder> = []
+    pub entries: Vec<JobEntry> = []
+    pub failures: Vec<UploadFailure> = []
+    pub next_index: u64 = 0
+    pub uploaded: u64 = 0
+    pub skipped: u64 = 0
+    pub failed: u64 = 0
+    pub cancelled: bool = false
+    pub fatal: Option<FailureCategory> = .None
+    pub empty: u64 = 0
+    pub oversize: u64 = 0
+    pub ignored: u64 = 0
+    pub error_count: u64 = 0
+    pub errors: Vec<str> = []
+    pub staging: Staging = Staging {}
+}
+
+pub struct ImportSummary {
+    pub state: JobState = .Completed
+    pub uploaded: u64 = 0
+    pub failed: u64 = 0
+    pub skipped: u64 = 0
+    pub scheduled: u64 = 0
+    pub unattempted: u64 = 0
+    pub error_count: u64 = 0
+    pub errors: Vec<str> = []
+    pub staging_removed: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct PreflightInput {
+    pub name: str
+    pub exists: bool = true
+    pub size: u64 = 0
+}
+
+pub struct PreflightResult {
+    pub files: u64 = 0
+    pub empty: u64 = 0
+    pub oversize: u64 = 0
+    pub missing: u64 = 0
+    pub error_count: u64 = 0
+    pub errors: Vec<str> = []
+    pub limit_exceeded: bool = false
+}
+
+/// Preflight selected top-level inputs: a missing source is reported, an
+/// empty plain file is skipped, and a stored size past the file/part ceiling
+/// is excluded from uploads (matching the Go planning rules).
+pub fn preflight(inputs: [PreflightInput], encrypted: bool, max_items: u64) -> PreflightResult {
+    let result = PreflightResult {}
+    for input in inputs {
+        if !input.exists {
+            result.missing += 1
+            result.error_count += 1
+            if result.errors.len() < MAX_IMPORT_ERROR_DETAILS {
+                result.errors.push("${input.name}: source missing")
+            }
+            continue
+        }
+        let stored = if encrypted { tdrive.core.encrypted_stored_size(input.size) } else { input.size }
+        if stored == 0 {
+            result.empty += 1
+            continue
+        }
+        if tdrive.core.exceeds_file_limit(stored) {
+            result.oversize += 1
+            continue
+        }
+        result.files += 1
+        if result.files > max_items {
+            result.limit_exceeded = true
+            return result
+        }
+    }
+    result
+}
+
+pub fn ImportJob.new(root_name: str, plan: FolderPlan) -> ImportJob {
+    let entries: Vec<JobEntry> = []
+    let index: u64 = 0
+    for file in plan.files {
+        entries.push(JobEntry {
+            index: index,
+            rel_path: file.rel_path.clone(),
+            parent_rel: file.parent_rel.clone(),
+            name: file.name.clone(),
+            size: file.size,
+            modified_at: file.modified_at,
+            source_ref: file.source_ref.clone(),
+            skip_existing: file.skip_existing,
+            keep_both: file.keep_both,
+        })
+        index += 1
+    }
+    ImportJob {
+        root_name: root_name.clone(),
+        root_reused: plan.root_reused,
+        root_object_id: plan.root_object_id.clone(),
+        folders: plan.folders.clone(),
+        entries: entries,
+        empty: plan.empty,
+        oversize: plan.oversize,
+        ignored: plan.ignored,
+        error_count: plan.error_count,
+        errors: plan.errors.clone(),
+    }
+}
+
+pub fn ImportJob.track_staging(mut job: ImportJob, path: str) {
+    job.staging.track(path)
+}
+
+pub fn ImportJob.start(mut job: ImportJob) -> bool {
+    if !(job.state is .Planned) {
+        return false
+    }
+    job.state = .Uploading
+    true
+}
+
+/// Hand off one pending entry for upload. Returns `.None` once the job is
+/// cancelled, finished, or the index is not pending.
+pub fn ImportJob.begin(mut job: ImportJob, index: u64) -> Option<Handoff> {
+    if job.cancelled || !(job.state is .Uploading) {
+        return .None
+    }
+    if index >= job.entries.len() {
+        return .None
+    }
+    if !(job.entries[index].state is .Pending) {
+        return .None
+    }
+    job.entries[index].state = .Uploading
+    .Some(Handoff {
+        index: index,
+        rel_path: job.entries[index].rel_path.clone(),
+        parent_rel: job.entries[index].parent_rel.clone(),
+        name: job.entries[index].name.clone(),
+        size: job.entries[index].size,
+        skip_existing: job.entries[index].skip_existing,
+        keep_both: job.entries[index].keep_both,
+    })
+}
+
+/// Take up to `limit` pending entries in one batch window.
+pub fn ImportJob.begin_batch(mut job: ImportJob, limit: u64) -> Vec<Handoff> {
+    let out: Vec<Handoff> = []
+    let count = job.entries.len()
+    let i = job.next_index
+    while i < count && out.len() < limit {
+        match ImportJob.begin(mut job, i) {
+            .Some(handoff) => out.push(handoff),
+            .None => {}
+        }
+        if job.cancelled {
+            break
+        }
+        i += 1
+    }
+    job.next_index = i
+    out
+}
+
+priv fn all_settled(job: ImportJob) -> bool {
+    for entry in job.entries {
+        if entry.state is .Pending || entry.state is .Uploading {
+            return false
+        }
+    }
+    true
+}
+
+/// Record one entry's upload outcome. An uncertain or cancelled result never
+/// becomes retryable, and the final settled entry completes the job and
+/// cleans staging.
+pub fn ImportJob.complete(mut job: ImportJob, index: u64, outcome: EntryOutcome) {
+    if index >= job.entries.len() {
+        return
+    }
+    if !(job.entries[index].state is .Uploading) {
+        return
+    }
+    match outcome {
+        .Uploaded => {
+            job.entries[index].state = .Uploaded
+            job.uploaded += 1
+        }
+        .Skipped => {
+            job.entries[index].state = .Skipped
+            job.skipped += 1
+        }
+        .Cancelled => {
+            job.entries[index].state = .Failed
+            job.failures.push(UploadFailure { index: index, category: .Canceled, message: "" })
+            job.failed += 1
+            job.cancelled = true
+        }
+        .Uncertain => {
+            job.entries[index].state = .Failed
+            job.failures.push(UploadFailure { index: index, category: .UncertainOutcome, message: "" })
+            job.failed += 1
+        }
+        .Failed(category) => {
+            job.entries[index].state = .Failed
+            job.failures.push(UploadFailure { index: index, category: category, message: "" })
+            job.failed += 1
+            if category is .Canceled {
+                job.cancelled = true
+            }
+        }
+    }
+    if job.cancelled {
+        job.state = .Cancelled
+        let _ = job.staging.cleanup()
+    } else if all_settled(job) {
+        job.state = .Completed
+        let _ = job.staging.cleanup()
+    }
+}
+
+pub fn ImportJob.cancel(mut job: ImportJob) {
+    job.cancelled = true
+    if job.state is .Uploading || job.state is .Planned {
+        job.state = .Cancelled
+    }
+    let _ = job.staging.cleanup()
+}
+
+pub fn ImportJob.progress(job: ImportJob) -> BatchProgress {
+    let progress = BatchProgress {
+        total: job.entries.len(),
+        uploaded: job.uploaded,
+        skipped: job.skipped,
+        failed: job.failed,
+    }
+    let pending: u64 = 0
+    let uploading: u64 = 0
+    for entry in job.entries {
+        if entry.state is .Pending {
+            pending += 1
+        }
+        if entry.state is .Uploading {
+            uploading += 1
+        }
+    }
+    progress.pending = pending
+    progress.uploading = uploading
+    progress.done = progress.uploaded + progress.skipped + progress.failed
+    progress.scheduled = progress.total - pending
+    progress
+}
+
+/// Finalize the job, estimate unreached files for an interrupted run, and
+/// return the staging paths that were cleaned.
+pub fn ImportJob.summary(mut job: ImportJob, fatal: Option<FailureCategory>) -> ImportSummary {
+    match fatal {
+        .Some(category) => {
+            job.fatal = .Some(category)
+            if job.cancelled {
+                job.state = .Cancelled
+            } else {
+                job.state = .Failed
+            }
+        }
+        .None => {}
+    }
+    let _ = job.staging.cleanup()
+    let progress = ImportJob.progress(job)
+    let unattempted = if job.state is .Completed { 0 } else { progress.pending + progress.uploading }
+    ImportSummary {
+        state: job.state,
+        uploaded: progress.uploaded,
+        failed: progress.failed,
+        skipped: progress.skipped,
+        scheduled: progress.scheduled,
+        unattempted: unattempted,
+        error_count: job.error_count,
+        errors: job.errors.clone(),
+        staging_removed: job.staging.removed.clone(),
+    }
+}
+
+priv fn build_job_plan() -> FolderPlan {
+    let entries: Vec<WalkEntry> = [
+        WalkEntry { rel_path: "a.txt", size: 1, source_ref: "/src/a.txt", modified_at: 1 },
+        WalkEntry { rel_path: "b.txt", size: 2, source_ref: "/src/b.txt", modified_at: 1 },
+        WalkEntry { rel_path: "c.txt", size: 3, source_ref: "/src/c.txt", modified_at: 1 },
+    ]
+    plan_folder("Trip", entries, [], FolderPlanOptions {})
+}
+
+test "job runs plan, handoffs, failures and completion" {
+    let job = ImportJob.new("Trip", build_job_plan())
+    assert ImportJob.start(mut job)
+    let batch = ImportJob.begin_batch(mut job, 2)
+    assert batch.len() == 2
+    let progress = ImportJob.progress(job)
+    assert progress.total == 3
+    assert progress.uploading == 2
+    assert progress.pending == 1
+    assert progress.scheduled == 2
+    ImportJob.complete(mut job, 0, .Uploaded)
+    ImportJob.complete(mut job, 1, .Failed(.TransientTransport))
+    let last = ImportJob.begin(mut job, 2)
+    assert last is .Some(_)
+    ImportJob.complete(mut job, 2, .Uploaded)
+    assert job.state is .Completed
+    assert job.uploaded == 2
+    assert job.failed == 1
+    assert job.failures.len() == 1
+    assert job.failures[0].category is .TransientTransport
+    let summary = ImportJob.summary(mut job, .None)
+    assert summary.state is .Completed
+    assert summary.unattempted == 0
+    assert summary.scheduled == 3
+}
+
+test "cancel stops further handoffs and estimates unreached files" {
+    let job = ImportJob.new("Trip", build_job_plan())
+    assert ImportJob.start(mut job)
+    assert ImportJob.begin(mut job, 0) is .Some(_)
+    ImportJob.complete(mut job, 0, .Uploaded)
+    ImportJob.cancel(mut job)
+    assert ImportJob.begin(mut job, 1) is .None
+    let summary = ImportJob.summary(mut job, .None)
+    assert summary.state is .Cancelled
+    assert summary.uploaded == 1
+    assert summary.unattempted == 2
+}
+
+test "uncertain outcome is recorded and never becomes a retry source" {
+    let job = ImportJob.new("Trip", build_job_plan())
+    assert ImportJob.start(mut job)
+    assert ImportJob.begin(mut job, 0) is .Some(_)
+    ImportJob.complete(mut job, 0, .Uncertain)
+    assert job.failed == 1
+    assert job.failures[0].category is .UncertainOutcome
+    assert !failure_retryable(job.failures[0].category)
+}
+
+test "staging cleanup runs on success and failure and is idempotent" {
+    let success = ImportJob.new("Trip", build_job_plan())
+    success.track_staging("/tmp/import-1")
+    success.track_staging("/tmp/import-2")
+    assert ImportJob.start(mut success)
+    assert ImportJob.begin_batch(mut success, 3).len() == 3
+    ImportJob.complete(mut success, 0, .Uploaded)
+    ImportJob.complete(mut success, 1, .Uploaded)
+    ImportJob.complete(mut success, 2, .Uploaded)
+    assert success.state is .Completed
+    assert Staging.is_cleaned(success.staging)
+    let summary = ImportJob.summary(mut success, .None)
+    assert summary.staging_removed.len() == 2
+    assert success.staging.cleanup().len() == 0
+
+    let failed = ImportJob.new("Trip", build_job_plan())
+    failed.track_staging("/tmp/import-failed")
+    assert ImportJob.start(mut failed)
+    assert ImportJob.begin(mut failed, 0) is .Some(_)
+    ImportJob.complete(mut failed, 0, .Cancelled)
+    assert failed.state is .Cancelled
+    assert Staging.is_cleaned(failed.staging)
+    assert failed.staging.cleanup().len() == 0
+}
+
+test "preflight reports missing, empty and oversize inputs" {
+    let inputs: Vec<PreflightInput> = [
+        PreflightInput { name: "missing.txt", exists: false },
+        PreflightInput { name: "empty.txt", exists: true, size: 0 },
+        PreflightInput { name: "huge.txt", exists: true, size: tdrive.core.MAX_FILE_BYTES + 1 },
+        PreflightInput { name: "ok.txt", exists: true, size: 5 },
+    ]
+    let result = preflight(inputs, false, 10)
+    assert result.missing == 1
+    assert result.empty == 1
+    assert result.oversize == 1
+    assert result.files == 1
+    assert result.error_count == 1
+}
+
+test "preflight counts encrypted empty files as uploadable" {
+    let inputs: Vec<PreflightInput> = [PreflightInput { name: "empty.txt", exists: true, size: 0 }]
+    let result = preflight(inputs, true, 10)
+    assert result.empty == 0
+    assert result.files == 1
+}

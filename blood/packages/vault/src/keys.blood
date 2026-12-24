@@ -1,0 +1,118 @@
+//! Per-file subkey derivation and key-check markers.
+//!
+//! File keys follow the TDE1 derivation: HKDF-SHA256 with the random 16-byte
+//! file salt as the extract salt, the master key as input keying material,
+//! and the domain string `tdrive/file/v1` as info. The result is a 32-byte
+//! ChaCha20-Poly1305 key.
+
+namespace tdrive.vault
+
+pub const FILE_KEY_INFO: str = "tdrive/file/v1"
+pub const FILE_KEY_BYTES: u64 = 32
+pub const FILE_KEY_CHECK_DOMAIN: str = "tdrive-file-key-check-v1"
+pub const FILE_KEY_CHECK_MARKER_BYTES: u64 = 24
+pub const FILE_KEY_CHECK_ENVELOPE_BYTES: u64 = ENVELOPE_NONCE_BYTES + FILE_KEY_CHECK_MARKER_BYTES + AEAD_TAG_BYTES
+
+/// Derives the 32-byte file key from the master key and a 16-byte per-file
+/// salt. Returns `None` for a wrong salt length or HKDF failure.
+pub fn derive_file_key(master: [u8; 32], file_salt: [u8]) -> Option<[u8; 32]> {
+    if file_salt.len() != tdrive.core.FILE_SALT_BYTES {
+        return .None
+    }
+    let prk = std.crypto.hkdf_sha256_extract(file_salt, master)
+    let expanded: Option<Vec<u8>> = try {
+        Option.Some(std.crypto.hkdf_sha256_expand(
+            prk,
+            std.bytes.of_str(FILE_KEY_INFO),
+            FILE_KEY_BYTES,
+        )?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(okm) = expanded else {
+        wipe_key(mut prk)
+        return .None
+    }
+    if okm.len() != FILE_KEY_BYTES {
+        wipe_key(mut prk)
+        wipe_bytes(mut okm.slice_mut(0, okm.len()))
+        return .None
+    }
+    let file_key: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        file_key[i] = okm[i]
+        i += 1
+    }
+    wipe_key(mut prk)
+    wipe_bytes(mut okm.slice_mut(0, okm.len()))
+    .Some(file_key)
+}
+
+/// Encrypts the fixed domain-separated file-key check marker under a derived
+/// file key with a separate nonce.
+pub fn encode_file_key_check(file_key: [u8; 32], nonce24: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    seal_envelope(file_key, nonce24, std.bytes.of_str(FILE_KEY_CHECK_DOMAIN))?
+}
+
+/// Verifies a file-key check envelope in constant time.
+pub fn verify_file_key_check(file_key: [u8; 32], blob: [u8]) -> bool {
+    let opened = open_envelope(file_key, blob, FILE_KEY_CHECK_MARKER_BYTES)
+    let .Some(plain) = opened else {
+        return false
+    }
+    let expected = std.bytes.of_str(FILE_KEY_CHECK_DOMAIN)
+    let ok = std.crypto.ct_eq(plain.view_of(), expected)
+    wipe_bytes(mut plain.slice_mut(0, plain.len()))
+    ok
+}
+
+priv fn reference_file_key(master: [u8; 32], salt: [u8; 16]) -> [u8; 32] {
+    let prk = std.crypto.hkdf_sha256_extract(salt, master)
+    let okm = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(FILE_KEY_INFO), FILE_KEY_BYTES) ?? []
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = okm[i]
+        i += 1
+    }
+    out
+}
+
+test "file key derivation matches HKDF-SHA256 and is salt bound" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let salt_a: [u8; 16] = b"aaaaaaaaaaaaaaaa"
+    let salt_b: [u8; 16] = b"bbbbbbbbbbbbbbbb"
+    let key_a = derive_file_key(master, salt_a) ?? [0; 32]
+    let key_a_again = derive_file_key(master, salt_a) ?? [0; 32]
+    let key_b = derive_file_key(master, salt_b) ?? [0; 32]
+    assert key_a == key_a_again
+    assert key_a != key_b
+    assert key_a == reference_file_key(master, salt_a)
+    assert key_a.len() == FILE_KEY_BYTES
+}
+
+test "file key derivation rejects wrong salt lengths" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let empty: Vec<u8> = []
+    assert derive_file_key(master, empty).is_none()
+    let short: [u8; 15] = b"aaaaaaaaaaaaaaa"
+    assert derive_file_key(master, short).is_none()
+    let long: [u8; 17] = b"aaaaaaaaaaaaaaaaa"
+    assert derive_file_key(master, long).is_none()
+}
+
+test "file key check marker verifies the derived key" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let salt: [u8; 16] = b"aaaaaaaaaaaaaaaa"
+    let nonce: [u8; 24] = b"0123456789abcdefghijklmn"
+    let file_key = derive_file_key(master, salt) ?? [0; 32]
+    let other_key = derive_file_key(master, b"bbbbbbbbbbbbbbbb") ?? [0; 32]
+    let blob = encode_file_key_check(file_key, nonce)?
+    assert blob.len() == FILE_KEY_CHECK_ENVELOPE_BYTES
+    assert verify_file_key_check(file_key, blob)
+    assert !verify_file_key_check(other_key, blob)
+    let tampered = blob.clone()
+    tampered[FILE_KEY_CHECK_ENVELOPE_BYTES - 1] ^= 1
+    assert !verify_file_key_check(file_key, tampered)
+}

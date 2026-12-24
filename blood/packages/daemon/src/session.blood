@@ -1,0 +1,295 @@
+//! Per-connection protocol session.
+//!
+//! A session gates requests behind a handshake, enforces the protocol version,
+//! correlates responses by request id, tracks in-flight requests for
+//! cancellation and disconnect cleanup, and queues best-effort event frames.
+//! Frame decoding is synchronous here; callers that run requests concurrently
+//! use `begin_request`/`finish_request` around the routed work.
+
+namespace tdrive.daemon
+
+pub struct SessionConfig {
+    pub max_line_bytes: u64 = MAX_LINE_BYTES
+    pub max_events: u64 = 128
+}
+
+@derive(Copy, Eq)
+pub enum HandshakePhase {
+    Required
+    Ready
+    Failed
+}
+
+pub struct Session {
+    pub id: u64 = 0
+    pub handshake: HandshakePhase = .Required
+    pub client: str = ""
+    pub decoder: Decoder = Decoder {}
+    pub in_flight: Vec<str> = []
+    pub cancelled: Vec<str> = []
+    pub completed: Vec<str> = []
+    pub connected: bool = true
+    pub events: Vec<WireFrame> = []
+    pub max_events: u64 = 128
+    pub scope: Scope = Scope {}
+}
+
+pub fn Session.new(id: u64) -> Session {
+    Session {
+        id: id,
+        decoder: Decoder.new(),
+        max_events: 128,
+        scope: Scope {},
+    }
+}
+
+pub fn Session.with_config(id: u64, config: SessionConfig) -> Session {
+    Session {
+        id: id,
+        decoder: Decoder.with_cap(config.max_line_bytes),
+        max_events: config.max_events,
+        scope: Scope {},
+    }
+}
+
+pub fn Session.begin_request(mut s: Session, req_id: str) -> bool {
+    if !s.connected || req_id.is_empty() {
+        return false
+    }
+    if s.in_flight.contains(req_id) || s.cancelled.contains(req_id) {
+        return false
+    }
+    s.in_flight.push(req_id.clone())
+    true
+}
+
+pub fn Session.finish_request(mut s: Session, req_id: str) {
+    let kept: Vec<str> = []
+    for active in s.in_flight {
+        if active != req_id {
+            kept.push(active.clone())
+        }
+    }
+    s.in_flight = kept
+    if !s.completed.contains(req_id) {
+        s.completed.push(req_id.clone())
+    }
+}
+
+pub fn Session.is_in_flight(x: Session, req_id: str) -> bool {
+    x.in_flight.contains(req_id)
+}
+
+pub fn Session.cancel_in_flight(mut s: Session, req_id: str) -> bool {
+    if !s.in_flight.contains(req_id) {
+        return false
+    }
+    let kept: Vec<str> = []
+    for active in s.in_flight {
+        if active != req_id {
+            kept.push(active.clone())
+        }
+    }
+    s.in_flight = kept
+    if !s.cancelled.contains(req_id) {
+        s.cancelled.push(req_id.clone())
+    }
+    true
+}
+
+pub fn Session.disconnect(mut s: Session) -> Vec<str> {
+    let ids: Vec<str> = []
+    if !s.connected {
+        return ids
+    }
+    s.connected = false
+    for active in s.in_flight {
+        ids.push(active.clone())
+        if !s.cancelled.contains(active) {
+            s.cancelled.push(active.clone())
+        }
+    }
+    s.in_flight.clear()
+    s.events.clear()
+    ids
+}
+
+pub fn Session.queue_event(mut s: Session, frame: WireFrame) {
+    if !s.connected {
+        return
+    }
+    if s.events.len() >= s.max_events && s.max_events > 0 {
+        let removed: bool = try {
+            let _ = s.events.remove(0)?
+            true
+        } catch {
+            std.NotFound => false
+        }
+        let _ = removed
+    }
+    s.events.push(frame.clone())
+}
+
+pub fn Session.drain_events(mut s: Session) -> Vec<WireFrame> {
+    let out: Vec<WireFrame> = []
+    for frame in s.events {
+        out.push(frame.clone())
+    }
+    s.events.clear()
+    out
+}
+
+pub fn Session.push_chunk<B: Backend>(
+    mut s: Session,
+    mut backend: B,
+    chunk: [u8],
+) -> Vec<WireFrame> {
+    let out: Vec<WireFrame> = []
+    if !s.connected {
+        return out
+    }
+    let decoded = Decoder.push(mut s.decoder, chunk)
+    for entry in decoded {
+        match entry {
+            .Frame(frame) => {
+                let replies = Session.push_frame(mut s, mut backend, frame)
+                for reply in replies {
+                    out.push(reply.clone())
+                }
+            }
+            .Malformed { code, message } => {
+                out.push(WireFrame.error("", code, message))
+            }
+        }
+    }
+    out
+}
+
+pub fn Session.push_frame<B: Backend>(
+    mut s: Session,
+    mut backend: B,
+    frame: WireFrame,
+) -> Vec<WireFrame> {
+    let out: Vec<WireFrame> = []
+    if !s.connected {
+        return out
+    }
+    if frame.kind == KIND_HANDSHAKE {
+        let payload_version = if frame.payload.trim().is_empty() {
+            frame.version
+        } else {
+            let payload = HandshakePayload.decode(frame.payload) catch {
+                _ => {
+                    out.push(WireFrame.error(
+                        frame.id,
+                        CODE_MALFORMED_FRAME,
+                        "handshake payload is not valid JSON",
+                    ))
+                    return out
+                }
+            }
+            if payload.client.is_empty() {
+                s.client = frame.id.clone()
+            } else {
+                s.client = payload.client.clone()
+            }
+            payload.protocol_version
+        }
+        if payload_version != PROTOCOL_VERSION {
+            s.handshake = .Failed
+            out.push(WireFrame.error(
+                frame.id,
+                CODE_UNSUPPORTED_VERSION,
+                "unsupported protocol version ${payload_version}",
+            ))
+            return out
+        }
+        s.handshake = .Ready
+        out.push(WireFrame.hello(frame.id))
+        return out
+    }
+    if s.handshake is .Required {
+        out.push(WireFrame.error(
+            frame.id,
+            CODE_HANDSHAKE_REQUIRED,
+            "send a handshake before requests",
+        ))
+        return out
+    }
+    if s.handshake is .Failed {
+        out.push(WireFrame.error(
+            frame.id,
+            CODE_UNSUPPORTED_VERSION,
+            "protocol version negotiation failed",
+        ))
+        return out
+    }
+    if frame.kind == KIND_CANCEL {
+        let target = frame.payload.trim()
+        if target.is_empty() {
+            out.push(WireFrame.error(
+                frame.id,
+                CODE_INVALID_REQUEST,
+                "cancel requires a target request id",
+            ))
+            return out
+        }
+        if Session.cancel_in_flight(mut s, target) {
+            out.push(WireFrame.error(
+                target,
+                CODE_CANCELLED,
+                "operation cancelled",
+            ))
+            out.push(WireFrame.response(
+                frame.id,
+                "{\"cancelled\":\"${target}\"}",
+            ))
+        } else {
+            out.push(WireFrame.error(
+                frame.id,
+                CODE_UNKNOWN_REQUEST,
+                "no in-flight request with that id",
+            ))
+        }
+        return out
+    }
+    if frame.kind != KIND_REQUEST {
+        out.push(WireFrame.error(
+            frame.id,
+            CODE_UNKNOWN_FRAME_KIND,
+            "unsupported frame kind",
+        ))
+        return out
+    }
+    if frame.version != PROTOCOL_VERSION {
+        out.push(WireFrame.error(
+            frame.id,
+            CODE_UNSUPPORTED_VERSION,
+            "request protocol version does not match",
+        ))
+        return out
+    }
+    if frame.id.is_empty() {
+        out.push(WireFrame.error(
+            "",
+            CODE_INVALID_REQUEST,
+            "request id is required",
+        ))
+        return out
+    }
+    if !Session.begin_request(mut s, frame.id) {
+        out.push(WireFrame.error(
+            frame.id,
+            CODE_DUPLICATE_REQUEST,
+            "request id is already in flight",
+        ))
+        return out
+    }
+    let result = dispatch(mut backend, frame.command, frame.payload, s.scope)
+    Session.finish_request(mut s, frame.id)
+    match result {
+        .Ok { payload } => out.push(WireFrame.response(frame.id, payload)),
+        .Failed { code, message } => out.push(WireFrame.error(frame.id, code, message)),
+    }
+    out
+}

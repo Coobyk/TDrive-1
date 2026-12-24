@@ -1,0 +1,70 @@
+namespace tdrive.engine
+
+test "folder and file projection flow through the engine" {
+    let engine = Engine.new(7, 300)
+    let folder = engine.mkdir("dir-photos", 1, "d:photos", "", "Photos", 100)
+    assert folder.accepted
+    let file = engine.put_file("file-1", 2, "f:2", "d:photos", "a.txt", 700, 12, false, 200)
+    assert file.accepted
+    let listing = engine.browse("d:photos")
+    assert listing.folders.len() == 0
+    assert listing.files.len() == 1
+    assert listing.files[0].name == "a.txt"
+}
+
+test "upload and download planners agree on the same file" {
+    let size = tdrive.core.PART_MAX_BYTES + 100
+    let upload = Engine.upload_plan(size, false)?
+    assert upload.needs_manifest()
+    assert upload.part_count == 2
+    let download = Engine.download_plan("/Photos/a.bin", size)?
+    assert download.total_bytes == size
+    assert download.files.len() == 1
+}
+
+test "vault, encrypted stream and media range compose" {
+    let master: [u8; 32] = b"0123456789abcdef0123456789abcdef"
+    let salt: [u8; 16] = b"0123456789abcdef"
+    let config = build_vault(master, "correct horse battery staple", salt)?
+    let vault = tdrive.vault.VaultSession.new(config)
+    assert !vault.is_unlocked()
+    vault.unlock("correct horse battery staple")?
+    let loaded = vault.loaded_key() ?? [0u8; 32]
+    assert loaded == master
+
+    let plain: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let stored = encrypt_content(plain, loaded, salt)?
+    assert stored.len() == tdrive.core.encrypted_stored_size(plain.len())
+    let roundtrip = decrypt_content(stored, loaded)?
+    assert roundtrip.len() == plain.len()
+    assert roundtrip[0] == 1 && roundtrip[9] == 10
+    let range = read_encrypted_range(stored, 3, 4, loaded)?
+    assert range.len() == 4
+    assert range[0] == 4 && range[3] == 7
+
+    let plan = Engine.plan_media_range(stored.len(), 10, true, tdrive.core.ByteRange { start: 0, end: 5 })?
+    assert plan.reads.len() >= 1
+    assert plan.total_bytes >= 5
+}
+
+test "gallery and backup ledger compose with the engine" {
+    let engine = Engine.new(7, 300)
+    assert !engine.index_media("f:10", 10, "d:root", "photo.jpg", "image/jpeg", 100, 1_700_000_000, false)
+    assert !engine.index_media("f:11", 11, "d:root", "clip.mp4", "video/mp4", 200, 1_700_000_100, false)
+    let page = engine.gallery_page("", 10)
+    assert page.items.len() == 2
+    assert page.items[0].file_id == "f:11"
+    assert page.items[0].kind is .Video
+
+    let queued = engine.queue_backup(tdrive.core.BackupItem {
+        id: "b1"
+        source_path: "/camera/photo.jpg"
+        relative_path: "photo.jpg"
+        size: 100
+        modified_at: 1_700_000_000
+        content_hash: "hash"
+    }, 100)
+    assert queued is .Added
+    let progress = engine.backup_progress()
+    assert progress.total_items == 1
+}

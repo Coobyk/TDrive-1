@@ -1,0 +1,1956 @@
+//! Deterministic namespace projector.
+//!
+//! `Projector` is a self-contained state machine that ingests remote
+//! operations in message order, mirrors the Go projector's validation and
+//! applies them to derived namespace tables. It never reads a clock, never
+//! swallows an operation without recording its outcome, and rejects invalid
+//! history without stopping later operations.
+
+namespace tdrive.projection
+
+pub struct TrashEntry {
+    pub drive_id: i64 = 0
+    pub object_id: str = ""
+    pub is_folder: bool = false
+    pub original_parent_id: str = ""
+    pub original_name: str = ""
+    pub original_revision: i64 = 1
+    pub deleted_at: i64 = 0
+    pub purge_after: i64 = 0
+    pub op_id: str = ""
+}
+
+pub struct StoredRevision {
+    pub drive_id: i64 = 0
+    pub file_id: str = ""
+    pub revision: i64 = 1
+    pub size: u64 = 0
+    pub plaintext_size: u64 = 0
+    pub content_hash: str = ""
+    pub content_msg_id: i64 = 0
+    pub content: tdrive.core.ContentRef = .None
+    pub upload_uuid: str = ""
+    pub part_count: u32 = 0
+    pub encrypted: bool = false
+    pub encryption_version: u32 = 0
+    pub committed_msg_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub op_id: str = ""
+    pub created_at: i64 = 0
+    pub retained_until: i64 = 0
+}
+
+pub struct StoredDirent {
+    pub drive_id: i64 = 0
+    pub parent_id: str = ""
+    pub object_id: str = ""
+    pub name: str = ""
+    pub is_folder: bool = false
+    pub revision: i64 = 1
+    pub tombstoned: bool = false
+}
+
+pub struct EncConfigRecord {
+    pub version: u32 = 1
+    pub kdf_salt: Vec<u8> = []
+    pub kdf_params_json: str = ""
+    pub wrapped_master_key: Vec<u8> = []
+    pub key_check: Vec<u8> = []
+    pub hint: str = ""
+    pub updated_at: i64 = 0
+}
+
+pub struct ReplayRecord {
+    pub channel_id: i64 = 0
+    pub msg_id: i64 = 0
+    pub raw_hash: str = ""
+    pub op_id: str = ""
+    pub op_type: str = ""
+    pub actor_id: i64 = 0
+    pub timestamp: i64 = 0
+    pub outcome: tdrive.core.OpOutcome = tdrive.core.OpOutcome {}
+}
+
+pub struct TamperRecord {
+    pub channel_id: i64 = 0
+    pub msg_id: i64 = 0
+    pub first_hash: str = ""
+    pub latest_hash: str = ""
+    pub detections: u64 = 0
+}
+
+pub struct SearchHit {
+    pub kind: str = ""
+    pub object_id: str = ""
+    pub name: str = ""
+    pub parent_id: str = ""
+    pub revision: i64 = 0
+    pub size: u64 = 0
+    pub upload_time: i64 = 0
+    pub is_folder: bool = false
+}
+
+pub struct RebuildSummary {
+    pub applied: u64 = 0
+    pub rejected: u64 = 0
+    pub skipped: u64 = 0
+}
+
+pub struct ApplyOk {
+    pub object_id: str = ""
+    pub revision: i64 = 0
+}
+
+pub struct SubtreeIds {
+    pub folder_ids: Vec<str> = []
+    pub file_ids: Vec<str> = []
+}
+
+pub struct Projector {
+    pub folders: Map<str, tdrive.core.Folder>,
+    pub files: Map<str, tdrive.core.FileEntry>,
+    pub dirents: Map<str, StoredDirent>,
+    pub names: Map<str, str>,
+    pub parts: Map<str, Vec<tdrive.core.FilePart>>,
+    pub revisions: Map<str, Vec<StoredRevision>>,
+    pub trash: Map<str, TrashEntry>,
+    pub tombstones: Map<str, tdrive.core.Tombstone>,
+    pub enc_configs: Map<str, EncConfigRecord>,
+    pub replay: Map<str, ReplayRecord>,
+    pub tamper: Map<str, TamperRecord>,
+    pub op_log: Map<str, tdrive.core.Operation>,
+    pub op_outcomes: Map<str, tdrive.core.OpOutcome>,
+    pub msg_outcomes: Map<str, tdrive.core.OpOutcome>,
+}
+
+pub fn Projector.new() -> Projector {
+    Projector {
+        folders: Map.new(),
+        files: Map.new(),
+        dirents: Map.new(),
+        names: Map.new(),
+        parts: Map.new(),
+        revisions: Map.new(),
+        trash: Map.new(),
+        tombstones: Map.new(),
+        enc_configs: Map.new(),
+        replay: Map.new(),
+        tamper: Map.new(),
+        op_log: Map.new(),
+        op_outcomes: Map.new(),
+        msg_outcomes: Map.new(),
+    }
+}
+
+priv fn object_key(channel_id: i64, object_id: str) -> str {
+    "${channel_id}|$object_id"
+}
+
+priv fn path_key(channel_id: i64, parent_id: str, name_key: str) -> str {
+    "${channel_id}|$parent_id|$name_key"
+}
+
+priv fn message_key(channel_id: i64, msg_id: i64) -> str {
+    "${channel_id}|$msg_id"
+}
+
+priv fn op_key(channel_id: i64, op_id: str) -> str {
+    "${channel_id}|$op_id"
+}
+
+priv fn parts_key(channel_id: i64, upload_uuid: str) -> str {
+    "${channel_id}|$upload_uuid"
+}
+
+priv fn channel_prefix(channel_id: i64) -> str {
+    "${channel_id}|"
+}
+
+priv fn rejected_outcome(op: tdrive.core.Operation, code: str, message: str) -> tdrive.core.OpOutcome {
+    tdrive.core.OpOutcome {
+        op_id: op.op_id.clone(),
+        channel_id: op.channel_id,
+        msg_id: op.msg_id,
+        accepted: false,
+        rejection: Rejection { code: code.clone(), message: message.clone() }.reason(),
+        object_id: op.obj.clone(),
+        revision: 0,
+    }
+}
+
+priv fn accepted_outcome(op: tdrive.core.Operation, object_id: str, revision: i64) -> tdrive.core.OpOutcome {
+    tdrive.core.OpOutcome {
+        op_id: op.op_id.clone(),
+        channel_id: op.channel_id,
+        msg_id: op.msg_id,
+        accepted: true,
+        rejection: "",
+        object_id: object_id.clone(),
+        revision: revision,
+    }
+}
+
+/// Applies one already-seen message without re-checking message identity. Used
+/// by both normal ingestion and deterministic rebuild.
+priv fn Projector.apply_once(mut p: Projector, op: tdrive.core.Operation) -> tdrive.core.OpOutcome {
+    let mkey = message_key(op.channel_id, op.msg_id)
+    let first_seen_hash = if p.replay.get_view(mkey) is .Some(record) {
+        record.raw_hash.clone()
+    } else {
+        op.raw_hash.clone()
+    }
+    p.op_log.insert(mkey.clone(), op.clone())
+    let outcome = run_operation(mut p, op.clone())
+    p.msg_outcomes.insert(mkey.clone(), outcome.clone())
+    if !op.op_id.is_empty() {
+        p.op_outcomes.insert(op_key(op.channel_id, op.op_id), outcome.clone())
+    }
+    p.replay.insert(mkey, ReplayRecord {
+        channel_id: op.channel_id,
+        msg_id: op.msg_id,
+        raw_hash: first_seen_hash,
+        op_id: op.op_id.clone(),
+        op_type: op.op_type.wire(),
+        actor_id: op.actor_id,
+        timestamp: op.timestamp,
+        outcome: outcome.clone(),
+    })
+    outcome
+}
+
+priv fn Projector.record_tamper(mut p: Projector, channel_id: i64, msg_id: i64, observed_hash: str) {
+    let mkey = message_key(channel_id, msg_id)
+    let first = if p.replay.get_view(mkey) is .Some(rec) {
+        rec.raw_hash.clone()
+    } else {
+        observed_hash.clone()
+    }
+    if p.tamper.get_view(mkey) is .Some(existing) {
+        p.tamper.insert(mkey, TamperRecord {
+            channel_id: channel_id,
+            msg_id: msg_id,
+            first_hash: existing.first_hash.clone(),
+            latest_hash: observed_hash.clone(),
+            detections: existing.detections + 1,
+        })
+    } else {
+        p.tamper.insert(mkey, TamperRecord {
+            channel_id: channel_id,
+            msg_id: msg_id,
+            first_hash: first,
+            latest_hash: observed_hash.clone(),
+            detections: 1,
+        })
+    }
+}
+
+/// The public ingestion boundary. Repeated `(channel_id, msg_id)` observations
+/// leave the namespace unchanged; a changed raw hash records tamper evidence
+/// while the first observation stays canonical. Writable operation ids make a
+/// repeated publication under a new message id resolve to the first outcome.
+pub fn Projector.apply(mut p: Projector, op: tdrive.core.Operation) -> tdrive.core.OpOutcome {
+    if op.msg_id <= 0 {
+        return rejected_outcome(op, "invalid_input", "message id is required")
+    }
+    let mkey = message_key(op.channel_id, op.msg_id)
+    if p.replay.get_view(mkey) is .Some(record) {
+        let prior = record.to_owned()
+        if prior.raw_hash != op.raw_hash {
+            p.record_tamper(op.channel_id, op.msg_id, op.raw_hash.clone())
+        }
+        return prior.outcome
+    }
+    if !op.op_id.is_empty() {
+        let okey = op_key(op.channel_id, op.op_id)
+        if p.op_outcomes.get_view(okey) is .Some(prior) {
+            let outcome = prior.to_owned()
+            p.op_log.insert(mkey.clone(), op.clone())
+            p.msg_outcomes.insert(mkey.clone(), outcome.clone())
+            p.replay.insert(mkey, ReplayRecord {
+                channel_id: op.channel_id,
+                msg_id: op.msg_id,
+                raw_hash: op.raw_hash.clone(),
+                op_id: op.op_id.clone(),
+                op_type: op.op_type.wire(),
+                actor_id: op.actor_id,
+                timestamp: op.timestamp,
+                outcome: outcome.clone(),
+            })
+            return outcome
+        }
+    }
+    p.apply_once(op)
+}
+
+priv fn run_operation(mut p: Projector, op: tdrive.core.Operation) -> tdrive.core.OpOutcome {
+    let ok = apply_operation(mut p, op.clone()) catch {
+        Rejection { code, message } => {
+            return rejected_outcome(op, code, message)
+        }
+    }
+    accepted_outcome(op, ok.object_id, ok.revision)
+}
+
+priv fn apply_operation(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    match op.op_type {
+        .Mkdir => p.apply_mkdir(op)?
+        .FileUpload => p.apply_file_meta(op)?
+        .Meta => p.apply_file_meta(op)?
+        .FilePart => p.apply_file_part(op)?
+        .FileManifest => p.apply_manifest(op)?
+        .Rename => p.apply_rename(op)?
+        .Move => p.apply_move(op)?
+        .Rmdir => p.apply_rmdir(op)?
+        .Tomb => p.apply_tomb(op)?
+        .EncConfig => p.apply_enc_config(op)
+        .FileCommit => p.apply_file_commit(op)?
+        .FileReplace => p.apply_file_replace(op)?
+        .FolderCommit => p.apply_folder_commit(op)?
+        .Relocate => p.apply_relocate(op)?
+        .TrashTree => p.apply_trash_tree(op)?
+        .HardDeleteTree => p.apply_hard_delete_tree(op)?
+        .RestoreTree => p.apply_restore_tree(op)?
+    }
+}
+
+priv fn validate_writable_op(op: tdrive.core.Operation) -> bool fails { Rejection } {
+    if op.op_id.is_empty() || op.op_id.len() > 128 {
+        fail reject("invalid_input", "writable operation id is invalid")
+    }
+    if op.op_id.trim() != op.op_id {
+        fail reject("invalid_input", "writable operation id is invalid")
+    }
+    for ch in op.op_id.chars() {
+        if ch < 32 || ch == 127 || ch == '|' {
+            fail reject("invalid_input", "writable operation id is invalid")
+        }
+    }
+    true
+}
+
+priv fn Projector.folder_at(p: Projector, channel_id: i64, folder_id: str) -> Option<tdrive.core.Folder> {
+    let key = object_key(channel_id, folder_id)
+    if p.folders.get_view(key) is .Some(folder) {
+        return .Some(folder.to_owned())
+    }
+    .None
+}
+
+priv fn Projector.file_at(p: Projector, channel_id: i64, file_id: str) -> Option<tdrive.core.FileEntry> {
+    let key = object_key(channel_id, file_id)
+    if p.files.get_view(key) is .Some(file) {
+        return .Some(file.to_owned())
+    }
+    .None
+}
+
+priv fn Projector.dirent_at(p: Projector, channel_id: i64, object_id: str) -> Option<StoredDirent> {
+    let key = object_key(channel_id, object_id)
+    if p.dirents.get_view(key) is .Some(dirent) {
+        return .Some(dirent.to_owned())
+    }
+    .None
+}
+
+priv fn Projector.trash_at(p: Projector, channel_id: i64, object_id: str) -> Option<TrashEntry> {
+    let key = object_key(channel_id, object_id)
+    if p.trash.get_view(key) is .Some(entry) {
+        return .Some(entry.to_owned())
+    }
+    .None
+}
+
+priv fn Projector.store_dirent(mut p: Projector, dirent: StoredDirent) {
+    let key = object_key(dirent.drive_id, dirent.object_id.clone())
+    p.dirents.insert(key, dirent.clone())
+}
+
+priv fn Projector.require_live_folder(p: Projector, channel_id: i64, folder_id: str) -> bool fails { Rejection } {
+    if p.folder_at(channel_id, folder_id) is .Some(folder) {
+        if !folder.tombstoned {
+            return true
+        }
+    }
+    fail reject("not_found", "parent folder does not exist")
+}
+
+priv fn Projector.validate_parent_and_name(p: Projector, channel_id: i64, parent_id: str, name: str) -> str fails { Rejection } {
+    if parent_id != "" && !is_folder_id(parent_id) {
+        fail reject("invalid_input", "parent must be root or a folder id")
+    }
+    let name_key = canonical_name_key(name) catch {
+        _ => fail reject("invalid_input", "invalid portable name")
+    }
+    if parent_id != "" {
+        p.require_live_folder(channel_id, parent_id)?
+    }
+    name_key
+}
+
+priv fn Projector.live_name_owner(p: Projector, channel_id: i64, parent_id: str, name_key: str) -> Option<str> {
+    let key = path_key(channel_id, parent_id, name_key)
+    if p.names.get_view(key) is .Some(owner) {
+        return .Some(owner.to_owned())
+    }
+    .None
+}
+
+priv fn Projector.name_conflict(p: Projector, channel_id: i64, parent_id: str, name_key: str, object_id: str) -> bool {
+    if p.live_name_owner(channel_id, parent_id, name_key) is .Some(owner) {
+        return owner != object_id
+    }
+    false
+}
+
+priv fn Projector.remove_live_name(mut p: Projector, channel_id: i64, _parent_id: str, object_id: str) {
+    if p.dirent_at(channel_id, object_id) is .Some(dirent) {
+        let key = canonical_name_key(dirent.name) catch { _ => "" }
+        if !key.is_empty() {
+            let _ = p.names.remove(path_key(channel_id, dirent.parent_id, key))
+        }
+    }
+}priv fn Projector.set_live_dirent(mut p: Projector, channel_id: i64, object_id: str, is_folder: bool, parent_id: str, name: str, revision: i64, tombstoned: bool) {
+    let old = p.dirent_at(channel_id, object_id)
+    if old is .Some(previous) {
+        let previous_key = canonical_name_key(previous.name) catch { _ => "" }
+        if !previous_key.is_empty() {
+            let _ = p.names.remove(path_key(channel_id, previous.parent_id.clone(), previous_key))
+        }
+    }
+    if !tombstoned {
+        let new_key = canonical_name_key(name) catch { _ => "" }
+        if !new_key.is_empty() {
+            p.names.insert(path_key(channel_id, parent_id, new_key), object_id.clone())
+        }
+    }
+    p.store_dirent(StoredDirent {
+        drive_id: channel_id,
+        parent_id: parent_id.clone(),
+        object_id: object_id.clone(),
+        name: name.clone(),
+        is_folder: is_folder,
+        revision: revision,
+        tombstoned: tombstoned,
+    })
+}
+
+priv fn Projector.folder_entries_in_channel(p: Projector, channel_id: i64) -> Vec<tdrive.core.Folder> {
+    let out: Vec<tdrive.core.Folder> = []
+    let prefix = channel_prefix(channel_id)
+    let keys = p.folders.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            if p.folders.get_view(keys[i]) is .Some(folder) {
+                out.push(folder.to_owned())
+            }
+        }
+    }
+    out
+}
+
+priv fn Projector.file_entries_in_channel(p: Projector, channel_id: i64) -> Vec<tdrive.core.FileEntry> {
+    let out: Vec<tdrive.core.FileEntry> = []
+    let prefix = channel_prefix(channel_id)
+    let keys = p.files.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            if p.files.get_view(keys[i]) is .Some(file) {
+                out.push(file.to_owned())
+            }
+        }
+    }
+    out
+}
+
+priv fn Projector.parts_for(p: Projector, channel_id: i64, upload_uuid: str) -> Vec<tdrive.core.FilePart> {
+    let key = parts_key(channel_id, upload_uuid)
+    if p.parts.get_view(key) is .Some(list) {
+        return list.to_owned()
+    }
+    []
+}
+
+priv fn Projector.store_parts(mut p: Projector, channel_id: i64, upload_uuid: str, list: Vec<tdrive.core.FilePart>) {
+    p.parts.insert(parts_key(channel_id, upload_uuid), list.clone())
+}
+
+priv fn Projector.revisions_for(p: Projector, channel_id: i64, file_id: str) -> Vec<StoredRevision> {
+    let key = object_key(channel_id, file_id)
+    if p.revisions.get_view(key) is .Some(list) {
+        return list.to_owned()
+    }
+    []
+}
+
+priv fn Projector.store_revisions(mut p: Projector, channel_id: i64, file_id: str, list: Vec<StoredRevision>) {
+    p.revisions.insert(object_key(channel_id, file_id), list.clone())
+}
+
+priv fn Projector.append_revision(mut p: Projector, channel_id: i64, file_id: str, revision: StoredRevision) {
+    let mut_list = p.revisions_for(channel_id, file_id)
+    mut_list.push(revision.clone())
+    p.store_revisions(channel_id, file_id.clone(), mut_list)
+}
+
+priv fn Projector.advance_active_revision(mut p: Projector, channel_id: i64, file_id: str, current_revision: i64, next_revision: i64) {
+    let mut_list = p.revisions_for(channel_id, file_id)
+    let active_index: i64 = -1
+    for i in 0..mut_list.len() {
+        if mut_list[i].retained_until == 0 {
+            active_index = i.to_i64()
+        }
+    }
+    if active_index < 0 {
+        return
+    }
+    let index = active_index.to_u64()
+    if mut_list[index].revision == current_revision {
+        mut_list[index].revision = next_revision
+        p.store_revisions(channel_id, file_id, mut_list)
+    }
+}
+
+priv fn Projector.find_child_by_name(p: Projector, channel_id: i64, parent_id: str, name_key: str) -> Option<StoredDirent> {
+    let key = path_key(channel_id, parent_id, name_key)
+    if p.names.get_view(key) is .Some(owner) {
+        let object_id = owner.to_owned()
+        if p.dirent_at(channel_id, object_id) is .Some(dirent) {
+            if !dirent.tombstoned {
+                return .Some(dirent)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Projector.is_descendant(p: Projector, channel_id: i64, ancestor_id: str, candidate_id: str) -> bool {
+    if candidate_id == ancestor_id {
+        return true
+    }
+    p.walk_ancestor(channel_id, ancestor_id, candidate_id)
+}
+
+priv fn Projector.walk_ancestor(p: Projector, channel_id: i64, ancestor_id: str, start_id: str) -> bool {
+    let current: str = start_id.clone()
+    let seen: Map<str, bool> = Map.new()
+    let steps: u64 = 0
+    while current != "" && steps < 10_000 {
+        if current == ancestor_id {
+            return true
+        }
+        if seen.contains(current.clone()) {
+            return false
+        }
+        seen.insert(current.clone(), true)
+        let parent: str = if p.folder_at(channel_id, current.clone()) is .Some(folder) {
+            folder.parent_id.clone()
+        } else {
+            ""
+        }
+        current = parent
+        steps += 1
+    }
+    false
+}
+
+priv fn Projector.insert_folder(mut p: Projector, folder: tdrive.core.Folder) {
+    let key = object_key(folder.drive_id, folder.id.clone())
+    p.folders.insert(key, folder.clone())
+}
+
+priv fn Projector.insert_file(mut p: Projector, file: tdrive.core.FileEntry) {
+    let key = object_key(file.drive_id, file.id.clone())
+    p.files.insert(key, file.clone())
+}
+
+priv fn encryption_version_of(op: tdrive.core.Operation) -> u32 {
+    if op.encrypted {
+        if op.encryption_version == 0 { 1 } else { op.encryption_version }
+    } else {
+        0
+    }
+}
+
+priv fn Projector.ensure_revision(mut p: Projector, channel_id: i64, file_id: str, revision_number: i64, op: tdrive.core.Operation) {
+    let list = p.revisions_for(channel_id, file_id.clone())
+    for item in list.clone() {
+        if item.revision == revision_number {
+            return
+        }
+    }
+    let content: tdrive.core.ContentRef = if op.content_msg_id > 0 {
+        .Message(op.content_msg_id)
+    } else if !op.upload_uuid.is_empty() {
+        .Multipart {
+            upload_uuid: op.upload_uuid.clone(),
+            part_count: op.part_count,
+            content_hash: op.content_hash.clone(),
+        }
+    } else {
+        .None
+    }
+    p.append_revision(channel_id, file_id.clone(), StoredRevision {
+        drive_id: channel_id,
+        file_id: file_id.clone(),
+        revision: revision_number,
+        size: op.file_size,
+        plaintext_size: op.plaintext_size,
+        content_hash: op.content_hash.clone(),
+        content_msg_id: op.content_msg_id,
+        content: content,
+        upload_uuid: op.upload_uuid.clone(),
+        part_count: op.part_count,
+        encrypted: op.encrypted,
+        encryption_version: encryption_version_of(op),
+        committed_msg_id: op.msg_id,
+        actor_id: op.actor_id,
+        op_id: op.op_id.clone(),
+        created_at: op.timestamp,
+        retained_until: 0,
+    })
+}
+
+priv fn Projector.apply_mkdir(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    if !is_folder_id(op.obj) {
+        fail reject("invalid_input", "mkdir requires a folder object id")
+    }
+    if op.parent != "" && !is_folder_id(op.parent) {
+        fail reject("invalid_input", "mkdir parent must be root or a folder id")
+    }
+    let name_key = canonical_name_key(op.name) catch {
+        _ => fail reject("invalid_input", "mkdir requires a valid name")
+    }
+    let existing = p.folder_at(op.channel_id, op.obj.clone())
+    if existing is .Some(folder) {
+        return ApplyOk { object_id: op.obj.clone(), revision: folder.revision }
+    }
+    if p.name_conflict(op.channel_id, op.parent.clone(), name_key, op.obj.clone()) {
+        fail reject("conflict", "sibling name conflict")
+    }
+    let folder = tdrive.core.Folder {
+        id: op.obj.clone(),
+        drive_id: op.channel_id,
+        name: op.name.clone(),
+        parent_id: op.parent.clone(),
+        revision: 1,
+        tombstoned: false,
+        deleted_at: 0,
+        purge_after: 0,
+    }
+    p.insert_folder(folder)
+    p.set_live_dirent(op.channel_id, op.obj.clone(), true, op.parent.clone(), op.name.clone(), 1, false)
+    ApplyOk { object_id: op.obj.clone(), revision: 1 }
+}
+
+priv fn Projector.apply_file_meta(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let file_id: str = if op.op_type is .Meta {
+        let _ = parse_file_msg_id(op.obj)?
+        op.obj.clone()
+    } else {
+        if op.msg_id <= 0 {
+            fail reject("invalid_input", "file upload requires a message id")
+        }
+        "f:${op.msg_id}"
+    }
+    if op.parent != "" && !is_folder_id(op.parent) {
+        fail reject("invalid_input", "file parent must be root or a folder id")
+    }
+    let name_key = canonical_name_key(op.name) catch {
+        _ => fail reject("invalid_input", "file operation requires a valid name")
+    }
+    if p.name_conflict(op.channel_id, op.parent.clone(), name_key, file_id.clone()) {
+        fail reject("conflict", "sibling name conflict")
+    }
+    let upload_time = if op.file_upload_time > 0 { op.file_upload_time } else { op.timestamp }
+    let existing = p.file_at(op.channel_id, file_id.clone())
+    if existing is .Some(current) {
+        let update_dirent = current.deleted_at == 0
+        let next = tdrive.core.FileEntry {
+            id: current.id.clone(),
+            drive_id: current.drive_id,
+            name: op.name.clone(),
+            parent_id: op.parent.clone(),
+            size: if op.file_size > 0 { op.file_size } else { current.size },
+            upload_time: if op.file_upload_time > 0 { op.file_upload_time } else { current.upload_time },
+            uploader_id: if current.uploader_id > 0 { current.uploader_id } else { op.actor_id },
+            revision: current.revision,
+            encrypted: current.encrypted || op.encrypted,
+            plaintext_size: if op.plaintext_size > 0 { op.plaintext_size } else { current.plaintext_size },
+            content: current.content.clone(),
+            content_hash: current.content_hash.clone(),
+            deleted_at: current.deleted_at,
+            purge_after: current.purge_after,
+        }
+        p.insert_file(next)
+        if update_dirent {
+            p.set_live_dirent(op.channel_id, file_id.clone(), false, op.parent.clone(), op.name.clone(), current.revision, false)
+        }
+        p.ensure_revision(op.channel_id, file_id.clone(), current.revision, op)
+        return ApplyOk { object_id: file_id, revision: current.revision }
+    }
+    let content: tdrive.core.ContentRef = .Message(op.msg_id)
+    let file = tdrive.core.FileEntry {
+        id: file_id.clone(),
+        drive_id: op.channel_id,
+        name: op.name.clone(),
+        parent_id: op.parent.clone(),
+        size: op.file_size,
+        upload_time: upload_time,
+        uploader_id: op.actor_id,
+        revision: 1,
+        encrypted: op.encrypted,
+        plaintext_size: op.plaintext_size,
+        content: content,
+        content_hash: op.content_hash.clone(),
+        deleted_at: 0,
+        purge_after: 0,
+    }
+    p.insert_file(file)
+    p.set_live_dirent(op.channel_id, file_id.clone(), false, op.parent.clone(), op.name.clone(), 1, false)
+    p.append_revision(op.channel_id, file_id.clone(), StoredRevision {
+        drive_id: op.channel_id,
+        file_id: file_id.clone(),
+        revision: 1,
+        size: op.file_size,
+        plaintext_size: op.plaintext_size,
+        content_hash: op.content_hash.clone(),
+        content_msg_id: op.msg_id,
+        content: .Message(op.msg_id),
+        upload_uuid: "",
+        part_count: 0,
+        encrypted: op.encrypted,
+        encryption_version: encryption_version_of(op),
+        committed_msg_id: op.msg_id,
+        actor_id: op.actor_id,
+        op_id: op.op_id.clone(),
+        created_at: op.timestamp,
+        retained_until: 0,
+    })
+    ApplyOk { object_id: file_id, revision: 1 }
+}
+
+priv fn Projector.apply_file_part(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    if op.upload_uuid.is_empty() || op.upload_uuid.trim() != op.upload_uuid {
+        fail reject("invalid_input", "part requires an upload uuid")
+    }
+    if op.msg_id <= 0 {
+        fail reject("invalid_input", "part requires a message id")
+    }
+    let mut_list = p.parts_for(op.channel_id, op.upload_uuid.clone())
+    for part in mut_list {
+        if part.part_index == op.part_index {
+            return ApplyOk { object_id: op.upload_uuid.clone(), revision: 0 }
+        }
+    }
+    mut_list.push(tdrive.core.FilePart {
+        drive_id: op.channel_id,
+        upload_uuid: op.upload_uuid.clone(),
+        part_index: op.part_index,
+        part_count: op.part_count,
+        msg_id: op.msg_id,
+        size: op.file_size,
+        content_hash: op.content_hash.clone(),
+        rendition: false,
+    })
+    mut_list.sort_by { a, b => a.part_index.cmp(b.part_index) }
+    p.store_parts(op.channel_id, op.upload_uuid.clone(), mut_list)
+    ApplyOk { object_id: op.upload_uuid.clone(), revision: 0 }
+}
+
+priv fn Projector.validate_multipart_parts(p: Projector, channel_id: i64, upload_uuid: str, part_count: u32, file_size: u64) -> bool fails { Rejection } {
+    if part_count == 0 || part_count > tdrive.core.MAX_PARTS {
+        fail reject("invalid_input", "invalid multipart part count")
+    }
+    let list = p.parts_for(channel_id, upload_uuid)
+    if list.len() != part_count.to_u64() {
+        fail reject("incomplete_content", "multipart part coverage is incomplete")
+    }
+    let mut_total: u64 = 0
+    for part in list.clone() {
+        if part.part_index >= part_count {
+            fail reject("incomplete_content", "multipart part index is out of range")
+        }
+        let checked = mut_total + part.size
+        if checked < mut_total {
+            fail reject("incomplete_content", "multipart size overflow")
+        }
+        mut_total = checked
+    }
+    for index in 0..part_count {
+        let found: bool = false
+        let all = p.parts_for(channel_id, upload_uuid)
+        for part in all {
+            if part.part_index == index {
+                found = true
+            }
+        }
+        if !found {
+            fail reject("incomplete_content", "multipart part coverage is incomplete")
+        }
+    }
+    if file_size > 0 && mut_total != file_size {
+        fail reject("incomplete_content", "multipart size does not match the manifest")
+    }
+    true
+}
+
+priv fn Projector.apply_manifest(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    if op.parent != "" && !is_folder_id(op.parent) {
+        fail reject("invalid_input", "manifest parent must be root or a folder id")
+    }
+    let name_key = canonical_name_key(op.name) catch {
+        _ => fail reject("invalid_input", "manifest requires a valid name")
+    }
+    if op.upload_uuid.is_empty() || op.upload_uuid.trim() != op.upload_uuid {
+        fail reject("invalid_input", "manifest requires an upload uuid")
+    }
+    if op.part_count == 0 {
+        fail reject("invalid_input", "manifest requires a part count")
+    }
+    if op.msg_id <= 0 {
+        fail reject("invalid_input", "manifest requires a message id")
+    }
+    let file_id = "f:${op.msg_id}"
+    if p.name_conflict(op.channel_id, op.parent.clone(), name_key, file_id.clone()) {
+        fail reject("conflict", "sibling name conflict")
+    }
+    p.validate_multipart_parts(op.channel_id, op.upload_uuid.clone(), op.part_count, op.file_size)?
+    let content: tdrive.core.ContentRef = .Multipart {
+        upload_uuid: op.upload_uuid.clone(),
+        part_count: op.part_count,
+        content_hash: op.content_hash.clone(),
+    }
+    let upload_time = if op.file_upload_time > 0 { op.file_upload_time } else { op.timestamp }
+    let revision = if p.file_at(op.channel_id, file_id.clone()) is .Some(current) {
+        current.revision
+    } else {
+        1
+    }
+    let file = tdrive.core.FileEntry {
+        id: file_id.clone(),
+        drive_id: op.channel_id,
+        name: op.name.clone(),
+        parent_id: op.parent.clone(),
+        size: op.file_size,
+        upload_time: upload_time,
+        uploader_id: op.actor_id,
+        revision: revision,
+        encrypted: op.encrypted,
+        plaintext_size: op.plaintext_size,
+        content: content,
+        content_hash: op.content_hash.clone(),
+        deleted_at: 0,
+        purge_after: 0,
+    }
+    p.insert_file(file)
+    p.set_live_dirent(op.channel_id, file_id.clone(), false, op.parent.clone(), op.name.clone(), revision, false)
+    let existing_revision = p.revisions_for(op.channel_id, file_id.clone())
+    if existing_revision.len() == 0 {
+        p.append_revision(op.channel_id, file_id.clone(), StoredRevision {
+            drive_id: op.channel_id,
+            file_id: file_id.clone(),
+            revision: revision,
+            size: op.file_size,
+            plaintext_size: op.plaintext_size,
+            content_hash: op.content_hash.clone(),
+            content_msg_id: 0,
+            content: .Multipart {
+                upload_uuid: op.upload_uuid.clone(),
+                part_count: op.part_count,
+                content_hash: op.content_hash.clone(),
+            },
+            upload_uuid: op.upload_uuid.clone(),
+            part_count: op.part_count,
+            encrypted: op.encrypted,
+            encryption_version: encryption_version_of(op),
+            committed_msg_id: op.msg_id,
+            actor_id: op.actor_id,
+            op_id: op.op_id.clone(),
+            created_at: op.timestamp,
+            retained_until: 0,
+        })
+    }
+    ApplyOk { object_id: file_id, revision: revision }
+}
+
+priv fn Projector.rename_or_move_file(mut p: Projector, channel_id: i64, file_id: i64, next_name: str, next_parent: str) -> ApplyOk fails { Rejection } {
+    let object_id = "f:${file_id}"
+    let .Some(file) = p.file_at(channel_id, object_id.clone()) else {
+        fail reject("not_found", "file does not exist")
+    }
+    if file.deleted_at != 0 {
+        fail reject("not_found", "file is deleted")
+    }
+    let name_key = canonical_name_key(next_name) catch {
+        _ => fail reject("invalid_input", "invalid portable name")
+    }
+    if p.name_conflict(channel_id, next_parent.clone(), name_key, object_id.clone()) {
+        fail reject("conflict", "sibling name conflict")
+    }
+    let next_revision = file.revision + 1
+    let next = tdrive.core.FileEntry {
+        id: file.id.clone(),
+        drive_id: file.drive_id,
+        name: next_name.clone(),
+        parent_id: next_parent.clone(),
+        size: file.size,
+        upload_time: file.upload_time,
+        uploader_id: file.uploader_id,
+        revision: next_revision,
+        encrypted: file.encrypted,
+        plaintext_size: file.plaintext_size,
+        content: file.content.clone(),
+        content_hash: file.content_hash.clone(),
+        deleted_at: file.deleted_at,
+        purge_after: file.purge_after,
+    }
+    p.insert_file(next)
+    p.advance_active_revision(channel_id, object_id.clone(), file.revision, next_revision)
+    p.set_live_dirent(channel_id, object_id.clone(), false, next_parent, next_name, next_revision, false)
+    ApplyOk { object_id: object_id, revision: next_revision }
+}
+
+priv fn Projector.rename_or_move_folder(mut p: Projector, channel_id: i64, folder_id: str, next_name: str, next_parent: str) -> ApplyOk fails { Rejection } {
+    let .Some(folder) = p.folder_at(channel_id, folder_id.clone()) else {
+        fail reject("not_found", "folder does not exist")
+    }
+    if folder.tombstoned {
+        fail reject("not_found", "folder is deleted")
+    }
+    let name_key = canonical_name_key(next_name) catch {
+        _ => fail reject("invalid_input", "invalid portable name")
+    }
+    if p.name_conflict(channel_id, next_parent.clone(), name_key, folder_id.clone()) {
+        fail reject("conflict", "sibling name conflict")
+    }
+    let next_revision = folder.revision + 1
+    p.insert_folder(tdrive.core.Folder {
+        id: folder.id.clone(),
+        drive_id: folder.drive_id,
+        name: next_name.clone(),
+        parent_id: next_parent.clone(),
+        revision: next_revision,
+        tombstoned: false,
+        deleted_at: folder.deleted_at,
+        purge_after: folder.purge_after,
+    })
+    p.set_live_dirent(channel_id, folder_id.clone(), true, next_parent, next_name, next_revision, false)
+    ApplyOk { object_id: folder_id.clone(), revision: next_revision }
+}
+
+priv fn Projector.apply_rename(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let name_key = canonical_name_key(op.name) catch {
+        _ => fail reject("invalid_input", "rename requires a valid name")
+    }
+    let _ = name_key
+    if is_file_id(op.obj) {
+        let file_id = parse_file_msg_id(op.obj)?
+        let .Some(file) = p.file_at(op.channel_id, op.obj.clone()) else {
+            fail reject("not_found", "file does not exist")
+        }
+        return p.rename_or_move_file(op.channel_id, file_id, op.name.clone(), file.parent_id.clone())?
+    }
+    if is_folder_id(op.obj) {
+        let .Some(folder) = p.folder_at(op.channel_id, op.obj.clone()) else {
+            fail reject("not_found", "folder does not exist")
+        }
+        return p.rename_or_move_folder(op.channel_id, op.obj.clone(), op.name.clone(), folder.parent_id.clone())?
+    }
+    fail reject("invalid_input", "rename object must be a file or folder id")
+}
+
+priv fn Projector.apply_move(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    if op.parent != "" && !is_folder_id(op.parent) {
+        fail reject("invalid_input", "move parent must be root or a folder id")
+    }
+    if op.parent != "" {
+        p.require_live_folder(op.channel_id, op.parent.clone())?
+    }
+    if is_file_id(op.obj) {
+        let file_id = parse_file_msg_id(op.obj)?
+        let .Some(file) = p.file_at(op.channel_id, op.obj.clone()) else {
+            fail reject("not_found", "file does not exist")
+        }
+        return p.rename_or_move_file(op.channel_id, file_id, file.name.clone(), op.parent.clone())?
+    }
+    if is_folder_id(op.obj) {
+        let .Some(folder) = p.folder_at(op.channel_id, op.obj.clone()) else {
+            fail reject("not_found", "folder does not exist")
+        }
+        if p.is_descendant(op.channel_id, op.obj.clone(), op.parent.clone()) {
+            fail reject("cycle", "move would create a cycle")
+        }
+        return p.rename_or_move_folder(op.channel_id, op.obj.clone(), folder.name.clone(), op.parent.clone())?
+    }
+    fail reject("invalid_input", "move object must be a file or folder id")
+}
+
+priv fn Projector.apply_rmdir(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    if !is_folder_id(op.obj) {
+        fail reject("invalid_input", "rmdir requires a folder object id")
+    }
+    let .Some(folder) = p.folder_at(op.channel_id, op.obj.clone()) else {
+        return ApplyOk { object_id: op.obj.clone(), revision: 0 }
+    }
+    if folder.tombstoned {
+        return ApplyOk { object_id: op.obj.clone(), revision: folder.revision }
+    }
+    let deleted_at = if op.deleted_at > 0 { op.deleted_at } else { op.timestamp }
+    let next_revision = folder.revision + 1
+    p.insert_folder(tdrive.core.Folder {
+        id: folder.id.clone(),
+        drive_id: folder.drive_id,
+        name: folder.name.clone(),
+        parent_id: folder.parent_id.clone(),
+        revision: next_revision,
+        tombstoned: true,
+        deleted_at: deleted_at,
+        purge_after: op.purge_after,
+    })
+    p.set_live_dirent(op.channel_id, op.obj.clone(), true, folder.parent_id.clone(), folder.name.clone(), next_revision, true)
+    ApplyOk { object_id: op.obj.clone(), revision: next_revision }
+}
+
+priv fn Projector.apply_tomb(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let file_id = parse_file_msg_id(op.obj)?
+    let object_id = op.obj.clone()
+    let .Some(file) = p.file_at(op.channel_id, object_id.clone()) else {
+        return ApplyOk { object_id: object_id, revision: 0 }
+    }
+    if file.deleted_at != 0 {
+        return ApplyOk { object_id: object_id, revision: file.revision }
+    }
+    let deleted_at = if op.deleted_at > 0 { op.deleted_at } else { op.timestamp }
+    let next_revision = file.revision + 1
+    p.insert_file(tdrive.core.FileEntry {
+        id: file.id.clone(),
+        drive_id: file.drive_id,
+        name: file.name.clone(),
+        parent_id: file.parent_id.clone(),
+        size: file.size,
+        upload_time: file.upload_time,
+        uploader_id: file.uploader_id,
+        revision: next_revision,
+        encrypted: file.encrypted,
+        plaintext_size: file.plaintext_size,
+        content: file.content.clone(),
+        content_hash: file.content_hash.clone(),
+        deleted_at: deleted_at,
+        purge_after: op.purge_after,
+    })
+    p.advance_active_revision(op.channel_id, object_id.clone(), file.revision, next_revision)
+    p.set_live_dirent(op.channel_id, object_id.clone(), false, file.parent_id.clone(), file.name.clone(), next_revision, true)
+    p.tombstones.insert(object_key(op.channel_id, object_id.clone()), tdrive.core.Tombstone {
+        drive_id: op.channel_id,
+        object_id: object_id.clone(),
+        deleted_at: deleted_at,
+        purge_after: op.purge_after,
+        message_id: op.msg_id,
+    })
+    ApplyOk { object_id: object_id, revision: next_revision }
+}
+
+priv fn Projector.apply_enc_config(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk {
+    let version = if op.config_version == 0 { 1 } else { op.config_version }
+    let key = "${op.channel_id}"
+    p.enc_configs.insert(key, EncConfigRecord {
+        version: version,
+        kdf_salt: op.kdf_salt.clone(),
+        kdf_params_json: op.kdf_params_json.clone(),
+        wrapped_master_key: op.wrapped_master_key.clone(),
+        key_check: op.key_check.clone(),
+        hint: op.hint.trim().clone(),
+        updated_at: op.timestamp,
+    })
+    ApplyOk { object_id: "", revision: version.to_i64() }
+}
+
+priv fn validate_content_reference(op: tdrive.core.Operation) -> bool fails { Rejection } {
+    let single = op.content_msg_id > 0 && op.upload_uuid.is_empty() && op.part_count == 0
+    let multipart = op.content_msg_id == 0 && !op.upload_uuid.is_empty() && op.part_count > 0
+    if !single && !multipart {
+        fail reject("invalid_input", "file operation requires exactly one content reference")
+    }
+    if op.content_hash.len() > 128 {
+        fail reject("invalid_input", "content hash is too long")
+    }
+    for ch in op.content_hash.chars() {
+        if ch < 32 || ch == 127 || ch == '|' {
+            fail reject("invalid_input", "invalid content hash")
+        }
+    }
+    if multipart {
+        if op.upload_uuid.len() > 128 || op.upload_uuid.trim() != op.upload_uuid {
+            fail reject("invalid_input", "invalid multipart content reference")
+        }
+        if op.part_count > tdrive.core.MAX_PARTS {
+            fail reject("invalid_input", "too many multipart parts")
+        }
+        for ch in op.upload_uuid.chars() {
+            if ch < 32 || ch == 127 || ch == '|' {
+                fail reject("invalid_input", "invalid multipart content reference")
+            }
+        }
+    }
+    true
+}
+
+priv fn content_ref_of(op: tdrive.core.Operation) -> tdrive.core.ContentRef {
+    if op.content_msg_id > 0 {
+        .Message(op.content_msg_id)
+    } else if !op.upload_uuid.is_empty() {
+        .Multipart {
+            upload_uuid: op.upload_uuid.clone(),
+            part_count: op.part_count,
+            content_hash: op.content_hash.clone(),
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn Projector.validate_uncommitted_content(p: Projector, channel_id: i64, op: tdrive.core.Operation) -> bool fails { Rejection } {
+    let prefix = channel_prefix(channel_id)
+    let keys = p.revisions.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            if p.revisions.get_view(keys[i]) is .Some(list) {
+                for revision in list.to_owned() {
+                    if op.content_msg_id > 0 && revision.content_msg_id == op.content_msg_id && revision.committed_msg_id != op.msg_id {
+                        fail reject("content_already_committed", "content reference is already committed")
+                    }
+                    if !op.upload_uuid.is_empty() && revision.upload_uuid == op.upload_uuid && revision.committed_msg_id != op.msg_id {
+                        fail reject("content_already_committed", "content reference is already committed")
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn Projector.validate_new_content(p: Projector, channel_id: i64, op: tdrive.core.Operation) -> bool fails { Rejection } {
+    validate_content_reference(op)?
+    if !op.upload_uuid.is_empty() {
+        p.validate_multipart_parts(channel_id, op.upload_uuid.clone(), op.part_count, op.file_size)?
+    }
+    p.validate_uncommitted_content(channel_id, op)?
+    true
+}
+
+priv fn Projector.apply_file_commit(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let _ = validate_writable_op(op)?
+    if op.msg_id <= 0 {
+        fail reject("invalid_input", "file commit requires a message id")
+    }
+    let file_id = "f:${op.msg_id}"
+    if op.obj != "" && op.obj != file_id {
+        fail reject("invalid_input", "file commit object does not match the message id")
+    }
+    let name_key = p.validate_parent_and_name(op.channel_id, op.parent.clone(), op.name.clone())?
+    p.validate_new_content(op.channel_id, op.clone())?
+    if p.file_at(op.channel_id, file_id.clone()) is .Some(_) {
+        fail reject("object_exists", "file object already exists")
+    }
+    if p.name_conflict(op.channel_id, op.parent.clone(), name_key, file_id.clone()) {
+        fail reject("conflict", "sibling name conflict")
+    }
+    let upload_time = if op.file_upload_time > 0 { op.file_upload_time } else { op.timestamp }
+    let content = content_ref_of(op)
+    p.insert_file(tdrive.core.FileEntry {
+        id: file_id.clone(),
+        drive_id: op.channel_id,
+        name: op.name.clone(),
+        parent_id: op.parent.clone(),
+        size: op.file_size,
+        upload_time: upload_time,
+        uploader_id: op.actor_id,
+        revision: 1,
+        encrypted: op.encrypted,
+        plaintext_size: op.plaintext_size,
+        content: content.clone(),
+        content_hash: op.content_hash.clone(),
+        deleted_at: 0,
+        purge_after: 0,
+    })
+    p.set_live_dirent(op.channel_id, file_id.clone(), false, op.parent.clone(), op.name.clone(), 1, false)
+    p.append_revision(op.channel_id, file_id.clone(), StoredRevision {
+        drive_id: op.channel_id,
+        file_id: file_id.clone(),
+        revision: 1,
+        size: op.file_size,
+        plaintext_size: op.plaintext_size,
+        content_hash: op.content_hash.clone(),
+        content_msg_id: op.content_msg_id,
+        content: content,
+        upload_uuid: op.upload_uuid.clone(),
+        part_count: op.part_count,
+        encrypted: op.encrypted,
+        encryption_version: encryption_version_of(op),
+        committed_msg_id: op.msg_id,
+        actor_id: op.actor_id,
+        op_id: op.op_id.clone(),
+        created_at: op.timestamp,
+        retained_until: 0,
+    })
+    ApplyOk { object_id: file_id, revision: 1 }
+}
+
+priv fn Projector.apply_file_replace(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let _ = validate_writable_op(op)?
+    let _ = parse_file_msg_id(op.obj)?
+    if op.expected_revision <= 0 {
+        fail reject("invalid_input", "replacement requires an expected revision")
+    }
+    if op.retained_until <= 0 {
+        fail reject("invalid_input", "replacement requires a retention deadline")
+    }
+    p.validate_new_content(op.channel_id, op.clone())?
+    let .Some(file) = p.file_at(op.channel_id, op.obj.clone()) else {
+        fail reject("not_found", "replacement target does not exist")
+    }
+    if file.deleted_at != 0 {
+        fail reject("not_found", "replacement target is deleted")
+    }
+    if file.revision != op.expected_revision {
+        fail reject("revision_conflict", "object revision changed")
+    }
+    let current = p.revisions_for(op.channel_id, op.obj.clone())
+    let mutable = p.revisions_for(op.channel_id, op.obj.clone())
+    let active_index: i64 = -1
+    for i in 0..current.len() {
+        if current[i].retained_until == 0 {
+            active_index = i.to_i64()
+        }
+    }
+    if active_index >= 0 {
+        let idx = active_index.to_u64()
+        let updated = StoredRevision {
+            drive_id: current[idx].drive_id,
+            file_id: current[idx].file_id.clone(),
+            revision: current[idx].revision,
+            size: current[idx].size,
+            plaintext_size: current[idx].plaintext_size,
+            content_hash: current[idx].content_hash.clone(),
+            content_msg_id: current[idx].content_msg_id,
+            content: current[idx].content.clone(),
+            upload_uuid: current[idx].upload_uuid.clone(),
+            part_count: current[idx].part_count,
+            encrypted: current[idx].encrypted,
+            encryption_version: current[idx].encryption_version,
+            committed_msg_id: current[idx].committed_msg_id,
+            actor_id: current[idx].actor_id,
+            op_id: current[idx].op_id.clone(),
+            created_at: current[idx].created_at,
+            retained_until: op.retained_until,
+        }
+        let mut_updated: Vec<StoredRevision> = []
+        for i in 0..mutable.len() {
+            if i == idx {
+                mut_updated.push(updated.clone())
+            } else {
+                mut_updated.push(mutable[i].clone())
+            }
+        }
+        p.store_revisions(op.channel_id, op.obj.clone(), mut_updated)
+    }
+    let next_revision = file.revision + 1
+    let content = content_ref_of(op)
+    p.insert_file(tdrive.core.FileEntry {
+        id: file.id.clone(),
+        drive_id: file.drive_id,
+        name: file.name.clone(),
+        parent_id: file.parent_id.clone(),
+        size: op.file_size,
+        upload_time: if op.file_upload_time > 0 { op.file_upload_time } else { file.upload_time },
+        uploader_id: file.uploader_id,
+        revision: next_revision,
+        encrypted: op.encrypted,
+        plaintext_size: op.plaintext_size,
+        content: content.clone(),
+        content_hash: op.content_hash.clone(),
+        deleted_at: 0,
+        purge_after: 0,
+    })
+    p.set_live_dirent(op.channel_id, op.obj.clone(), false, file.parent_id.clone(), file.name.clone(), next_revision, false)
+    p.append_revision(op.channel_id, op.obj.clone(), StoredRevision {
+        drive_id: op.channel_id,
+        file_id: op.obj.clone(),
+        revision: next_revision,
+        size: op.file_size,
+        plaintext_size: op.plaintext_size,
+        content_hash: op.content_hash.clone(),
+        content_msg_id: op.content_msg_id,
+        content: content,
+        upload_uuid: op.upload_uuid.clone(),
+        part_count: op.part_count,
+        encrypted: op.encrypted,
+        encryption_version: encryption_version_of(op),
+        committed_msg_id: op.msg_id,
+        actor_id: op.actor_id,
+        op_id: op.op_id.clone(),
+        created_at: op.timestamp,
+        retained_until: 0,
+    })
+    ApplyOk { object_id: op.obj.clone(), revision: next_revision }
+}
+
+priv fn Projector.apply_folder_commit(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let _ = validate_writable_op(op)?
+    if !is_folder_id(op.obj) {
+        fail reject("invalid_input", "folder commit requires a folder object id")
+    }
+    let name_key = p.validate_parent_and_name(op.channel_id, op.parent.clone(), op.name.clone())?
+    if p.folder_at(op.channel_id, op.obj.clone()) is .Some(_) {
+        fail reject("object_exists", "folder object already exists")
+    }
+    if p.name_conflict(op.channel_id, op.parent.clone(), name_key, op.obj.clone()) {
+        fail reject("conflict", "sibling name conflict")
+    }
+    p.insert_folder(tdrive.core.Folder {
+        id: op.obj.clone(),
+        drive_id: op.channel_id,
+        name: op.name.clone(),
+        parent_id: op.parent.clone(),
+        revision: 1,
+        tombstoned: false,
+        deleted_at: 0,
+        purge_after: 0,
+    })
+    p.set_live_dirent(op.channel_id, op.obj.clone(), true, op.parent.clone(), op.name.clone(), 1, false)
+    ApplyOk { object_id: op.obj.clone(), revision: 1 }
+}
+
+priv fn Projector.trash_exact_file(mut p: Projector, channel_id: i64, object_id: str, op: tdrive.core.Operation) -> bool fails { Rejection } {
+    let .Some(file) = p.file_at(channel_id, object_id.clone()) else {
+        fail reject("not_found", "overwrite victim does not exist")
+    }
+    if file.deleted_at != 0 {
+        fail reject("not_found", "overwrite victim is already deleted")
+    }
+    p.trash.insert(object_key(channel_id, object_id.clone()), TrashEntry {
+        drive_id: channel_id,
+        object_id: object_id.clone(),
+        is_folder: false,
+        original_parent_id: file.parent_id.clone(),
+        original_name: file.name.clone(),
+        original_revision: file.revision,
+        deleted_at: op.deleted_at,
+        purge_after: op.purge_after,
+        op_id: op.op_id.clone(),
+    })
+    let next_revision = file.revision + 1
+    p.insert_file(tdrive.core.FileEntry {
+        id: file.id.clone(),
+        drive_id: file.drive_id,
+        name: file.name.clone(),
+        parent_id: file.parent_id.clone(),
+        size: file.size,
+        upload_time: file.upload_time,
+        uploader_id: file.uploader_id,
+        revision: next_revision,
+        encrypted: file.encrypted,
+        plaintext_size: file.plaintext_size,
+        content: file.content.clone(),
+        content_hash: file.content_hash.clone(),
+        deleted_at: op.deleted_at,
+        purge_after: op.purge_after,
+    })
+    p.advance_active_revision(channel_id, object_id.clone(), file.revision, next_revision)
+    p.set_live_dirent(channel_id, object_id, false, file.parent_id.clone(), file.name.clone(), next_revision, true)
+    true
+}
+
+priv fn Projector.apply_relocate(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let _ = validate_writable_op(op)?
+    if op.expected_revision <= 0 {
+        fail reject("invalid_input", "relocate requires an expected revision")
+    }
+    let name_key = p.validate_parent_and_name(op.channel_id, op.parent.clone(), op.name.clone())?
+    let is_folder = if is_folder_id(op.obj) {
+        true
+    } else if is_file_id(op.obj) {
+        false
+    } else {
+        fail reject("invalid_input", "relocate object must be a file or folder id")
+    }
+    let .Some(source) = p.dirent_at(op.channel_id, op.obj.clone()) else {
+        fail reject("not_found", "relocate source does not exist")
+    }
+    if source.tombstoned {
+        fail reject("not_found", "relocate source is deleted")
+    }
+    if source.revision != op.expected_revision {
+        fail reject("revision_conflict", "object revision changed")
+    }
+    if is_folder && op.parent != "" && p.is_descendant(op.channel_id, op.obj.clone(), op.parent.clone()) {
+        fail reject("cycle", "move would create a cycle")
+    }
+    let destination = p.find_child_by_name(op.channel_id, op.parent.clone(), name_key.clone())
+    let overwrite_victim: Option<str> = if destination is .Some(occupant) {
+        if occupant.object_id == op.obj {
+            if op.destination_obj != "" && op.destination_obj != op.obj {
+                fail reject("destination_mismatch", "overwrite destination does not match")
+            }
+            .None
+        } else {
+            if !op.overwrite {
+                fail reject("conflict", "sibling name conflict")
+            }
+            if op.destination_obj == "" || op.destination_obj != occupant.object_id {
+                fail reject("destination_mismatch", "overwrite destination does not match")
+            }
+            if op.expected_destination_revision <= 0 || op.expected_destination_revision != occupant.revision {
+                fail reject("revision_conflict", "destination revision changed")
+            }
+            if is_folder || !is_file_id(occupant.object_id) {
+                fail reject("invalid_input", "directory overwrite is not supported")
+            }
+            if op.deleted_at <= 0 {
+                fail reject("invalid_input", "overwrite requires a deletion time")
+            }
+            if op.purge_after <= op.deleted_at {
+                fail reject("invalid_input", "overwrite requires a later purge deadline")
+            }
+            .Some(occupant.object_id.clone())
+        }
+    } else {
+        if op.destination_obj != "" || op.expected_destination_revision != 0 {
+            fail reject("destination_mismatch", "overwrite destination does not match")
+        }
+        .None
+    }
+    if overwrite_victim is .Some(victim_id) {
+        p.trash_exact_file(op.channel_id, victim_id, op.clone())?
+    }
+    let next_revision = source.revision + 1
+    if is_folder {
+        let .Some(folder) = p.folder_at(op.channel_id, op.obj.clone()) else {
+            fail reject("not_found", "relocate folder does not exist")
+        }
+        p.insert_folder(tdrive.core.Folder {
+            id: folder.id.clone(),
+            drive_id: folder.drive_id,
+            name: op.name.clone(),
+            parent_id: op.parent.clone(),
+            revision: next_revision,
+            tombstoned: false,
+            deleted_at: folder.deleted_at,
+            purge_after: folder.purge_after,
+        })
+    } else {
+        let .Some(file) = p.file_at(op.channel_id, op.obj.clone()) else {
+            fail reject("not_found", "relocate file does not exist")
+        }
+        p.insert_file(tdrive.core.FileEntry {
+            id: file.id.clone(),
+            drive_id: file.drive_id,
+            name: op.name.clone(),
+            parent_id: op.parent.clone(),
+            size: file.size,
+            upload_time: file.upload_time,
+            uploader_id: file.uploader_id,
+            revision: next_revision,
+            encrypted: file.encrypted,
+            plaintext_size: file.plaintext_size,
+            content: file.content.clone(),
+            content_hash: file.content_hash.clone(),
+            deleted_at: file.deleted_at,
+            purge_after: file.purge_after,
+        })
+        p.advance_active_revision(op.channel_id, op.obj.clone(), source.revision, next_revision)
+    }
+    p.set_live_dirent(op.channel_id, op.obj.clone(), is_folder, op.parent.clone(), op.name.clone(), next_revision, false)
+    ApplyOk { object_id: op.obj.clone(), revision: next_revision }
+}
+
+priv fn Projector.live_subtree(p: Projector, channel_id: i64, root_id: str) -> SubtreeIds {
+    let folder_ids: Vec<str> = [root_id.clone()]
+    let file_ids: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let index: u64 = 0
+    while index < folder_ids.len() {
+        let current = folder_ids[index].clone()
+        index += 1
+        if seen.contains(current.clone()) {
+            continue
+        }
+        seen.insert(current.clone(), true)
+        for folder in p.folder_entries_in_channel(channel_id) {
+            if !folder.tombstoned && folder.parent_id == current {
+                folder_ids.push(folder.id.clone())
+            }
+        }
+        for file in p.file_entries_in_channel(channel_id) {
+            if file.deleted_at == 0 && file.parent_id == current {
+                file_ids.push(file.id.clone())
+            }
+        }
+        continue
+    }
+    SubtreeIds { folder_ids: folder_ids, file_ids: file_ids }
+}
+
+priv fn Projector.full_subtree(p: Projector, channel_id: i64, root_id: str) -> SubtreeIds {
+    let folder_ids: Vec<str> = [root_id.clone()]
+    let file_ids: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let index: u64 = 0
+    while index < folder_ids.len() {
+        let current = folder_ids[index].clone()
+        index += 1
+        if !seen.contains(current.clone()) {
+            seen.insert(current.clone(), true)
+            for folder in p.folder_entries_in_channel(channel_id) {
+                if folder.parent_id == current {
+                    folder_ids.push(folder.id.clone())
+                }
+            }
+            for file in p.file_entries_in_channel(channel_id) {
+                if file.parent_id == current {
+                    file_ids.push(file.id.clone())
+                }
+            }
+        }
+        continue
+    }
+    SubtreeIds { folder_ids: folder_ids, file_ids: file_ids }
+}
+
+priv fn Projector.restorable_subtree(p: Projector, channel_id: i64, root_id: str) -> SubtreeIds {
+    let folder_ids: Vec<str> = []
+    let file_ids: Vec<str> = []
+    let queue: Vec<str> = [root_id.clone()]
+    let seen: Map<str, bool> = Map.new()
+    let index: u64 = 0
+    while index < queue.len() {
+        let current = queue[index].clone()
+        index += 1
+        if seen.contains(current.clone()) {
+            continue
+        }
+        seen.insert(current.clone(), true)
+        for folder in p.folder_entries_in_channel(channel_id) {
+            if folder.tombstoned && folder.parent_id == current && p.trash_at(channel_id, folder.id.clone()) is .None {
+                folder_ids.push(folder.id.clone())
+                queue.push(folder.id.clone())
+            }
+        }
+        for file in p.file_entries_in_channel(channel_id) {
+            if file.deleted_at != 0 && file.parent_id == current && p.trash_at(channel_id, file.id.clone()) is .None {
+                file_ids.push(file.id.clone())
+            }
+        }
+        continue
+    }
+    SubtreeIds { folder_ids: folder_ids, file_ids: file_ids }
+}
+
+priv fn Projector.apply_trash_tree(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let _ = validate_writable_op(op)?
+    if op.expected_revision <= 0 || op.deleted_at <= 0 || op.purge_after <= op.deleted_at {
+        fail reject("invalid_input", "trash requires a revision, deletion time and later purge deadline")
+    }
+    let is_folder = if is_folder_id(op.obj) {
+        true
+    } else if is_file_id(op.obj) {
+        false
+    } else {
+        fail reject("invalid_input", "trash object must be a file or folder id")
+    }
+    let .Some(root_dirent) = p.dirent_at(op.channel_id, op.obj.clone()) else {
+        fail reject("not_found", "trash target does not exist")
+    }
+    if root_dirent.tombstoned {
+        fail reject("not_found", "trash target is already deleted")
+    }
+    if root_dirent.revision != op.expected_revision {
+        fail reject("revision_conflict", "object revision changed")
+    }
+    p.trash.insert(object_key(op.channel_id, op.obj.clone()), TrashEntry {
+        drive_id: op.channel_id,
+        object_id: op.obj.clone(),
+        is_folder: is_folder,
+        original_parent_id: root_dirent.parent_id.clone(),
+        original_name: root_dirent.name.clone(),
+        original_revision: root_dirent.revision,
+        deleted_at: op.deleted_at,
+        purge_after: op.purge_after,
+        op_id: op.op_id.clone(),
+    })
+    if is_folder {
+        let ids = p.live_subtree(op.channel_id, op.obj.clone())
+        for file_id in ids.file_ids {
+            if p.file_at(op.channel_id, file_id.clone()) is .Some(file) {
+                let next_revision = file.revision + 1
+                p.insert_file(tdrive.core.FileEntry {
+                    id: file.id.clone(),
+                    drive_id: file.drive_id,
+                    name: file.name.clone(),
+                    parent_id: file.parent_id.clone(),
+                    size: file.size,
+                    upload_time: file.upload_time,
+                    uploader_id: file.uploader_id,
+                    revision: next_revision,
+                    encrypted: file.encrypted,
+                    plaintext_size: file.plaintext_size,
+                    content: file.content.clone(),
+                    content_hash: file.content_hash.clone(),
+                    deleted_at: op.deleted_at,
+                    purge_after: op.purge_after,
+                })
+                p.advance_active_revision(op.channel_id, file_id.clone(), file.revision, next_revision)
+                p.set_live_dirent(op.channel_id, file_id, false, file.parent_id.clone(), file.name.clone(), next_revision, true)
+            }
+        }
+        for folder_id in ids.folder_ids {
+            if p.folder_at(op.channel_id, folder_id.clone()) is .Some(folder) {
+                let next_revision = folder.revision + 1
+                p.insert_folder(tdrive.core.Folder {
+                    id: folder.id.clone(),
+                    drive_id: folder.drive_id,
+                    name: folder.name.clone(),
+                    parent_id: folder.parent_id.clone(),
+                    revision: next_revision,
+                    tombstoned: true,
+                    deleted_at: op.deleted_at,
+                    purge_after: op.purge_after,
+                })
+                p.set_live_dirent(op.channel_id, folder_id, true, folder.parent_id.clone(), folder.name.clone(), next_revision, true)
+            }
+        }
+        ApplyOk { object_id: op.obj.clone(), revision: op.expected_revision + 1 }
+    } else {
+        let .Some(file) = p.file_at(op.channel_id, op.obj.clone()) else {
+            fail reject("not_found", "trash file does not exist")
+        }
+        let next_revision = file.revision + 1
+        p.insert_file(tdrive.core.FileEntry {
+            id: file.id.clone(),
+            drive_id: file.drive_id,
+            name: file.name.clone(),
+            parent_id: file.parent_id.clone(),
+            size: file.size,
+            upload_time: file.upload_time,
+            uploader_id: file.uploader_id,
+            revision: next_revision,
+            encrypted: file.encrypted,
+            plaintext_size: file.plaintext_size,
+            content: file.content.clone(),
+            content_hash: file.content_hash.clone(),
+            deleted_at: op.deleted_at,
+            purge_after: op.purge_after,
+        })
+        p.advance_active_revision(op.channel_id, op.obj.clone(), file.revision, next_revision)
+        p.set_live_dirent(op.channel_id, op.obj.clone(), false, file.parent_id.clone(), file.name.clone(), next_revision, true)
+        ApplyOk { object_id: op.obj.clone(), revision: next_revision }
+    }
+}
+
+priv fn Projector.apply_restore_tree(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let _ = validate_writable_op(op)?
+    if op.expected_revision <= 0 {
+        fail reject("invalid_input", "restore requires an expected revision")
+    }
+    let .Some(entry) = p.trash_at(op.channel_id, op.obj.clone()) else {
+        fail reject("not_found", "restore target is not in the trash")
+    }
+    let is_folder = if is_folder_id(op.obj) {
+        true
+    } else if is_file_id(op.obj) {
+        false
+    } else {
+        fail reject("invalid_input", "restore object must be a file or folder id")
+    }
+    if entry.is_folder != is_folder {
+        fail reject("invalid_input", "trash entry kind does not match the object")
+    }
+    let .Some(root_dirent) = p.dirent_at(op.channel_id, op.obj.clone()) else {
+        fail reject("not_found", "restore root does not exist")
+    }
+    if !root_dirent.tombstoned || root_dirent.revision != op.expected_revision {
+        fail reject("revision_conflict", "restore revision changed")
+    }
+    let name_key = p.validate_parent_and_name(op.channel_id, op.parent.clone(), op.name.clone())?
+    if is_folder && op.parent != "" && p.is_descendant(op.channel_id, op.obj.clone(), op.parent.clone()) {
+        fail reject("cycle", "restore would create a cycle")
+    }
+    if p.find_child_by_name(op.channel_id, op.parent.clone(), name_key.clone()) is .Some(_) {
+        fail reject("conflict", "sibling name conflict")
+    }
+    if is_folder {
+        let ids = p.restorable_subtree(op.channel_id, op.obj.clone())
+        // Validate sibling names before mutating anything.
+        for file_id in ids.file_ids {
+            if p.dirent_at(op.channel_id, file_id.clone()) is .Some(dirent) {
+                let child_key = canonical_name_key(dirent.name) catch { _ => "" }
+                if !child_key.is_empty() && p.find_child_by_name(op.channel_id, dirent.parent_id.clone(), child_key) is .Some(_) {
+                    fail reject("conflict", "restored sibling name conflict")
+                }
+            }
+        }
+        for folder_id in ids.folder_ids {
+            if p.dirent_at(op.channel_id, folder_id.clone()) is .Some(dirent) {
+                let child_key = canonical_name_key(dirent.name) catch { _ => "" }
+                if !child_key.is_empty() && p.find_child_by_name(op.channel_id, dirent.parent_id.clone(), child_key) is .Some(_) {
+                    fail reject("conflict", "restored sibling name conflict")
+                }
+            }
+        }
+        for file_id in ids.file_ids {
+            if p.file_at(op.channel_id, file_id.clone()) is .Some(file) {
+                let next_revision = file.revision + 1
+                p.insert_file(tdrive.core.FileEntry {
+                    id: file.id.clone(),
+                    drive_id: file.drive_id,
+                    name: file.name.clone(),
+                    parent_id: file.parent_id.clone(),
+                    size: file.size,
+                    upload_time: file.upload_time,
+                    uploader_id: file.uploader_id,
+                    revision: next_revision,
+                    encrypted: file.encrypted,
+                    plaintext_size: file.plaintext_size,
+                    content: file.content.clone(),
+                    content_hash: file.content_hash.clone(),
+                    deleted_at: 0,
+                    purge_after: 0,
+                })
+                p.advance_active_revision(op.channel_id, file_id.clone(), file.revision, next_revision)
+                p.set_live_dirent(op.channel_id, file_id, false, file.parent_id.clone(), file.name.clone(), next_revision, false)
+            }
+        }
+        for folder_id in ids.folder_ids {
+            if p.folder_at(op.channel_id, folder_id.clone()) is .Some(folder) {
+                let next_revision = folder.revision + 1
+                p.insert_folder(tdrive.core.Folder {
+                    id: folder.id.clone(),
+                    drive_id: folder.drive_id,
+                    name: folder.name.clone(),
+                    parent_id: folder.parent_id.clone(),
+                    revision: next_revision,
+                    tombstoned: false,
+                    deleted_at: 0,
+                    purge_after: 0,
+                })
+                p.set_live_dirent(op.channel_id, folder_id, true, folder.parent_id.clone(), folder.name.clone(), next_revision, false)
+            }
+        }
+        let next_revision = root_dirent.revision + 1
+        if p.folder_at(op.channel_id, op.obj.clone()) is .Some(folder) {
+            p.insert_folder(tdrive.core.Folder {
+                id: folder.id.clone(),
+                drive_id: folder.drive_id,
+                name: op.name.clone(),
+                parent_id: op.parent.clone(),
+                revision: next_revision,
+                tombstoned: false,
+                deleted_at: 0,
+                purge_after: 0,
+            })
+        }
+        p.set_live_dirent(op.channel_id, op.obj.clone(), true, op.parent.clone(), op.name.clone(), next_revision, false)
+        let _ = p.trash.remove(object_key(op.channel_id, op.obj.clone()))
+        return ApplyOk { object_id: op.obj.clone(), revision: next_revision }
+    }
+    let .Some(file) = p.file_at(op.channel_id, op.obj.clone()) else {
+        fail reject("not_found", "restore file does not exist")
+    }
+    let next_revision = root_dirent.revision + 1
+    p.insert_file(tdrive.core.FileEntry {
+        id: file.id.clone(),
+        drive_id: file.drive_id,
+        name: op.name.clone(),
+        parent_id: op.parent.clone(),
+        size: file.size,
+        upload_time: file.upload_time,
+        uploader_id: file.uploader_id,
+        revision: next_revision,
+        encrypted: file.encrypted,
+        plaintext_size: file.plaintext_size,
+        content: file.content.clone(),
+        content_hash: file.content_hash.clone(),
+        deleted_at: 0,
+        purge_after: 0,
+    })
+    p.advance_active_revision(op.channel_id, op.obj.clone(), root_dirent.revision, next_revision)
+    p.set_live_dirent(op.channel_id, op.obj.clone(), false, op.parent.clone(), op.name.clone(), next_revision, false)
+    let _ = p.trash.remove(object_key(op.channel_id, op.obj.clone()))
+    ApplyOk { object_id: op.obj.clone(), revision: next_revision }
+}
+
+priv fn Projector.apply_hard_delete_tree(mut p: Projector, op: tdrive.core.Operation) -> ApplyOk fails { Rejection } {
+    let _ = validate_writable_op(op)?
+    if op.expected_revision <= 0 {
+        fail reject("invalid_input", "hard delete requires an expected revision")
+    }
+    let is_folder = if is_folder_id(op.obj) {
+        true
+    } else if is_file_id(op.obj) {
+        false
+    } else {
+        fail reject("invalid_input", "hard delete object must be a file or folder id")
+    }
+    let .Some(root_dirent) = p.dirent_at(op.channel_id, op.obj.clone()) else {
+        fail reject("not_found", "hard delete target does not exist")
+    }
+    if root_dirent.revision != op.expected_revision {
+        fail reject("revision_conflict", "object revision changed")
+    }
+    if root_dirent.tombstoned && p.trash_at(op.channel_id, op.obj.clone()) is .None {
+        fail reject("not_found", "hard delete target is already purged")
+    }
+    let deleted_at = if op.deleted_at > 0 { op.deleted_at } else { op.timestamp }
+    let file_ids: Vec<str> = if is_folder {
+        p.full_subtree(op.channel_id, op.obj.clone()).file_ids
+    } else {
+        [op.obj.clone()]
+    }
+    let folder_ids: Vec<str> = if is_folder {
+        p.full_subtree(op.channel_id, op.obj.clone()).folder_ids
+    } else {
+        []
+    }
+    for file_id in file_ids {
+        let mut_upload_ids: Vec<str> = []
+        // Capture multipart upload ids before removing history.
+        if p.file_at(op.channel_id, file_id.clone()) is .Some(file) {
+            match file.content {
+                .Multipart { upload_uuid, .. } => {
+                    if !upload_uuid.is_empty() {
+                        mut_upload_ids.push(upload_uuid.clone())
+                    }
+                }
+                _ => {}
+            }
+        }
+        for revision in p.revisions_for(op.channel_id, file_id.clone()) {
+            if !revision.upload_uuid.is_empty() {
+                mut_upload_ids.push(revision.upload_uuid.clone())
+            }
+        }
+        for upload_uuid in mut_upload_ids {
+            let _ = p.parts.remove(parts_key(op.channel_id, upload_uuid))
+        }
+        let _ = p.revisions.remove(object_key(op.channel_id, file_id.clone()))
+        p.remove_live_name(op.channel_id, root_dirent.parent_id.clone(), file_id.clone())
+        let _ = p.files.remove(object_key(op.channel_id, file_id.clone()))
+        let _ = p.dirents.remove(object_key(op.channel_id, file_id.clone()))
+        let _ = p.trash.remove(object_key(op.channel_id, file_id.clone()))
+        p.tombstones.insert(object_key(op.channel_id, file_id.clone()), tdrive.core.Tombstone {
+            drive_id: op.channel_id,
+            object_id: file_id.clone(),
+            deleted_at: deleted_at,
+            purge_after: op.purge_after,
+            message_id: op.msg_id,
+        })
+    }
+    for folder_id in folder_ids {
+        let _ = p.folders.remove(object_key(op.channel_id, folder_id.clone()))
+        p.remove_live_name(op.channel_id, root_dirent.parent_id.clone(), folder_id.clone())
+        let _ = p.dirents.remove(object_key(op.channel_id, folder_id.clone()))
+        let _ = p.trash.remove(object_key(op.channel_id, folder_id.clone()))
+        p.tombstones.insert(object_key(op.channel_id, folder_id.clone()), tdrive.core.Tombstone {
+            drive_id: op.channel_id,
+            object_id: folder_id.clone(),
+            deleted_at: deleted_at,
+            purge_after: op.purge_after,
+            message_id: op.msg_id,
+        })
+    }
+    ApplyOk { object_id: op.obj.clone(), revision: op.expected_revision + 1 }
+}
+
+/// Rebuilds the derived namespace from an ordered replay log. Derived tables
+/// are cleared and re-applied in message order. Replay history and tamper
+/// evidence survive the reset: a first-seen raw hash is never rewritten, and a
+/// differing replay hash is still recorded as tamper while the original
+/// observation remains canonical. Operations without a stored payload are
+/// counted as skipped rather than invented.
+pub fn Projector.rebuild(mut p: Projector, entries: Vec<tdrive.core.ReplayEntry>) -> RebuildSummary {
+    let ordered = entries.clone()
+    ordered.sort_by { a, b =>
+        let channel_order = a.channel_id.cmp(b.channel_id)
+        match channel_order {
+            .Equal => a.msg_id.cmp(b.msg_id),
+            _ => channel_order,
+        }
+    }
+    for i in 0..ordered.len() {
+        let entry = ordered[i]
+        if entry.msg_id <= 0 {
+            continue
+        }
+        let mkey = message_key(entry.channel_id, entry.msg_id)
+        if p.replay.get_view(mkey) is .Some(record) {
+            if record.raw_hash != entry.raw_hash {
+                p.record_tamper(entry.channel_id, entry.msg_id, entry.raw_hash.clone())
+            }
+        } else {
+            p.replay.insert(mkey, ReplayRecord {
+                channel_id: entry.channel_id,
+                msg_id: entry.msg_id,
+                raw_hash: entry.raw_hash.clone(),
+                op_id: entry.op_id.clone(),
+                op_type: entry.op_type.clone(),
+                actor_id: entry.actor_id,
+                timestamp: entry.timestamp,
+                outcome: tdrive.core.OpOutcome {},
+            })
+        }
+    }
+    // Derived namespace tables are rebuilt; replay, tamper and op_log are the
+    // durable evidence that must survive.
+    p.folders = Map.new()
+    p.files = Map.new()
+    p.dirents = Map.new()
+    p.names = Map.new()
+    p.parts = Map.new()
+    p.revisions = Map.new()
+    p.trash = Map.new()
+    p.tombstones = Map.new()
+    p.enc_configs = Map.new()
+    p.op_outcomes = Map.new()
+    p.msg_outcomes = Map.new()
+    let summary = RebuildSummary {}
+    for i in 0..ordered.len() {
+        let entry = ordered[i]
+        if entry.msg_id <= 0 {
+            summary.skipped += 1
+            continue
+        }
+        let mkey = message_key(entry.channel_id, entry.msg_id)
+        let .Some(op) = p.op_log.get_view(mkey) else {
+            summary.skipped += 1
+            continue
+        }
+        if !op.op_id.is_empty() {
+            let okey = op_key(entry.channel_id, op.op_id.clone())
+            if p.op_outcomes.get_view(okey) is .Some(prior) {
+                let outcome = prior.to_owned()
+                p.msg_outcomes.insert(mkey.clone(), outcome.clone())
+                p.replay.insert(mkey, ReplayRecord {
+                    channel_id: entry.channel_id,
+                    msg_id: entry.msg_id,
+                    raw_hash: entry.raw_hash.clone(),
+                    op_id: op.op_id.clone(),
+                    op_type: op.op_type.wire(),
+                    actor_id: op.actor_id,
+                    timestamp: op.timestamp,
+                    outcome: outcome.clone(),
+                })
+                summary.skipped += 1
+                continue
+            }
+        }
+        let outcome = p.apply_once(op.to_owned())
+        if outcome.accepted {
+            summary.applied += 1
+        } else {
+            summary.rejected += 1
+        }
+    }
+    summary
+}
+
+

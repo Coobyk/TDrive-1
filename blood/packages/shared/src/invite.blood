@@ -1,0 +1,377 @@
+//! Invite-link parsing, join decisions and pending-join state transitions.
+
+namespace tdrive.shared
+
+@derive(Copy, Eq)
+pub enum InviteError {
+    Empty
+    NoHash
+    InvalidCharacter
+    Private
+    Expired
+    Rejected
+    InvalidRequest
+    InvalidTransition
+}
+
+pub fn InviteError.code(e: InviteError) -> str {
+    match e {
+        .Empty => "invite_empty"
+        .NoHash => "invite_no_hash"
+        .InvalidCharacter => "invite_invalid_character"
+        .Private => "invite_private"
+        .Expired => "invite_expired"
+        .Rejected => "invite_rejected"
+        .InvalidRequest => "join_request_invalid"
+        .InvalidTransition => "join_transition_invalid",
+    }
+}
+
+pub fn InviteError.message(e: InviteError) -> str {
+    match e {
+        .Empty => "invite link is empty"
+        .NoHash => "invite link has no hash"
+        .InvalidCharacter => "invite hash contains an invalid character"
+        .Private => "this invite is private"
+        .Expired => "this invite has expired"
+        .Rejected => "the join request was denied"
+        .InvalidRequest => "join request is invalid"
+        .InvalidTransition => "pending join cannot change to that status",
+    }
+}
+
+priv fn cut_prefix(value: str, prefix: str) -> str {
+    if value.starts_with(prefix) {
+        let n = prefix.len()
+        return value[n..value.len()].clone()
+    }
+    value.clone()
+}
+
+priv fn cut_query(value: str) -> str {
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return value[0..i].clone()
+        }
+        i += 1
+    }
+    value.clone()
+}
+
+priv fn valid_hash(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let upper = b >= 'A' && b <= 'Z'
+        let lower = b >= 'a' && b <= 'z'
+        if !digit && !upper && !lower && b != '_' && b != '-' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Extracts the hash from `t.me/+hash`, `telegram.me/joinchat/hash`, the same
+/// links with a scheme, or a bare hash. Query, fragment and trailing path are
+/// discarded before the hash alphabet is checked.
+pub fn parse_invite_hash(link: str) -> Result<str, InviteError> {
+    let value = link.trim()
+    if value.is_empty() {
+        return .Err(.Empty)
+    }
+    let value = cut_prefix(value, "https://")
+    let value = cut_prefix(value, "http://")
+    let value = cut_prefix(value, "t.me/")
+    let value = cut_prefix(value, "telegram.me/")
+    let value = cut_prefix(value, "telegram.dog/")
+    let value = if value.starts_with("joinchat/") {
+        cut_prefix(value, "joinchat/")
+    } else if value.starts_with("+") {
+        cut_prefix(value, "+")
+    } else {
+        value
+    }
+    let hash = cut_query(value)
+    if hash.is_empty() {
+        return .Err(.NoHash)
+    }
+    if !valid_hash(hash) {
+        return .Err(.InvalidCharacter)
+    }
+    .Ok(hash)
+}
+
+@derive(Copy, Eq)
+pub enum InviteAccess {
+    Joined
+    Open
+    ApprovalRequired
+    Private
+    Expired
+}
+
+/// Result of `messages.checkChatInvite` plus the resolved peer when the user is
+/// already a member.
+pub struct InviteCheck {
+    pub access: InviteAccess = .Open
+    pub channel_id: i64 = 0
+    pub access_hash: i64 = 0
+    pub title: str = ""
+}
+
+pub enum JoinAction {
+    AlreadyJoined { channel_id: i64, access_hash: i64, title: str }
+    JoinNow { title: str }
+    RequestApproval { title: str }
+    Rejected(InviteError)
+}
+
+pub fn join_action(info: InviteCheck) -> JoinAction {
+    match info.access {
+        .Joined => {
+            if info.channel_id <= 0 {
+                return .Rejected(.InvalidRequest)
+            }
+            .AlreadyJoined {
+                channel_id: info.channel_id,
+                access_hash: info.access_hash,
+                title: info.title.clone(),
+            }
+        }
+        .Open => .JoinNow { title: info.title.clone() },
+        .ApprovalRequired => .RequestApproval { title: info.title.clone() },
+        .Private => .Rejected(.Private),
+        .Expired => .Rejected(.Expired),
+    }
+}
+
+/// Maps a failed invite check to a stable error. Telegram reports private and
+/// expired invites with distinct RPC text; matching is case-insensitive.
+pub fn classify_invite_error(text: str) -> InviteError {
+    let lower = lower_ascii(text)
+    if lower.contains("expired") {
+        return .Expired
+    }
+    if lower.contains("private") {
+        return .Private
+    }
+    if lower.contains("request_sent") || lower.contains("invite_request_sent") {
+        return .Rejected
+    }
+    .NoHash
+}
+
+priv fn lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b - 'A' + 'a')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn new_pending_join(
+    invite_hash: str,
+    invite_link: str,
+    title: str,
+    now: i64,
+) -> tdrive.core.PendingJoin {
+    tdrive.core.PendingJoin {
+        invite_hash: invite_hash.clone(),
+        invite_link: invite_link.clone(),
+        title: title.clone(),
+        requested_at: now,
+        last_checked_at: now,
+        status: .Pending,
+        last_error: "",
+    }
+}
+
+pub fn pending_join_terminal(j: tdrive.core.PendingJoin) -> bool {
+    match j.status {
+        .Pending => false,
+        .Approved | .Denied | .Expired => true,
+    }
+}
+
+pub fn pending_join_approved(j: tdrive.core.PendingJoin) -> bool {
+    j.status is .Approved
+}
+
+fn with_status(
+    j: tdrive.core.PendingJoin,
+    now: i64,
+    status: tdrive.core.JoinStatus,
+    last_error: str,
+) -> tdrive.core.PendingJoin {
+    tdrive.core.PendingJoin {
+        invite_hash: j.invite_hash.clone(),
+        invite_link: j.invite_link.clone(),
+        title: j.title.clone(),
+        requested_at: j.requested_at,
+        last_checked_at: now,
+        status: status,
+        last_error: last_error.clone(),
+    }
+}
+
+/// Outcome of checking a pending join again. A transport error intentionally
+/// leaves the row `Pending`: a network blip never looks like a rejection.
+pub enum CheckOutcome {
+    StillPending
+    Approved
+    Denied
+    Expired
+    TransportError { message: str }
+}
+
+pub fn record_pending_check(
+    j: tdrive.core.PendingJoin,
+    now: i64,
+    outcome: CheckOutcome,
+) -> Result<tdrive.core.PendingJoin, InviteError> {
+    if pending_join_terminal(j) {
+        return .Err(.InvalidTransition)
+    }
+    match outcome {
+        .StillPending => .Ok(with_status(j, now, .Pending, "")),
+        .Approved => .Ok(with_status(j, now, .Approved, "")),
+        .Denied => .Ok(with_status(j, now, .Denied, "join request denied")),
+        .Expired => .Ok(with_status(j, now, .Expired, "invite expired")),
+        .TransportError { message } => .Ok(with_status(j, now, .Pending, message.clone())),
+    }
+}
+
+pub fn approve_pending_join(
+    j: tdrive.core.PendingJoin,
+    now: i64,
+) -> Result<tdrive.core.PendingJoin, InviteError> {
+    record_pending_check(j, now, .Approved)
+}
+
+pub fn deny_pending_join(
+    j: tdrive.core.PendingJoin,
+    now: i64,
+) -> Result<tdrive.core.PendingJoin, InviteError> {
+    record_pending_check(j, now, .Denied)
+}
+
+pub fn expire_pending_join(
+    j: tdrive.core.PendingJoin,
+    now: i64,
+) -> Result<tdrive.core.PendingJoin, InviteError> {
+    record_pending_check(j, now, .Expired)
+}
+
+pub fn recheck_pending_join(
+    j: tdrive.core.PendingJoin,
+    now: i64,
+    check: InviteCheck,
+) -> Result<tdrive.core.PendingJoin, InviteError> {
+    let outcome: CheckOutcome = match check.access {
+        .Joined | .Open => CheckOutcome.Approved,
+        .ApprovalRequired => CheckOutcome.StillPending,
+        .Private => CheckOutcome.Denied,
+        .Expired => CheckOutcome.Expired,
+    }
+    record_pending_check(j, now, outcome)
+}
+
+@derive(Copy, Eq)
+pub enum JoinReview {
+    Approved
+    Denied
+}
+
+/// Moderator decision for an incoming `JoinRequest`.
+pub fn review_join_request(
+    request: tdrive.core.JoinRequest,
+    approve: bool,
+) -> Result<JoinReview, InviteError> {
+    if request.user_id <= 0 {
+        return .Err(.InvalidRequest)
+    }
+    if approve {
+        return .Ok(.Approved)
+    }
+    .Ok(.Denied)
+}
+
+test "invite links parse across Telegram hosts and forms" {
+    assert parse_invite_hash("t.me/+abc123")? == "abc123"
+    assert parse_invite_hash("https://t.me/+abc123")? == "abc123"
+    assert parse_invite_hash("telegram.me/joinchat/abc123")? == "abc123"
+    assert parse_invite_hash("https://telegram.dog/joinchat/AbC_12-3/?x=1")? == "AbC_12-3"
+    assert parse_invite_hash("abc123")? == "abc123"
+    assert parse_invite_hash("  t.me/+abc123  ")? == "abc123"
+}
+
+test "invite parsing rejects empty, missing and invalid hashes" {
+    assert parse_invite_hash("") is .Err(.Empty)
+    assert parse_invite_hash("   ") is .Err(.Empty)
+    assert parse_invite_hash("t.me/") is .Err(.NoHash)
+    assert parse_invite_hash("t.me/+bad hash") is .Err(.InvalidCharacter)
+    assert InviteError.Expired.code() == "invite_expired"
+    assert InviteError.Private.message() == "this invite is private"
+}
+
+test "join action maps invite access and surfaces private and expired" {
+    let open = InviteCheck { access: .Open, title: "Drive" }
+    assert join_action(open) is .JoinNow { .. }
+    let approval = InviteCheck { access: .ApprovalRequired, title: "Drive" }
+    assert join_action(approval) is .RequestApproval { .. }
+    let joined = InviteCheck { access: .Joined, channel_id: 42, access_hash: 9, title: "Drive" }
+    assert join_action(joined) is .AlreadyJoined { channel_id: 42, .. }
+    let missing = InviteCheck { access: .Joined, channel_id: 0 }
+    assert join_action(missing) is .Rejected(.InvalidRequest)
+    assert join_action(InviteCheck { access: .Private }) is .Rejected(.Private)
+    assert join_action(InviteCheck { access: .Expired }) is .Rejected(.Expired)
+}
+
+test "pending join transitions cover approve, deny, expire and transport error" {
+    let pending = new_pending_join("abc", "https://t.me/+abc", "Drive", 100)
+    assert !pending_join_terminal(pending)
+    assert pending.status is .Pending
+
+    let blip = record_pending_check(pending, 120, .TransportError { message: "timeout" })?
+    assert blip.status is .Pending
+    assert blip.last_checked_at == 120
+    assert blip.last_error == "timeout"
+
+    let approved = recheck_pending_join(blip, 140, InviteCheck { access: .Joined, channel_id: 9, access_hash: 1 })? 
+    assert approved.status is .Approved
+    assert pending_join_terminal(approved)
+    assert approve_pending_join(approved, 141) is .Err(.InvalidTransition)
+
+    let denied = deny_pending_join(pending, 130)?
+    assert denied.status is .Denied
+    let expired = expire_pending_join(pending, 150)?
+    assert expired.status is .Expired
+    let still = recheck_pending_join(pending, 135, InviteCheck { access: .ApprovalRequired })? 
+    assert still.status is .Pending
+    let rejected = recheck_pending_join(pending, 136, InviteCheck { access: .Private })? 
+    assert rejected.status is .Denied
+    assert classify_invite_error("INVITE_HASH_EXPIRED") is .Expired
+    assert classify_invite_error("CHANNEL_PRIVATE") is .Private
+}
+
+test "join request review requires a real user" {
+    let request = tdrive.core.JoinRequest { user_id: 77, display_name: "Ada" }
+    assert review_join_request(request, true) is .Ok(.Approved)
+    assert review_join_request(request, false) is .Ok(.Denied)
+    let invalid = tdrive.core.JoinRequest { user_id: 0 }
+    assert review_join_request(invalid, true) is .Err(.InvalidRequest)
+}

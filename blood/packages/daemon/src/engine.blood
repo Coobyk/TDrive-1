@@ -1,0 +1,654 @@
+//! Single-owner daemon engine host.
+//!
+//! `EngineHost` owns the startup and shutdown dependency order, the injected
+//! owner lock, connection tracking with cancel-on-disconnect, event fan-out and
+//! the default account/drive scope. Startup order is fixed:
+//!
+//! 1. paths (already resolved by the caller)
+//! 2. logging
+//! 3. updater (manifest check)
+//! 4. engine (DB/schema; a fatal error prevents construction, an offline
+//!    Telegram failure only records a warning)
+//! 5. backup
+//! 6. single-owner lock
+//! 7. mount
+//! 8. sweep of interrupted scratch work
+//! 9. update cleanup (only after mount initialization succeeded)
+//!
+//! Shutdown reverses the dependencies: mount stop, backup stop, engine close,
+//! lock release, logging close. In-flight requests are cancelled when a
+//! connection disconnects or the host stops.
+
+namespace tdrive.daemon
+
+@derive(Copy, Eq)
+pub enum HostPhase {
+    Idle
+    Running
+    Stopping
+    Stopped
+    Failed
+}
+
+pub struct LockOwner {
+    pub role: str = ""
+    pub pid: i64 = 0
+    pub started_at: i64 = 0
+}
+
+pub enum LockError {
+    AlreadyRunning(LockOwner)
+    Io(str)
+}
+
+pub fn LockError.code(e: LockError) -> str {
+    match e {
+        .AlreadyRunning(_) => CODE_OWNER_LOCKED.clone()
+        .Io(_) => "lock_io_error"
+    }
+}
+
+pub trait OwnerLock {
+    fn acquire(mut x: r#Self, role: str, pid: i64, now: i64) -> () fails { LockError }
+    fn release(mut x: r#Self)
+    fn owner(x: r#Self) -> Option<LockOwner>
+    fn held(x: r#Self) -> bool
+}
+
+pub struct MemoryLock {
+    pub owner: Option<LockOwner> = .None
+    pub fail_io: bool = false
+    pub acquire_calls: u64 = 0
+    pub release_calls: u64 = 0
+}
+
+pub fn MemoryLock.new() -> MemoryLock {
+    MemoryLock {}
+}
+
+impl OwnerLock for MemoryLock {
+    fn acquire(mut lock: MemoryLock, role: str, pid: i64, now: i64) -> () fails { LockError } {
+        lock.acquire_calls += 1
+        if lock.fail_io {
+            fail LockError.Io("injected lock failure")
+        }
+        if lock.owner is .Some(existing) {
+            let owner = LockOwner {
+                role: existing.role.clone(),
+                pid: existing.pid,
+                started_at: existing.started_at,
+            }
+            fail LockError.AlreadyRunning(owner)
+        }
+        lock.owner = .Some(LockOwner { role: role.clone(), pid: pid, started_at: now })
+    }
+
+    fn release(mut lock: MemoryLock) {
+        lock.release_calls += 1
+        lock.owner = .None
+    }
+
+    fn owner(lock: MemoryLock) -> Option<LockOwner> {
+        if lock.owner is .Some(existing) {
+            return .Some(LockOwner {
+                role: existing.role.clone(),
+                pid: existing.pid,
+                started_at: existing.started_at,
+            })
+        }
+        .None
+    }
+
+    fn held(lock: MemoryLock) -> bool {
+        lock.owner.is_some()
+    }
+}
+
+pub enum EngineError {
+    Offline(str)
+    Fatal { code: str, message: str }
+}
+
+pub trait EngineLifecycle {
+    fn open_engine(mut x: r#Self, data_dir: str) -> () fails { EngineError }
+    fn close_engine(mut x: r#Self)
+    fn open_backup(mut x: r#Self) -> () fails { EngineError }
+    fn close_backup(mut x: r#Self)
+    fn mount_start(mut x: r#Self, mount_point: str) -> MountInfo fails { EngineError }
+    fn mount_stop(mut x: r#Self)
+    fn sweep(mut x: r#Self) -> u64
+    fn cleanup_update(mut x: r#Self) -> bool
+    fn telegram_online(x: r#Self) -> bool
+}
+
+pub struct HostConfig {
+    pub role: str = "daemon"
+    pub pid: i64 = 0
+    pub now: i64 = 0
+    pub data_dir: str = ""
+    pub cache_dir: str = ""
+    pub log_file: str = ""
+    pub mount_point: str = ""
+    pub current_version: str = "dev"
+    pub manifest: Option<UpdateManifest> = .None
+}
+
+pub struct InFlightScope {
+    pub request_id: str = ""
+    pub connection_id: u64 = 0
+    pub account_id: i64 = 0
+    pub drive_id: i64 = 0
+}
+
+pub struct ConnectionTracker {
+    pub connections: Vec<u64> = []
+    pub requests: Vec<InFlightScope> = []
+    pub cancelled: Vec<str> = []
+}
+
+pub fn ConnectionTracker.new() -> ConnectionTracker {
+    ConnectionTracker {}
+}
+
+pub fn ConnectionTracker.connect(mut t: ConnectionTracker, connection_id: u64) {
+    if !t.connections.contains(connection_id) {
+        t.connections.push(connection_id)
+    }
+}
+
+pub fn ConnectionTracker.is_connected(x: ConnectionTracker, connection_id: u64) -> bool {
+    x.connections.contains(connection_id)
+}
+
+pub fn ConnectionTracker.begin(
+    mut t: ConnectionTracker,
+    connection_id: u64,
+    request_id: str,
+    scope: Scope,
+) -> bool {
+    if request_id.is_empty() || !t.connections.contains(connection_id) {
+        return false
+    }
+    if t.cancelled.contains(request_id) || ConnectionTracker.find(t, request_id).is_some() {
+        return false
+    }
+    t.requests.push(InFlightScope {
+        request_id: request_id.clone(),
+        connection_id: connection_id,
+        account_id: scope.account_id,
+        drive_id: scope.drive_id,
+    })
+    true
+}
+
+priv fn copy_scope(request: InFlightScope) -> InFlightScope {
+    InFlightScope {
+        request_id: request.request_id.clone(),
+        connection_id: request.connection_id,
+        account_id: request.account_id,
+        drive_id: request.drive_id,
+    }
+}
+
+pub fn ConnectionTracker.finish(
+    mut t: ConnectionTracker,
+    request_id: str,
+) -> Option<InFlightScope> {
+    let kept: Vec<InFlightScope> = []
+    let found: Option<InFlightScope> = .None
+    let i: u64 = 0
+    while i < t.requests.len() {
+        if t.requests[i].request_id == request_id {
+            found = .Some(copy_scope(t.requests[i]))
+        } else {
+            kept.push(copy_scope(t.requests[i]))
+        }
+        i += 1
+    }
+    t.requests = kept
+    found
+}
+
+pub fn ConnectionTracker.cancel(mut t: ConnectionTracker, request_id: str) -> bool {
+    let kept: Vec<InFlightScope> = []
+    let found = false
+    let i: u64 = 0
+    while i < t.requests.len() {
+        if t.requests[i].request_id == request_id {
+            found = true
+        } else {
+            kept.push(copy_scope(t.requests[i]))
+        }
+        i += 1
+    }
+    if !found {
+        return false
+    }
+    t.requests = kept
+    if !t.cancelled.contains(request_id) {
+        t.cancelled.push(request_id.clone())
+    }
+    true
+}
+
+pub fn ConnectionTracker.disconnect(mut t: ConnectionTracker, connection_id: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    let kept_requests: Vec<InFlightScope> = []
+    let i: u64 = 0
+    while i < t.requests.len() {
+        if t.requests[i].connection_id == connection_id {
+            let request_id = t.requests[i].request_id.clone()
+            ids.push(request_id.clone())
+            if !t.cancelled.contains(request_id) {
+                t.cancelled.push(request_id)
+            }
+        } else {
+            kept_requests.push(copy_scope(t.requests[i]))
+        }
+        i += 1
+    }
+    t.requests = kept_requests
+    let kept_connections: Vec<u64> = []
+    let j: u64 = 0
+    while j < t.connections.len() {
+        let id = t.connections[j]
+        if id != connection_id {
+            kept_connections.push(id)
+        }
+        j += 1
+    }
+    t.connections = kept_connections
+    ids
+}
+
+pub fn ConnectionTracker.is_cancelled(x: ConnectionTracker, request_id: str) -> bool {
+    x.cancelled.contains(request_id)
+}
+
+pub fn ConnectionTracker.find(x: ConnectionTracker, request_id: str) -> Option<InFlightScope> {
+    for request in x.requests {
+        if request.request_id == request_id {
+            return .Some(copy_scope(request))
+        }
+    }
+    .None
+}
+
+pub struct EventSubscription {
+    pub connection_id: u64 = 0
+    pub queue: Vec<WireFrame> = []
+    pub dropped: u64 = 0
+}
+
+pub struct EventHub {
+    pub subscriptions: Vec<EventSubscription> = []
+    pub max_queue: u64 = 128
+}
+
+pub fn EventHub.new() -> EventHub {
+    EventHub {}
+}
+
+pub fn EventHub.with_capacity(max_queue: u64) -> EventHub {
+    EventHub { max_queue: max_queue }
+}
+
+pub fn EventHub.subscribe(mut hub: EventHub, connection_id: u64) {
+    if EventHub.find(hub, connection_id).is_some() {
+        return
+    }
+    hub.subscriptions.push(EventSubscription { connection_id: connection_id })
+}
+
+pub fn EventHub.unsubscribe(mut hub: EventHub, connection_id: u64) {
+    let kept: Vec<EventSubscription> = []
+    for subscription in hub.subscriptions {
+        if subscription.connection_id != connection_id {
+            kept.push(copy_subscription(subscription))
+        }
+    }
+    hub.subscriptions = kept
+}
+
+priv fn copy_subscription(subscription: EventSubscription) -> EventSubscription {
+    let queue: Vec<WireFrame> = []
+    for frame in subscription.queue {
+        queue.push(frame.clone())
+    }
+    EventSubscription {
+        connection_id: subscription.connection_id,
+        queue: queue,
+        dropped: subscription.dropped,
+    }
+}
+
+pub fn EventHub.emit(mut hub: EventHub, frame: WireFrame) -> u64 {
+    let delivered: u64 = 0
+    let i: u64 = 0
+    while i < hub.subscriptions.len() {
+        if hub.subscriptions[i].queue.len() >= hub.max_queue && hub.max_queue > 0 {
+            let removed: bool = try {
+                let _ = hub.subscriptions[i].queue.remove(0)?
+                true
+            } catch {
+                std.NotFound => false
+            }
+            let _ = removed
+            hub.subscriptions[i].dropped += 1
+        }
+        hub.subscriptions[i].queue.push(frame.clone())
+        delivered += 1
+        i += 1
+    }
+    delivered
+}
+
+pub fn EventHub.drain(mut hub: EventHub, connection_id: u64) -> Vec<WireFrame> {
+    let out: Vec<WireFrame> = []
+    let i: u64 = 0
+    while i < hub.subscriptions.len() {
+        if hub.subscriptions[i].connection_id == connection_id {
+            for frame in hub.subscriptions[i].queue {
+                out.push(frame.clone())
+            }
+            hub.subscriptions[i].queue.clear()
+            break
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn EventHub.find(x: EventHub, connection_id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < x.subscriptions.len() {
+        if x.subscriptions[i].connection_id == connection_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub struct EngineHost<E: EngineLifecycle + Backend, L: OwnerLock> {
+    pub engine: E,
+    pub lock: L,
+    pub phase: HostPhase = .Idle,
+    pub trace: Vec<str> = [],
+    pub warnings: Vec<str> = [],
+    pub log: Logger = Logger {},
+    pub events: EventHub = EventHub {},
+    pub connections: ConnectionTracker = ConnectionTracker {},
+    pub scope: Scope = Scope {},
+    pub mount: MountInfo = MountInfo {},
+    pub updater: Updater = Updater {},
+    pub last_error_code: str = "",
+    pub last_error_stage: str = "",
+    pub last_error: str = "",
+}
+
+pub fn EngineHost.new<E: EngineLifecycle + Backend, L: OwnerLock>(
+    move engine: E,
+    move lock: L,
+    move log: Logger,
+) -> EngineHost<E, L> {
+    EngineHost {
+        engine: engine,
+        lock: lock,
+        log: log,
+        events: EventHub.new(),
+        connections: ConnectionTracker.new(),
+        updater: Updater.new("dev"),
+    }
+}
+
+priv fn record_failure<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    stage: str,
+    code: str,
+    message: str,
+) {
+    host.phase = .Failed
+    host.last_error_stage = stage.clone()
+    host.last_error_code = code.clone()
+    host.last_error = message.clone()
+    Logger.error(mut host.log, "${stage}: ${message}")
+}
+
+pub fn EngineHost.start<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    config: HostConfig,
+) -> bool {
+    if config.data_dir.is_empty() {
+        record_failure(mut host, "paths", "config_dir_unavailable", "data directory is not resolved")
+        return false
+    }
+    host.trace.push("paths")
+    host.log = Logger.with_secrets([])
+    Logger.info(mut host.log, "daemon starting data_dir=${config.data_dir} cache_dir=${config.cache_dir} log=${config.log_file}")
+    host.trace.push("logging")
+
+    host.updater = Updater.new(config.current_version)
+    if config.manifest is .Some(manifest) {
+        let checked: bool = try {
+            let _ = Updater.check(mut host.updater, manifest)?
+            true
+        } catch {
+            _ => false
+        }
+        if !checked {
+            host.warnings.push("update_manifest_rejected")
+            Logger.warn(mut host.log, "update manifest rejected: ${host.updater.error}")
+        }
+    }
+    host.trace.push("updater")
+
+    host.engine.open_engine(config.data_dir.clone()) catch {
+        EngineError.Fatal { code, message } => {
+            record_failure(mut host, "engine", code, message)
+            return false
+        }
+        EngineError.Offline(message) => {
+            host.warnings.push("telegram_offline")
+            Logger.warn(mut host.log, "Telegram unavailable; starting offline: ${message}")
+        }
+    }
+    host.trace.push("engine")
+    if !host.engine.telegram_online() && !host.warnings.contains("telegram_offline") {
+        host.warnings.push("telegram_offline")
+        Logger.warn(mut host.log, "Telegram is offline; engine remains usable")
+    }
+
+    host.engine.open_backup() catch {
+        EngineError.Fatal { code, message } => {
+            host.engine.close_engine()
+            record_failure(mut host, "backup", code, message)
+            return false
+        }
+        EngineError.Offline(message) => {
+            host.warnings.push("backup_offline")
+            Logger.warn(mut host.log, "backup unavailable: ${message}")
+        }
+    }
+    host.trace.push("backup")
+
+    host.lock.acquire(config.role.clone(), config.pid, config.now) catch {
+        error => {
+            host.engine.close_backup()
+            host.engine.close_engine()
+            record_failure(mut host, "lock", LockError.code(error), "backend lock could not be acquired")
+            return false
+        }
+    }
+    host.trace.push("lock")
+
+    host.mount = host.engine.mount_start(config.mount_point.clone()) catch {
+        EngineError.Fatal { code, message } => {
+            host.lock.release()
+            host.engine.close_backup()
+            host.engine.close_engine()
+            record_failure(mut host, "mount", code, message)
+            return false
+        }
+        EngineError.Offline(message) => {
+            host.warnings.push("mount_offline")
+            Logger.warn(mut host.log, "mount start deferred: ${message}")
+            MountInfo {}
+        }
+    }
+    host.trace.push("mount")
+
+    let swept = host.engine.sweep()
+    Logger.info(mut host.log, "swept ${swept} interrupted scratch files")
+    host.trace.push("sweep")
+
+    let cleaned = host.engine.cleanup_update()
+    if cleaned {
+        host.updater.cleanup_done = true
+    }
+    host.trace.push("update_cleanup")
+
+    host.phase = .Running
+    Logger.info(mut host.log, "daemon ready")
+    true
+}
+
+pub fn EngineHost.shutdown<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+) -> Vec<str> {
+    let cancelled: Vec<str> = []
+    if !(host.phase is .Running) {
+        return cancelled
+    }
+    host.phase = .Stopping
+    let connections = host.connections.connections.clone()
+    for connection in connections {
+        let ids = ConnectionTracker.disconnect(mut host.connections, connection)
+        for id in ids {
+            cancelled.push(id.clone())
+        }
+        EventHub.unsubscribe(mut host.events, connection)
+    }
+    host.trace.push("connections_cancelled")
+
+    host.engine.mount_stop()
+    host.trace.push("mount_stop")
+    host.engine.close_backup()
+    host.trace.push("backup_stop")
+    host.engine.close_engine()
+    host.trace.push("engine_close")
+    host.lock.release()
+    host.trace.push("lock_release")
+    Logger.close(mut host.log)
+    host.trace.push("logging_close")
+    host.phase = .Stopped
+    cancelled
+}
+
+pub fn EngineHost.connect<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    connection_id: u64,
+) {
+    ConnectionTracker.connect(mut host.connections, connection_id)
+    EventHub.subscribe(mut host.events, connection_id)
+}
+
+pub fn EngineHost.disconnect<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    connection_id: u64,
+) -> Vec<str> {
+    let cancelled = ConnectionTracker.disconnect(mut host.connections, connection_id)
+    EventHub.unsubscribe(mut host.events, connection_id)
+    cancelled
+}
+
+pub fn EngineHost.set_active_drive<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    account_id: i64,
+    drive_id: i64,
+) {
+    host.scope = Scope { account_id: account_id, drive_id: drive_id }
+}
+
+pub fn EngineHost.fanout_event<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    name: str,
+    payload: str,
+) -> u64 {
+    EventHub.emit(mut host.events, WireFrame.event("", name, payload))
+}
+
+pub fn EngineHost.drain_events<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    connection_id: u64,
+) -> Vec<WireFrame> {
+    EventHub.drain(mut host.events, connection_id)
+}
+
+pub fn EngineHost.dispatch_request<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    connection_id: u64,
+    request_id: str,
+    command: str,
+    payload: str,
+) -> Vec<WireFrame> {
+    let out: Vec<WireFrame> = []
+    if !(host.phase is .Running) {
+        out.push(WireFrame.error(request_id, "engine_not_running", "daemon is not running"))
+        return out
+    }
+    let args = parse_args(payload) catch {
+        _ => {
+            out.push(WireFrame.error(request_id, CODE_INVALID_REQUEST, "command payload is not valid JSON"))
+            return out
+        }
+    }
+    let resolved = resolve_scope(host.engine, args, host.scope)
+    if !ConnectionTracker.begin(mut host.connections, connection_id, request_id, resolved) {
+        out.push(WireFrame.error(request_id, CODE_DUPLICATE_REQUEST, "request id is already in flight"))
+        return out
+    }
+    let result = dispatch(mut host.engine, command, payload, host.scope)
+    let _ = ConnectionTracker.finish(mut host.connections, request_id)
+    match result {
+        .Ok { payload } => out.push(WireFrame.response(request_id, payload)),
+        .Failed { code, message } => out.push(WireFrame.error(request_id, code, message)),
+    }
+    out
+}
+
+pub fn EngineHost.cancel_in_flight<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut host: EngineHost<E, L>,
+    request_id: str,
+) -> bool {
+    ConnectionTracker.cancel(mut host.connections, request_id)
+}
+
+pub fn EngineHost.status<E: EngineLifecycle + Backend, L: OwnerLock>(
+    mut x: EngineHost<E, L>,
+) -> StatusInfo {
+    let base = x.engine.status()
+    StatusInfo {
+        pid: base.pid,
+        phase: phase_wire(x.phase),
+        active_channel_id: base.active_channel_id,
+        account_id: x.scope.account_id,
+        current_path: base.current_path,
+        vault_available: base.vault_available,
+        vault_configured: base.vault_configured,
+        vault_unlocked: base.vault_unlocked,
+        vault_hint: base.vault_hint,
+        online: x.engine.telegram_online(),
+        mount_running: x.mount.running,
+    }
+}
+
+pub fn phase_wire(phase: HostPhase) -> str {
+    match phase {
+        .Idle => "idle"
+        .Running => "running"
+        .Stopping => "stopping"
+        .Stopped => "stopped"
+        .Failed => "failed"
+    }
+}

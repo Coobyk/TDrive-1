@@ -1,0 +1,438 @@
+//! Copy batch journal: destination receipts, job state and lost-response
+//! recovery. Receipts are scoped to the destination account and drive; a
+//! second submission of the same batch id is rejected.
+
+namespace tdrive.shared
+
+@derive(Copy, Eq)
+pub enum CopyJobStatus {
+    Pending
+    Saved
+    Failed
+    Canceled
+}
+
+pub fn CopyJobStatus.name(s: CopyJobStatus) -> str {
+    match s {
+        .Pending => "pending"
+        .Saved => "saved"
+        .Failed => "failed"
+        .Canceled => "canceled",
+    }
+}
+
+/// One copied body message. `random_id` is the stable Telegram send id used to
+/// find an accepted message whose response was lost.
+pub struct CopyPartReceipt {
+    pub source_msg_id: i64 = 0
+    pub document_id: i64 = 0
+    pub size: u64 = 0
+    pub random_id: i64 = 0
+    pub body_msg_id: i64 = 0
+}
+
+pub struct CopyJob {
+    pub id: str = ""
+    pub source: CopySelection = CopySelection {}
+    pub parent_id: str = "/"
+    pub name: str = ""
+    pub status: CopyJobStatus = .Pending
+    pub message: str = ""
+    pub file_id: str = ""
+    pub attempt: u32 = 0
+    pub candidate: str = ""
+    pub commit_id: i64 = 0
+    pub parts: Vec<CopyPartReceipt> = []
+}
+
+pub struct CopyBatch {
+    pub id: str = ""
+    pub account_id: i64 = 0
+    pub target_drive_id: i64 = 0
+    pub parent_id: str = "/"
+    pub created_at: i64 = 0
+    pub jobs: Vec<CopyJob> = []
+}
+
+/// Scoped receipt returned to the Activity view.
+pub struct CopyReceipt {
+    pub job_id: str = ""
+    pub batch_id: str = ""
+    pub account_id: i64 = 0
+    pub target_drive_id: i64 = 0
+    pub file_id: str = ""
+    pub name: str = ""
+    pub parent_id: str = "/"
+    pub status: CopyJobStatus = .Pending
+    pub message: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum CopyBatchError {
+    InvalidAccount
+    InvalidDestination
+    InvalidBatch
+    InvalidJob
+    AlreadyRecorded
+    NotFound
+    ScopeMismatch
+    InvalidState
+}
+
+pub fn CopyBatchError.code(e: CopyBatchError) -> str {
+    match e {
+        .InvalidAccount => "copy_batch_invalid_account"
+        .InvalidDestination => "copy_batch_invalid_destination"
+        .InvalidBatch => "copy_batch_invalid_batch"
+        .InvalidJob => "copy_batch_invalid_job"
+        .AlreadyRecorded => "copy_batch_already_recorded"
+        .NotFound => "copy_batch_not_found"
+        .ScopeMismatch => "copy_batch_scope_mismatch"
+        .InvalidState => "copy_batch_invalid_state",
+    }
+}
+
+pub struct CopyJournal {
+    pub batches: Vec<CopyBatch> = []
+}
+
+pub fn new_copy_batch(
+    id: str,
+    account_id: i64,
+    target_drive_id: i64,
+    parent_id: str,
+    now: i64,
+) -> Result<CopyBatch, CopyBatchError> {
+    if id.trim().is_empty() {
+        return .Err(.InvalidBatch)
+    }
+    if account_id <= 0 {
+        return .Err(.InvalidAccount)
+    }
+    if target_drive_id <= 0 {
+        return .Err(.InvalidDestination)
+    }
+    .Ok(CopyBatch {
+        id: id.trim().clone(),
+        account_id,
+        target_drive_id,
+        parent_id: tdrive.core.normalize_path(parent_id),
+        created_at: now,
+    })
+}
+
+pub fn new_copy_job(
+    id: str,
+    source: CopySelection,
+    parent_id: str,
+    name: str,
+) -> Result<CopyJob, CopyBatchError> {
+    if id.trim().is_empty() {
+        return .Err(.InvalidJob)
+    }
+    match validate_copy_selection(source) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(.InvalidJob),
+    }
+    let normalized_name = if name.trim().is_empty() {
+        "Telegram file".clone()
+    } else {
+        name.trim().clone()
+    }
+    .Ok(CopyJob {
+        id: id.trim().clone(),
+        source: source.clone(),
+        parent_id: tdrive.core.normalize_path(parent_id),
+        name: normalized_name,
+    })
+}
+
+pub fn record_batch(
+    mut journal: CopyJournal,
+    batch: CopyBatch,
+) -> Result<(), CopyBatchError> {
+    if batch.account_id <= 0 {
+        return .Err(.InvalidAccount)
+    }
+    if batch.target_drive_id <= 0 {
+        return .Err(.InvalidDestination)
+    }
+    if batch.id.trim().is_empty() {
+        return .Err(.InvalidBatch)
+    }
+    for existing in journal.batches {
+        if existing.id == batch.id
+            && existing.account_id == batch.account_id
+            && existing.target_drive_id == batch.target_drive_id {
+            return .Err(.AlreadyRecorded)
+        }
+    }
+    journal.batches.push(batch.clone())
+    .Ok(())
+}
+
+pub fn find_batch(
+    journal: CopyJournal,
+    account_id: i64,
+    target_drive_id: i64,
+    batch_id: str,
+) -> Result<CopyBatch, CopyBatchError> {
+    for batch in journal.batches {
+        if batch.id == batch_id && batch.account_id == account_id && batch.target_drive_id == target_drive_id {
+            return .Ok(batch.clone())
+        }
+    }
+    .Err(.NotFound)
+}
+
+pub fn batch_receipts(
+    batch: CopyBatch,
+    account_id: i64,
+    target_drive_id: i64,
+) -> Result<Vec<CopyReceipt>, CopyBatchError> {
+    if batch.account_id != account_id || batch.target_drive_id != target_drive_id {
+        return .Err(.ScopeMismatch)
+    }
+    let receipts: Vec<CopyReceipt> = []
+    for job in batch.jobs {
+        receipts.push(CopyReceipt {
+            job_id: job.id.clone(),
+            batch_id: batch.id.clone(),
+            account_id: batch.account_id,
+            target_drive_id: batch.target_drive_id,
+            file_id: job.file_id.clone(),
+            name: job.candidate.clone(),
+            parent_id: job.parent_id.clone(),
+            status: job.status,
+            message: job.message.clone(),
+        })
+    }
+    .Ok(receipts)
+}
+
+fn find_job_index(batch: CopyBatch, job_id: str) -> Result<u64, CopyBatchError> {
+    let index: u64 = 0
+    while index < batch.jobs.len() {
+        if batch.jobs[index].id == job_id {
+            return .Ok(index)
+        }
+        index += 1
+    }
+    .Err(.NotFound)
+}
+
+/// Records the destination message ID for one body attempt. A retried attempt
+/// that observed acceptance repairs the prior uncertain receipt.
+pub fn record_part_receipt(
+    mut batch: CopyBatch,
+    account_id: i64,
+    target_drive_id: i64,
+    job_id: str,
+    part_index: u64,
+    body_msg_id: i64,
+) -> Result<CopyPartReceipt, CopyBatchError> {
+    if batch.account_id != account_id || batch.target_drive_id != target_drive_id {
+        return .Err(.ScopeMismatch)
+    }
+    if body_msg_id <= 0 {
+        return .Err(.InvalidJob)
+    }
+    let job_index = find_job_index(batch, job_id)?
+    if part_index >= batch.jobs[job_index].parts.len() {
+        return .Err(.InvalidJob)
+    }
+    batch.jobs[job_index].parts[part_index].body_msg_id = body_msg_id
+    .Ok(batch.jobs[job_index].parts[part_index])
+}
+
+/// Finds the body attempt whose `random_id` was accepted after its response was
+/// lost. Without an observed message the batch is left pending for the next
+/// check; a message that does not belong to an unknown attempt is ignored.
+pub fn resolve_lost_response(
+    batch: CopyBatch,
+    account_id: i64,
+    target_drive_id: i64,
+    random_id: i64,
+    observed_msg_id: i64,
+) -> Result<Option<CopyPartReceipt>, CopyBatchError> {
+    if batch.account_id != account_id || batch.target_drive_id != target_drive_id {
+        return .Err(.ScopeMismatch)
+    }
+    if observed_msg_id <= 0 || random_id <= 0 {
+        return .Ok(.None)
+    }
+    for job in batch.jobs {
+        for part in job.parts {
+            if part.random_id == random_id && part.body_msg_id == 0 && part.body_msg_id != observed_msg_id {
+                return .Ok(.Some(CopyPartReceipt {
+                    source_msg_id: part.source_msg_id,
+                    document_id: part.document_id,
+                    size: part.size,
+                    random_id: part.random_id,
+                    body_msg_id: observed_msg_id,
+                }))
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn mark_job_saved(
+    mut batch: CopyBatch,
+    account_id: i64,
+    target_drive_id: i64,
+    job_id: str,
+    file_id: str,
+    candidate: str,
+) -> Result<CopyJob, CopyBatchError> {
+    if batch.account_id != account_id || batch.target_drive_id != target_drive_id {
+        return .Err(.ScopeMismatch)
+    }
+    let index = find_job_index(batch, job_id)?
+    if !(batch.jobs[index].status is .Pending) {
+        return .Err(.InvalidState)
+    }
+    if file_id.is_empty() {
+        return .Err(.InvalidJob)
+    }
+    let has_parts = batch.jobs[index].parts.len() > 0
+    if has_parts {
+        for part in batch.jobs[index].parts {
+            if part.body_msg_id <= 0 {
+                return .Err(.InvalidState)
+            }
+        }
+    }
+    batch.jobs[index].status = .Saved
+    batch.jobs[index].file_id = file_id.clone()
+    batch.jobs[index].candidate = if candidate.is_empty() {
+        batch.jobs[index].name.clone()
+    } else {
+        candidate.clone()
+    }
+    batch.jobs[index].message = ""
+    .Ok(batch.jobs[index].clone())
+}
+
+pub fn mark_job_failed(
+    mut batch: CopyBatch,
+    account_id: i64,
+    target_drive_id: i64,
+    job_id: str,
+    message: str,
+) -> Result<CopyJob, CopyBatchError> {
+    if batch.account_id != account_id || batch.target_drive_id != target_drive_id {
+        return .Err(.ScopeMismatch)
+    }
+    let index = find_job_index(batch, job_id)?
+    if batch.jobs[index].status is .Saved {
+        return .Err(.InvalidState)
+    }
+    batch.jobs[index].status = .Failed
+    batch.jobs[index].message = message.clone()
+    .Ok(batch.jobs[index].clone())
+}
+
+pub fn mark_job_canceled(
+    mut batch: CopyBatch,
+    account_id: i64,
+    target_drive_id: i64,
+    job_id: str,
+) -> Result<CopyJob, CopyBatchError> {
+    if batch.account_id != account_id || batch.target_drive_id != target_drive_id {
+        return .Err(.ScopeMismatch)
+    }
+    let index = find_job_index(batch, job_id)?
+    if batch.jobs[index].status is .Saved {
+        return .Err(.InvalidState)
+    }
+    batch.jobs[index].status = .Canceled
+    .Ok(batch.jobs[index].clone())
+}
+
+priv fn sample_source() -> CopySelection {
+    CopySelection {
+        account_id: 7,
+        drive_id: 300,
+        file_id: "f:100",
+        revision: 2,
+        msg_id: 41,
+        identity: MANAGED_IDENTITY,
+        managed: true,
+    }
+}
+
+test "copy batch rejects duplicate submission and scopes receipts" {
+    let batch = new_copy_batch("batch-1", 7, 900, "/Saved", 1000)?
+    assert batch.parent_id == "/Saved"
+    assert new_copy_batch("", 7, 900, "/", 1) is .Err(.InvalidBatch)
+    assert new_copy_batch("b", 0, 900, "/", 1) is .Err(.InvalidAccount)
+    assert new_copy_batch("b", 7, 0, "/", 1) is .Err(.InvalidDestination)
+
+    let journal = CopyJournal {}
+    record_batch(mut journal, batch)?
+    assert record_batch(mut journal, batch) is .Err(.AlreadyRecorded)
+    assert find_batch(journal, 7, 900, "batch-1") is .Ok(_)
+    assert find_batch(journal, 8, 900, "batch-1") is .Err(.NotFound)
+    assert batch_receipts(batch, 7, 900) is .Ok(_)
+    assert batch_receipts(batch, 8, 900) is .Err(.ScopeMismatch)
+}
+
+test "copy job receipts gate the saved state" {
+    let job = new_copy_job("job-1", sample_source(), "/Saved", "video.mp4")?
+    assert job.status is .Pending
+    let part = CopyPartReceipt {
+        source_msg_id: 41,
+        document_id: 5001,
+        size: 4096,
+        random_id: 9001,
+    }
+    job.parts.push(part)
+    let batch = CopyBatch {
+        id: "batch-1",
+        account_id: 7,
+        target_drive_id: 900,
+        parent_id: "/Saved",
+        created_at: 1000,
+        jobs: [job],
+    }
+    assert mark_job_saved(mut batch, 7, 900, "job-1", "f:1", "video.mp4") is .Err(.InvalidState)
+    let recorded = record_part_receipt(mut batch, 7, 900, "job-1", 0, 555)?
+    assert recorded.body_msg_id == 555
+    assert record_part_receipt(mut batch, 8, 900, "job-1", 0, 556) is .Err(.ScopeMismatch)
+    let saved = mark_job_saved(mut batch, 7, 900, "job-1", "f:1", "video.mp4")?
+    assert saved.status is .Saved
+    assert saved.candidate == "video.mp4"
+    assert mark_job_canceled(mut batch, 7, 900, "job-1") is .Err(.InvalidState)
+    assert mark_job_failed(mut batch, 7, 900, "job-missing", "x") is .Err(.NotFound)
+}
+
+test "lost response lookup only recovers an unknown attempt within scope" {
+    let job = new_copy_job("job-1", sample_source(), "/Saved", "clip.mp4")?
+    job.parts.push(CopyPartReceipt {
+        source_msg_id: 41,
+        document_id: 5001,
+        size: 4096,
+        random_id: 9001,
+    })
+    let batch = CopyBatch {
+        id: "batch-1",
+        account_id: 7,
+        target_drive_id: 900,
+        parent_id: "/Saved",
+        created_at: 1000,
+        jobs: [job],
+    }
+    assert resolve_lost_response(batch, 7, 900, 9001, 0) is .Ok(.None)
+    assert resolve_lost_response(batch, 8, 900, 9001, 555) is .Err(.ScopeMismatch)
+    let recovered = resolve_lost_response(batch, 7, 900, 9001, 555)?
+    match recovered {
+        .Some(receipt) => {
+            assert receipt.body_msg_id == 555
+            assert receipt.random_id == 9001
+        }
+        .None => assert false,
+    }
+    let wrong = resolve_lost_response(batch, 7, 900, 9002, 555)?
+    assert wrong is .None
+}
