@@ -1,15 +1,20 @@
-//! The native desktop shell: sidebar, folder browser, activity and overlays.
+//! TDrive desktop shell styled after the original Tokyo Night interface.
 
 namespace tdrive_ui.view
 
-fn section_label(section: tdrive_ui.state.Section) -> str {
+fn pad(l: f32, t: f32, r: f32, b: f32) -> ui.Insets {
+    ui.Insets { left: l, top: t, right: r, bottom: b }
+}
+
+pub fn section_label(section: tdrive_ui.state.Section) -> str {
     match section {
         .MyDrive => "My Drive"
         .Shared => "Shared"
-        .Gallery => "Gallery"
+        .Gallery => "Photos"
         .Media => "Media"
         .Activity => "Activity"
-        .Settings => "Settings",
+        .Settings => "Settings"
+        .Trash => "Trash",
     }
 }
 
@@ -58,25 +63,75 @@ fn busy_transfers(s: tdrive_ui.state.State) -> u64 {
     count
 }
 
-fn short_size(n: u64) -> str {
+pub fn short_size(n: u64) -> str {
     tdrive_ui.state.format_bytes(n)
 }
 
-fn entry_label(entry: tdrive_ui.state.Entry) -> str {
-    if entry.is_folder {
-        "[folder]  ${entry.name}"
-    } else if entry.encrypted {
-        "${entry.name}  ·  ${short_size(entry.size)}  ·  encrypted"
+fn extension_tag(name: str) -> str {
+    if name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") || name.ends_with(".gif") || name.ends_with(".webp") {
+        "IMG"
+    } else if name.ends_with(".mp4") || name.ends_with(".mov") || name.ends_with(".mkv") || name.ends_with(".webm") {
+        "VID"
+    } else if name.ends_with(".xlsx") || name.ends_with(".xls") || name.ends_with(".csv") {
+        "XLS"
+    } else if name.ends_with(".pdf") {
+        "PDF"
+    } else if name.ends_with(".zip") || name.ends_with(".tar") || name.ends_with(".gz") {
+        "ZIP"
+    } else if name.ends_with(".txt") || name.ends_with(".md") {
+        "TXT"
     } else {
-        "${entry.name}  ·  ${short_size(entry.size)}"
+        "DOC"
     }
 }
 
-fn entry_detail(entry: tdrive_ui.state.Entry) -> str {
-    if entry.is_folder {
-        "Folder"
+fn badge_color(name: str, is_folder: bool) -> ui.Color {
+    if is_folder {
+        ui.Color.srgb(92, 124, 250, 1.0)
+    } else if name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") {
+        ui.Color.srgb(224, 138, 90, 1.0)
+    } else if name.ends_with(".xlsx") || name.ends_with(".xls") {
+        ui.Color.srgb(52, 168, 110, 1.0)
+    } else if name.ends_with(".pdf") {
+        ui.Color.srgb(230, 92, 92, 1.0)
+    } else if name.ends_with(".zip") {
+        ui.Color.srgb(196, 150, 64, 1.0)
+    } else if name.ends_with(".mp4") || name.ends_with(".mov") {
+        ui.Color.srgb(148, 112, 232, 1.0)
     } else {
-        "${short_size(entry.size)}"
+        ui.Color.srgb(80, 112, 168, 1.0)
+    }
+}
+
+fn relative_time(t: i64) -> str {
+    let now: i64 = 1_766_500_000
+    let diff = if now > t { now - t } else { 0 }
+    if diff < 3600 {
+        "just now"
+    } else if diff < 86_400 {
+        "${diff / 3600}h ago"
+    } else if diff < 86_400 * 30 {
+        "${diff / 86_400}d ago"
+    } else {
+        "earlier"
+    }
+}
+
+fn location_title(s: tdrive_ui.state.State) -> str {
+    if s.section is .Gallery || s.section is .Media {
+        "Photos"
+    } else if s.section is .Settings {
+        "Settings"
+    } else if s.section is .Shared {
+        "Shared drives"
+    } else if s.section is .Trash {
+        "Trash"
+    } else if s.section is .Activity {
+        "Activity"
+    } else if s.folder_id.is_empty() {
+        tdrive_ui.state.active_drive_title(s)
+    } else {
+        tdrive.core.base_name(s.path)
     }
 }
 
@@ -84,6 +139,100 @@ fn theme_label(mode: tdrive_ui.state.ThemeMode) -> str {
     match mode {
         .Dark => "Dark theme"
         .Light => "Light theme",
+    }
+}
+
+fn topbar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let bar = tdrive_ui.theme.topbar_style(p, mut v)
+    let icon = tdrive_ui.theme.icon_button_style(p, mut v)
+    let icon_active = tdrive_ui.theme.nav_active_style(p, mut v)
+    let search = tdrive_ui.theme.search_style(p, mut v)
+    let secondary = tdrive_ui.theme.secondary_button_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let subtle = tdrive_ui.theme.subtle_style(p, mut v)
+    let title = tdrive_ui.theme.title_style(p, mut v)
+    let busy = busy_transfers(s)
+    v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center, style: bar }) { mut v =>
+        if s.section is .MyDrive || s.section is .Shared {
+            v.button_styled("top-back", "←", icon, tdrive_ui.state.Msg.GoBack)
+            v.button_styled("top-forward", "→", icon, tdrive_ui.state.Msg.GoForward)
+        }
+        v.row("top-crumbs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            if s.section is .Gallery || s.section is .Media {
+            } else if s.section is .Settings || s.section is .Shared || s.section is .Trash || s.section is .Activity {
+                v.label_styled(location_title(s), title)
+            } else {
+                let crumbs = tdrive_ui.state.breadcrumb(s.path)
+                let i: u64 = 0
+                while i < crumbs.len() {
+                    if i > 0 {
+                        v.label_styled("›", subtle)
+                    }
+                    let crumb = crumbs[i].clone()
+                    if i + 1 == crumbs.len() {
+                        v.label_styled(crumb.label.clone(), title)
+                    } else {
+                        v.button_styled("crumb-${crumb.path}", crumb.label.clone(), icon, tdrive_ui.state.Msg.OpenCrumb(crumb.path.clone()))
+                    }
+                    i += 1
+                }
+            }
+        }
+        v.row("search-pill", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, style: search, pad: pad(10.0, 5.0, 10.0, 5.0) }) { mut v =>
+            v.label_styled("Search files...", subtle)
+        }
+        v.button_styled("top-activity", if busy > 0 { "◔ $busy" } else { "◔" }, if s.show_activity { icon_active } else { icon }, tdrive_ui.state.Msg.ToggleActivity)
+        v.button_styled("top-refresh", "⟳", icon, tdrive_ui.state.Msg.Refresh)
+        v.button_styled("top-folder", "+ Folder", secondary, tdrive_ui.state.Msg.OpenModal(.NewFolder))
+        v.button_styled("top-upload", "↑ Upload", primary, tdrive_ui.state.Msg.UploadFile)
+        v.button_styled("top-settings", "⚙", if s.section is .Settings { icon_active } else { icon }, tdrive_ui.state.Msg.ChooseSection(.Settings))
+        v.row("avatar", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: icon, pad: pad(4.0, 4.0, 4.0, 4.0) }) { mut v =>
+            v.label_styled("T", meta)
+        }
+    }
+}
+
+fn sidebar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let side = tdrive_ui.theme.sidebar_style(p, mut v)
+    let nav = tdrive_ui.theme.nav_style(p, mut v)
+    let active = tdrive_ui.theme.nav_active_style(p, mut v)
+    let title = tdrive_ui.theme.section_title_style(p, mut v)
+    let heading = tdrive_ui.theme.heading_style(p, mut v)
+    let muted = tdrive_ui.theme.muted_style(p, mut v)
+    let subtle = tdrive_ui.theme.subtle_style(p, mut v)
+    let mark = tdrive_ui.theme.primary_button_style(p, mut v)
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 232.0 }, h: .Fill, gap: 4.0, style: side }) { mut v =>
+        v.row("logo-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: pad(8.0, 4.0, 8.0, 12.0) }) { mut v =>
+            v.row("logo-mark", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: mark, pad: pad(4.0, 3.0, 4.0, 3.0) }) { mut v =>
+                v.label_styled("T", heading)
+            }
+            v.label_styled("TDrive", heading)
+        }
+        v.label_styled("MY DRIVE", title)
+        v.button_styled("nav-mydrive", "▸  My Drive", if s.section is .MyDrive { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.MyDrive))
+        v.button_styled("nav-photos", "▣  Photos", if s.section is .Gallery { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Gallery))
+        v.button_styled("nav-media", "▶  Media", if s.section is .Media { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Media))
+        v.button_styled("nav-trash", "⌫  Trash", if s.section is .Trash { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Trash))
+        v.label_styled("SHARED WITH ME", title)
+        let shared_count: u64 = 0
+        for drive in s.drives {
+            if drive.kind is .Shared {
+                shared_count += 1
+                v.button_styled("drive-${drive.id}", "▸  ${drive.title}", if s.active_drive == drive.id && s.section is .Shared { active } else { nav }, tdrive_ui.state.Msg.ChooseDrive(drive.id))
+            }
+        }
+        if shared_count == 0 {
+            v.label_styled("No shared drives yet", muted)
+        }
+        v.col("sidebar-spacer", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v => }
+        v.button_styled("new-shared", "+  New shared drive", nav, tdrive_ui.state.Msg.ChooseSection(.Shared))
+        v.button_styled("join-link", "↗  Join with link", nav, tdrive_ui.state.Msg.OpenModal(.JoinDrive))
+        v.button_styled("nav-settings", "⚙  Settings", if s.section is .Settings { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Settings))
+        v.row("storage-info", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, pad: pad(10.0, 8.0, 10.0, 4.0) }) { mut v =>
+            v.label_styled("Storage", subtle)
+            v.label_styled("31.1 GB / Unlimited", subtle)
+        }
     }
 }
 
@@ -103,38 +252,50 @@ pub fn draw(s: tdrive_ui.state.State, mut v: ui.View<tdrive_ui.state.Msg>) {
     }
 }
 
+fn brand_mark(p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let mark = tdrive_ui.theme.primary_button_style(p, mut v)
+    let label = tdrive_ui.theme.heading_style(p, mut v)
+    v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.row("brand-mark", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: mark, pad: pad(4.0, 3.0, 4.0, 3.0) }) { mut v =>
+            v.label_styled("T", label)
+        }
+        v.label_styled("TDrive", label)
+    }
+}
+
 fn auth_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
     let panel = tdrive_ui.theme.panel_style(p, mut v)
     let heading = tdrive_ui.theme.heading_style(p, mut v)
     let muted = tdrive_ui.theme.muted_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
+    let accent = tdrive_ui.theme.primary_button_style(p, mut v)
     let input = tdrive_ui.theme.input_style(p, mut v)
-    v.col("auth-screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+    v.col("auth-screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0 }) { mut v =>
+        brand_mark(p, mut v)
         v.col("auth-card", ui.Box {
-            w: .Fixed { pt: 420.0 },
-            h: .Hug,
-            gap: 10.0,
-            style: panel,
-            pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 20.0 },
+            w: .Fixed { pt: 420.0 }
+            h: .Hug
+            gap: 12.0
+            style: panel
+            pad: pad(24.0, 22.0, 24.0, 22.0)
         }) { mut v =>
-            v.label_styled("TDrive", heading)
-            v.label_styled("Connect a Telegram account to sync drives.", muted)
+            v.label_styled("Connect your Telegram account", heading)
+            v.label_styled("Your files, organized around your own Telegram account.", muted)
             if s.auth is .Unconfigured || s.auth is .Failed {
                 v.field("auth-phone", "Phone number", s.auth_phone.clone(), ui.FieldSpec {
-                    w: .Fill,
-                    h: .Fixed { pt: 34.0 },
-                    font: .None,
-                    style: input,
+                    w: .Fill
+                    h: .Fixed { pt: 34.0 }
+                    font: .None
+                    style: input
                 }, { move value => tdrive_ui.state.Msg.PhoneChanged(move value) })
                 v.row("auth-start-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     v.button_styled("auth-send-code", "Send code", accent, tdrive_ui.state.Msg.SignIn)
                 }
             } else {
                 v.field("auth-code", "Login code", s.auth_code.clone(), ui.FieldSpec {
-                    w: .Fill,
-                    h: .Fixed { pt: 34.0 },
-                    font: .None,
-                    style: input,
+                    w: .Fill
+                    h: .Fixed { pt: 34.0 }
+                    font: .None
+                    style: input
                 }, { move value => tdrive_ui.state.Msg.CodeChanged(move value) })
                 v.row("auth-verify-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     v.button_styled("auth-verify", "Verify code", accent, tdrive_ui.state.Msg.AuthDone(true))
@@ -143,7 +304,7 @@ fn auth_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.toke
             if !s.auth_error.is_empty() {
                 v.label_styled(s.auth_error.clone(), muted)
             }
-            v.label_styled("Runs with sample data when no session is connected.", muted)
+            v.label_styled("API credentials and session keys stay on this device.", muted)
         }
     }
 }
@@ -152,23 +313,24 @@ fn vault_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tok
     let panel = tdrive_ui.theme.panel_style(p, mut v)
     let heading = tdrive_ui.theme.heading_style(p, mut v)
     let muted = tdrive_ui.theme.muted_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
+    let accent = tdrive_ui.theme.primary_button_style(p, mut v)
     let input = tdrive_ui.theme.input_style(p, mut v)
-    v.col("vault-screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+    v.col("vault-screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0 }) { mut v =>
+        brand_mark(p, mut v)
         v.col("vault-card", ui.Box {
-            w: .Fixed { pt: 400.0 },
-            h: .Hug,
-            gap: 10.0,
-            style: panel,
-            pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 20.0 },
+            w: .Fixed { pt: 420.0 }
+            h: .Hug
+            gap: 12.0
+            style: panel
+            pad: pad(24.0, 22.0, 24.0, 22.0)
         }) { mut v =>
             v.label_styled("Unlock your vault", heading)
             v.label_styled("Your drives are encrypted with a password that never leaves this device.", muted)
             v.field("vault-password", "Vault password", s.vault_password.clone(), ui.FieldSpec {
-                w: .Fill,
-                h: .Fixed { pt: 34.0 },
-                font: .None,
-                style: input,
+                w: .Fill
+                h: .Fixed { pt: 34.0 }
+                font: .None
+                style: input
             }, { move value => tdrive_ui.state.Msg.VaultPasswordChanged(move value) })
             if !s.vault_error.is_empty() {
                 v.label_styled(s.vault_error.clone(), muted)
@@ -195,313 +357,318 @@ fn main_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.toke
         v.key(.Right, ui.Mods { opt: true }, tdrive_ui.state.Msg.Key(.Forward))
         v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, tdrive_ui.state.Msg.Key(.NewFolder))
         sidebar(s, p, mut v)
-        content(s, p, th, mut v)
-        if s.show_activity {
-            activity_pane(s, p, th, mut v)
+        v.col("content-shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: pad(0.0, 8.0, 8.0, 8.0) }) { mut v =>
+            let panel = tdrive_ui.theme.content_panel_style(p, mut v)
+            v.col("content-panel", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: panel }) { mut v =>
+                topbar(s, p, mut v)
+                v.rect("topbar-divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: tdrive_ui.theme.divider_style(p, mut v) })
+                v.row("content-body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    v.col("content-main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        content(s, p, th, mut v)
+                    }
+                    if s.show_activity {
+                        activity_pane(s, p, th, mut v)
+                    }
+                }
+            }
         }
     }
 }
 
-fn sidebar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let side = tdrive_ui.theme.sidebar_style(p, mut v)
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
-    let active = tdrive_ui.theme.nav_active_style(p, mut v)
-    let heading = tdrive_ui.theme.heading_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 230.0 }, h: .Fill, gap: 6.0, style: side }) { mut v =>
-        v.label_styled("TDrive", heading)
-        v.label_styled("DRIVES", muted)
-        for drive in s.drives {
-            let style = if drive.id == s.active_drive { active } else { nav }
-            let label = if drive.kind is .Shared {
-                "${drive.title}  (shared)"
-            } else {
-                drive.title.clone()
-            }
-            v.button_styled("drive-${drive.id}", label, style, tdrive_ui.state.Msg.ChooseDrive(drive.id))
-        }
-        v.label_styled("BROWSE", muted)
-        v.button_styled("nav-mydrive", "My Drive", if s.section is .MyDrive { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.MyDrive))
-        v.button_styled("nav-shared", "Shared", if s.section is .Shared { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Shared))
-        v.button_styled("nav-gallery", "Gallery", if s.section is .Gallery { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Gallery))
-        v.button_styled("nav-media", "Media", if s.section is .Media { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Media))
-        v.label_styled("SYSTEM", muted)
-        v.button_styled("nav-activity", "Activity  (${busy_transfers(s)})", if s.section is .Activity { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Activity))
-        v.button_styled("nav-settings", "Settings", if s.section is .Settings { active } else { nav }, tdrive_ui.state.Msg.ChooseSection(.Settings))
-        v.button_styled("toggle-activity", if s.show_activity { "Hide activity pane" } else { "Show activity pane" }, nav, tdrive_ui.state.Msg.ToggleActivity)
-        v.button_styled("toggle-theme", theme_label(s.theme), nav, tdrive_ui.state.Msg.ToggleTheme)
-        v.label_styled("Sample data · standalone", muted)
-    }
+fn chip_text_style(mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        font: ui.Font.sized(9.0, ui.FACE_BOLD)
+    })
 }
 
 fn content(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let panel = tdrive_ui.theme.panel_style(p, mut v)
-    v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: panel }) { mut v =>
-        match s.section {
-            .Gallery => gallery_view(s, p, th, mut v),
-            .Activity => activity_view(s, p, th, mut v),
-            .Settings => settings_view(s, p, th, mut v),
-            .Shared => shared_view(s, p, th, mut v),
-            _ => browser_view(s, p, th, mut v),
-        }
+    match s.section {
+        .Gallery | .Media => gallery_view(s, p, th, mut v),
+        .Activity => activity_view(s, p, th, mut v),
+        .Settings => settings_view(s, p, th, mut v),
+        .Shared => shared_view(s, p, th, mut v),
+        .Trash => trash_view(s, p, th, mut v),
+        _ => browser_view(s, p, th, mut v),
     }
 }
 
-fn browser_header(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
-    let crumb = tdrive_ui.theme.crumb_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    let input = tdrive_ui.theme.input_style(p, mut v)
-    let heading = tdrive_ui.theme.heading_style(p, mut v)
-    v.col("browser-header", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.row("browser-nav", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-            v.button_styled("nav-back", "< Back", nav, tdrive_ui.state.Msg.GoBack)
-            v.button_styled("nav-forward", "Forward >", nav, tdrive_ui.state.Msg.GoForward)
-            v.button_styled("nav-parent", "Up", nav, tdrive_ui.state.Msg.GoParent)
-            for item in tdrive_ui.state.breadcrumb(s.path) {
-                let style = if item.path == s.path { accent } else { crumb }
-                v.button_styled("crumb-${item.path}", item.label.clone(), style, tdrive_ui.state.Msg.OpenCrumb(item.path.clone()))
+fn file_row(entry: tdrive_ui.state.Entry, s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let row = if entry.id == s.selected {
+        tdrive_ui.theme.row_selected_style(p, mut v)
+    } else {
+        tdrive_ui.theme.row_style(p, mut v)
+    }
+    let chip = tdrive_ui.theme.icon_chip_style(badge_color(entry.name.clone(), entry.is_folder), mut v)
+    let chip_text = chip_text_style(mut v)
+    let name_style = tdrive_ui.theme.name_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let subtle = tdrive_ui.theme.subtle_style(p, mut v)
+    let size_style = tdrive_ui.theme.size_cell_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let tag = if entry.is_folder { "DIR" } else { extension_tag(entry.name.clone()) }
+    let modified = if entry.is_folder { "—" } else { relative_time(entry.updated) }
+    let size_label = if entry.is_folder { "—" } else { short_size(entry.size) }
+    v.row("file-row-${entry.id}", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center, style: row, pad: pad(10.0, 6.0, 10.0, 6.0) }) { mut v =>
+        v.row("file-name-cell", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.row("file-chip-${entry.id}", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: chip, pad: pad(4.0, 4.0, 4.0, 4.0) }) { mut v =>
+                v.label_styled(tag, chip_text)
+            }
+            v.label_styled(entry.name.clone(), name_style)
+            if entry.encrypted {
+                v.label_styled("locked", subtle)
             }
         }
-        v.row("browser-tools", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-            v.field("browser-search", "Search", s.search.clone(), ui.FieldSpec {
-                w: .Fixed { pt: 200.0 },
-                h: .Fixed { pt: 32.0 },
-                font: .None,
-                style: input,
-            }, { move value => tdrive_ui.state.Msg.SearchChanged(move value) })
-            v.button_styled("sort-name", if s.sort is .Name && !s.sort_desc { "Name ^" } else { "Name v" }, nav, tdrive_ui.state.Msg.SortBy(.Name))
-            v.button_styled("sort-size", if s.sort is .Size { "Size" } else { "Size" }, nav, tdrive_ui.state.Msg.SortBy(.Size))
-            v.button_styled("sort-updated", "Updated", nav, tdrive_ui.state.Msg.SortBy(.Updated))
-            v.button_styled("new-folder", "New folder", accent, tdrive_ui.state.Msg.OpenModal(.NewFolder))
-            v.button_styled("refresh-folder", "Refresh", nav, tdrive_ui.state.Msg.Refresh)
-            v.button_styled("upload-file", "Upload", accent, tdrive_ui.state.Msg.UploadFile)
+        v.row("file-modified-cell", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug, align: .Center }) { mut v =>
+            v.label_styled(modified, meta)
         }
-        v.label_styled("${tdrive_ui.state.active_drive_title(s)}  ·  ${s.path}", heading)
+        v.row("file-size-cell", ui.Box { w: .Fixed { pt: 90.0 }, h: .Hug, align: .Center, justify: .End }) { mut v =>
+            v.label_styled(size_label, size_style)
+        }
+        v.button_styled("file-more-${entry.id}", "⋯", ghost, tdrive_ui.state.Msg.Select(entry.id.clone()))
+    }
+    if entry.is_folder {
+        v.on_click(tdrive_ui.state.Msg.OpenFolder(entry.id.clone()))
+    } else {
+        v.on_click(tdrive_ui.state.Msg.Select(entry.id.clone()))
     }
 }
 
 fn browser_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let row = tdrive_ui.theme.row_style(p, mut v)
-    let selected = tdrive_ui.theme.row_selected_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    browser_header(s, p, mut v)
-    if s.loading {
-        v.col("browser-loading", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-            ui.kit.spinner(mut v, "loading-spinner", 18.0, p.accent)
-            v.label_styled("Loading ${s.path}...", muted)
-            ui.kit.skeleton_lines(mut v, "loading-lines", 5, 18.0, 8.0, th)
-        }
-        return
-    }
-    if !s.error.is_empty() {
-        v.col("browser-error", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-            ui.kit.callout(mut v, "folder-error", .Danger, "Could not load this folder", s.error.clone(), th)
-            v.button_styled("retry-load", "Try again", row, tdrive_ui.state.Msg.Refresh)
-        }
-        return
-    }
+    let title = tdrive_ui.theme.title_style(p, mut v)
+    let head = tdrive_ui.theme.table_head_style(p, mut v)
+    let subtle = tdrive_ui.theme.subtle_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
     let entries = tdrive_ui.state.visible_entries(s)
-    if entries.len() == 0 {
-        ui.kit.empty_state(
-            mut v,
-            "folder-empty",
-            "TDrive",
-            "This folder is empty",
-            "Create a folder or upload a file to get started.",
-            "New folder",
-            th,
-            .Some(tdrive_ui.state.Msg.OpenModal(.NewFolder)),
-        )
-        return
-    }
-    v.scroll("entry-list", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-        for entry in entries {
-            let style = if entry.id == s.selected { selected } else { row }
-            v.row("entry-row-${entry.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                v.button_styled("entry-${entry.id}", entry_label(entry.clone()), style, tdrive_ui.state.Msg.Select(entry.id.clone()))
+    v.col("browser-view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.row("browser-title-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: pad(18.0, 14.0, 18.0, 6.0) }) { mut v =>
+            v.label_styled(location_title(s), title)
+            v.label_styled("${entries.len()} items", subtle)
+        }
+        if s.loading {
+            v.col("browser-loading", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: pad(18.0, 16.0, 18.0, 16.0) }) { mut v =>
+                ui.kit.spinner(mut v, "loading-spinner", 18.0, p.accent)
+                v.label_styled("Loading ${s.path}...", meta)
+                ui.kit.skeleton_lines(mut v, "loading-lines", 5, 18.0, 8.0, th)
+            }
+            return
+        }
+        if !s.error.is_empty() {
+            v.col("browser-error", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: pad(18.0, 16.0, 18.0, 16.0) }) { mut v =>
+                ui.kit.callout(mut v, "folder-error", .Danger, "Could not load this folder", s.error.clone(), th)
+                v.button_styled("retry-load", "Try again", ghost, tdrive_ui.state.Msg.Refresh)
+            }
+            return
+        }
+        if entries.len() == 0 {
+            v.col("browser-empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                v.label_styled("This folder is empty", title)
+                v.label_styled("Create a folder or upload a file to get started.", subtle)
+                v.button_styled("empty-new-folder", "+ Folder", ghost, tdrive_ui.state.Msg.OpenModal(.NewFolder))
+            }
+            return
+        }
+        v.row("file-head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: pad(18.0, 4.0, 18.0, 6.0) }) { mut v =>
+            v.label_styled("Name", head)
+            v.col("head-grow", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v => }
+            v.row("head-modified", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug, align: .Center }) { mut v =>
+                v.label_styled("Modified", head)
+            }
+            v.row("head-size", ui.Box { w: .Fixed { pt: 90.0 }, h: .Hug, align: .Center, justify: .End }) { mut v =>
+                v.label_styled("Size", head)
+            }
+            v.col("head-more", ui.Box { w: .Fixed { pt: 32.0 }, h: .Hug, gap: 0.0 }) { mut v => }
+        }
+        v.rect("file-head-divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: tdrive_ui.theme.divider_style(p, mut v) })
+        v.scroll("entry-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: pad(10.0, 8.0, 10.0, 10.0) }) { mut v =>
+            for entry in entries {
+                file_row(entry.clone(), s, p, mut v)
             }
         }
     }
 }
 
-fn shared_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let row = tdrive_ui.theme.row_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    let heading = tdrive_ui.theme.heading_style(p, mut v)
-    v.label_styled("Shared drives", heading)
-    v.row("shared-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("join-open", "Join with invite link", accent, tdrive_ui.state.Msg.OpenModal(.JoinDrive))
+fn photo_colors(name: str) -> (ui.Color, ui.Color, ui.Color) {
+    if name.contains("sunset") {
+        (ui.Color.srgb(110, 82, 130, 1.0), ui.Color.srgb(184, 106, 92, 1.0), ui.Color.srgb(58, 42, 56, 1.0))
+    } else if name.contains("beach") || name.contains("wave") {
+        (ui.Color.srgb(78, 128, 172, 1.0), ui.Color.srgb(64, 112, 142, 1.0), ui.Color.srgb(34, 68, 88, 1.0))
+    } else if name.contains("holiday") || name.contains("img_0001") {
+        (ui.Color.srgb(98, 132, 104, 1.0), ui.Color.srgb(118, 144, 86, 1.0), ui.Color.srgb(56, 74, 46, 1.0))
+    } else if name.contains("hike") || name.contains("img_0002") {
+        (ui.Color.srgb(108, 132, 160, 1.0), ui.Color.srgb(96, 116, 96, 1.0), ui.Color.srgb(56, 64, 62, 1.0))
+    } else {
+        (ui.Color.srgb(74, 110, 148, 1.0), ui.Color.srgb(86, 124, 96, 1.0), ui.Color.srgb(46, 64, 56, 1.0))
     }
-    if s.join_pending {
-        ui.kit.callout(mut v, "join-pending", .Info, "Join request pending", "An admin needs to approve this invite.", th)
+}
+
+fn photo_tile(item: tdrive.core.GalleryItem, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let tile = tdrive_ui.theme.tile_style(p, mut v)
+    let caption = tdrive_ui.theme.caption_pill_style(mut v)
+    let (sky, mid, ground) = photo_colors(item.name.clone())
+    let sky_st = v.style(ui.Style { bg: .Some(sky) })
+    let mid_st = v.style(ui.Style { bg: .Some(mid) })
+    let ground_st = v.style(ui.Style { bg: .Some(ground) })
+    let sun_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255, 224, 166, 0.86))
+        radius: 18.0
+    })
+    let caption_text = if item.kind is .Video {
+        "${item.name} · ${item.duration_ms / 1000}s"
+    } else {
+        "${item.name} · ${short_size(item.size)}"
     }
-    let shared_count: u64 = 0
-    for drive in s.drives {
-        if drive.kind is .Shared {
-            shared_count += 1
-            v.button_styled("shared-drive-${drive.id}", "${drive.title}  ·  ${drive.invite_link}", row, tdrive_ui.state.Msg.ChooseDrive(drive.id))
+    v.stack("photo-${item.file_id}", ui.Box { w: .Fixed { pt: 288.0 }, h: .Fixed { pt: 196.0 }, style: tile }) { mut v =>
+        v.col("photo-bg-${item.file_id}", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.rect("photo-sky", ui.Box { w: .Fill, h: .Fixed { pt: 112.0 }, style: sky_st })
+            v.rect("photo-mid", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, style: mid_st })
+            v.rect("photo-ground", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: ground_st })
+        }
+        v.row("photo-sun-row", ui.Box { w: .Fill, h: .Fixed { pt: 82.0 }, pad: pad(14.0, 14.0, 18.0, 0.0), justify: .End, align: .Start }) { mut v =>
+            v.rect("photo-sun", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, style: sun_st })
+        }
+        v.col("photo-overlay-${item.file_id}", ui.Box { w: .Fill, h: .Fill, gap: 0.0, justify: .SpaceBetween, pad: pad(10.0, 10.0, 10.0, 10.0) }) { mut v =>
+            v.row("photo-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, justify: .End }) { mut v =>
+                if item.encrypted {
+                    v.label_styled("locked", caption)
+                }
+                if item.kind is .Video {
+                    v.label_styled("▶", caption)
+                }
+            }
+            v.row("photo-bottom", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.label_styled(caption_text, caption)
+            }
         }
     }
-    if shared_count == 0 {
-        v.label_styled("No shared drives yet.", muted)
-    } else {
-        v.label_styled("$shared_count shared drive(s).", muted)
-    }
+    v.on_click(tdrive_ui.state.Msg.Preview(item.file_id.clone()))
 }
 
 fn gallery_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let card = tdrive_ui.theme.card_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
     let heading = tdrive_ui.theme.heading_style(p, mut v)
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
-    v.row("gallery-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.label_styled("Gallery", heading)
-        for anchor in s.gallery.anchors {
-            ui.kit.badge(mut v, "anchor-${anchor.month}", "${anchor.month} (${anchor.count})", .Neutral, th)
-        }
-    }
+    let title = tdrive_ui.theme.title_style(p, mut v)
+    let subtle = tdrive_ui.theme.subtle_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
     let items = tdrive_ui.state.gallery_page_items(s)
-    if items.len() == 0 {
-        ui.kit.empty_state(
-            mut v,
-            "gallery-empty",
-            "Gallery",
-            "No photos or videos yet",
-            "Media you upload to this drive appears on the timeline.",
-            "Refresh",
-            th,
-            .Some(tdrive_ui.state.Msg.GalleryLoadMore),
-        )
-        return
-    }
-    v.scroll("gallery-timeline", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-        for item in items {
-            let meta = if item.kind is .Video {
-                "${item.name}  ·  ${short_size(item.size)}  ·  ${item.duration_ms / 1000}s"
-            } else {
-                "${item.name}  ·  ${short_size(item.size)}  ·  ${item.width}x${item.height}"
-            }
-            v.button_styled("gallery-${item.file_id}", meta, card, tdrive_ui.state.Msg.Preview(item.file_id.clone()))
+    v.col("gallery-view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.row("gallery-head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: pad(18.0, 14.0, 18.0, 8.0) }) { mut v =>
+            v.label_styled("Photos", heading)
+            v.label_styled("${items.len()} items", subtle)
         }
-    }
-    let pages = tdrive_ui.state.gallery_total_pages(s)
-    v.row("gallery-pager", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("gallery-prev", "Previous", nav, tdrive_ui.state.Msg.GalleryPrev)
-        v.label_styled("Page ${s.gallery_page + 1} of ${pages}", muted)
-        v.button_styled("gallery-next", "Next", nav, tdrive_ui.state.Msg.GalleryNext)
-        if s.gallery.has_more {
-            v.button_styled("gallery-more", "Load more", nav, tdrive_ui.state.Msg.GalleryLoadMore)
+        if items.len() == 0 {
+            v.col("gallery-empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                v.label_styled("No photos or videos yet", title)
+                v.label_styled("Media you upload to this drive appears on the timeline.", subtle)
+            }
+        } else {
+            v.scroll("gallery-scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: pad(18.0, 4.0, 18.0, 16.0) }) { mut v =>
+                let start: u64 = 0
+                let group: u64 = 0
+                while start < items.len() {
+                    let anchor_count = s.gallery.anchors.len()
+                    let month = if group < anchor_count {
+                        s.gallery.anchors[group].month.clone()
+                    } else {
+                        "Recent"
+                    }
+                    v.row("month-${start}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(0.0, 10.0, 0.0, 8.0) }) { mut v =>
+                        v.label_styled(month, title)
+                    }
+                    let end = if start + 3 < items.len() { start + 3 } else { items.len() }
+                    v.row("gallery-row-${start}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: pad(0.0, 0.0, 0.0, 12.0) }) { mut v =>
+                        let i = start
+                        while i < end {
+                            photo_tile(items[i].clone(), p, mut v)
+                            i += 1
+                        }
+                    }
+                    start = end
+                    group += 1
+                }
+            }
+            v.row("gallery-pager", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(18.0, 6.0, 18.0, 10.0) }) { mut v =>
+                v.button_styled("gallery-prev", "Previous", ghost, tdrive_ui.state.Msg.GalleryPrev)
+                v.label_styled("Page ${s.gallery_page + 1} of ${tdrive_ui.state.gallery_total_pages(s)}", subtle)
+                v.button_styled("gallery-next", "Next", ghost, tdrive_ui.state.Msg.GalleryNext)
+                if s.gallery.has_more {
+                    v.button_styled("gallery-more", "Load more", ghost, tdrive_ui.state.Msg.GalleryLoadMore)
+                }
+            }
         }
     }
 }
 
 fn transfer_row(t: tdrive.core.TransferProgress, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
     let card = tdrive_ui.theme.card_style(p, mut v)
+    let title = tdrive_ui.theme.title_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
     let ratio = tdrive_ui.state.transfer_ratio(t)
-    v.col("transfer-${t.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card }) { mut v =>
-        v.label_styled("${t.name}  ·  ${transfer_status_label(t.status)}", tdrive_ui.theme.heading_style(p, mut v))
-        v.label_styled("${short_size(t.bytes_done)} / ${short_size(t.bytes_total)}", muted)
-        ui.kit.progress_bar(mut v, "progress-${t.id}", ratio, 180.0, th)
+    v.col("transfer-${t.id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card }) { mut v =>
+        v.row("transfer-head-${t.id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.label_styled(t.name.clone(), title)
+            v.label_styled(transfer_status_label(t.status), meta)
+        }
+        v.label_styled("${short_size(t.bytes_done)} / ${short_size(t.bytes_total)}", meta)
+        ui.kit.progress_bar(mut v, "progress-${t.id}", ratio, 260.0, th)
         if !t.error.is_empty() {
             ui.kit.callout(mut v, "transfer-error-${t.id}", transfer_tone(t), "Transfer problem", t.error.clone(), th)
         }
         v.row("transfer-actions-${t.id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
             if t.status is .Failed || t.status is .Uncertain {
-                v.button_styled("retry-${t.id}", "Retry", nav, tdrive_ui.state.Msg.TransferRetry(t.id.clone()))
+                v.button_styled("retry-${t.id}", "Retry", ghost, tdrive_ui.state.Msg.TransferRetry(t.id.clone()))
             }
             if !(t.status is .Done || t.status is .Cancelled) {
-                v.button_styled("cancel-${t.id}", "Cancel", nav, tdrive_ui.state.Msg.TransferCancel(t.id.clone()))
+                v.button_styled("cancel-${t.id}", "Cancel", ghost, tdrive_ui.state.Msg.TransferCancel(t.id.clone()))
             }
         }
     }
 }
 
 fn activity_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
     let heading = tdrive_ui.theme.heading_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    v.row("activity-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.label_styled("Activity", heading)
-        v.button_styled("activity-upload", "New upload", accent, tdrive_ui.state.Msg.UploadFile)
-    }
-    v.scroll("activity-list", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-        if s.transfers.len() == 0 && s.uploads.len() == 0 {
-            ui.kit.empty_state(
-                mut v,
-                "activity-empty",
-                "Activity",
-                "No transfers yet",
-                "Uploads and downloads appear here with progress and retry controls.",
-                "Upload a file",
-                th,
-                .Some(tdrive_ui.state.Msg.UploadFile),
-            )
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    v.col("activity-view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.row("activity-head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: pad(18.0, 14.0, 18.0, 8.0) }) { mut v =>
+            v.label_styled("Activity", heading)
+            v.button_styled("activity-upload", "↑ Upload", primary, tdrive_ui.state.Msg.UploadFile)
         }
-        for t in s.transfers {
-            transfer_row(t.clone(), p, th, mut v)
+        v.scroll("activity-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: pad(18.0, 4.0, 18.0, 16.0) }) { mut v =>
+            if s.transfers.len() == 0 && s.uploads.len() == 0 {
+                v.col("activity-empty", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: pad(0.0, 40.0, 0.0, 0.0), align: .Center }) { mut v =>
+                    v.label_styled("No transfers yet", heading)
+                    v.label_styled("Uploads and downloads appear here with progress and retry controls.", meta)
+                }
+            }
+            for t in s.transfers {
+                transfer_row(t.clone(), p, th, mut v)
+            }
+            for t in s.uploads {
+                transfer_row(t.clone(), p, th, mut v)
+            }
         }
-        for t in s.uploads {
-            transfer_row(t.clone(), p, th, mut v)
-        }
-    }
-    v.label_styled("Active transfers: ${busy_transfers(s)}", muted)
-}
-
-fn settings_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let heading = tdrive_ui.theme.heading_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    let panel = tdrive_ui.theme.panel_style(p, mut v)
-    v.label_styled("Settings", heading)
-    v.col("settings-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: panel }) { mut v =>
-        ui.kit.switch(mut v, "settings-light", "Light theme", s.theme is .Light, tdrive_ui.state.Msg.ToggleTheme, th)
-        ui.kit.switch(mut v, "settings-activity", "Show activity pane", s.show_activity, tdrive_ui.state.Msg.ToggleActivity, th)
-        v.row("vault-settings", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-            v.label_styled("Vault: ${if s.vault.password_set { "password set" } else { "not configured" }}", muted)
-            v.button_styled("open-vault", "Manage vault", accent, tdrive_ui.state.Msg.OpenModal(.Vault))
-        }
-        v.label_styled("Declared drive: ${tdrive_ui.state.active_drive_title(s)}", muted)
-        v.label_styled("Encryption policy stays with the personal drive; browsing never changes it.", muted)
-        v.label_styled("TDrive Blood shell 0.1.0", muted)
+        v.label_styled("Active transfers: ${busy_transfers(s)}", meta)
     }
 }
 
 fn activity_pane(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let panel = tdrive_ui.theme.panel_style(p, mut v)
-    let heading = tdrive_ui.theme.heading_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    v.col("activity-pane", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 8.0, style: panel }) { mut v =>
-        v.label_styled("Details", heading)
-        let entry = tdrive_ui.state.selected_entry(s)
-        if entry is .Some(e) {
-            v.label_styled(e.name.clone(), heading)
-            v.label_styled(entry_detail(e.clone()), muted)
-            if !e.is_folder {
-                v.label_styled("Encrypted: ${if e.encrypted { "yes" } else { "no" }}", muted)
-            }
-            v.row("detail-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                if e.is_folder {
-                    v.button_styled("detail-open", "Open", accent, tdrive_ui.state.Msg.OpenFolder(e.id.clone()))
-                } else {
-                    v.button_styled("detail-preview", "Preview", accent, tdrive_ui.state.Msg.Preview(e.id.clone()))
-                }
-                v.button_styled("detail-rename", "Rename", nav, tdrive_ui.state.Msg.OpenModal(.Rename))
-                v.button_styled("detail-delete", "Delete", nav, tdrive_ui.state.Msg.OpenModal(.DeleteConfirm))
-            }
-        } else {
-            v.label_styled("Select a file or folder to see its details and actions.", muted)
+    let title = tdrive_ui.theme.title_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let pane = v.style(ui.Style {
+        bg: .Some(p.surface1)
+        pad: pad(14.0, 12.0, 14.0, 12.0)
+    })
+    v.col("activity-pane", ui.Box { w: .Fixed { pt: 380.0 }, h: .Fill, gap: 10.0, style: pane }) { mut v =>
+        v.row("activity-pane-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.label_styled("Activity", title)
+            v.button_styled("activity-close", "×", ghost, tdrive_ui.state.Msg.ToggleActivity)
         }
-        ui.kit.divider_h(mut v, "detail-divider", th)
-        v.label_styled("Transfers", heading)
-        v.scroll("pane-transfers", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.scroll("pane-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             if s.transfers.len() == 0 && s.uploads.len() == 0 {
-                v.label_styled("No transfers in progress.", muted)
+                v.label_styled("No transfers in progress.", meta)
             }
             for t in s.transfers {
                 transfer_row(t.clone(), p, th, mut v)
@@ -513,99 +680,174 @@ fn activity_pane(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.to
     }
 }
 
+fn settings_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let heading = tdrive_ui.theme.heading_style(p, mut v)
+    let title = tdrive_ui.theme.title_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let card = tdrive_ui.theme.card_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    v.col("settings-view", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: pad(18.0, 14.0, 18.0, 18.0) }) { mut v =>
+        v.label_styled("Settings", heading)
+        v.col("settings-appearance", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+            v.label_styled("Appearance", title)
+            v.row("theme-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.label_styled("Theme: ${theme_label(s.theme)}", meta)
+                v.button_styled("settings-theme-toggle", "Switch to ${if s.theme is .Dark { "light" } else { "dark" }}", ghost, tdrive_ui.state.Msg.ToggleTheme)
+            }
+            v.row("activity-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.label_styled("Activity drawer", meta)
+                v.button_styled("settings-activity-toggle", if s.show_activity { "Hide" } else { "Show" }, ghost, tdrive_ui.state.Msg.ToggleActivity)
+            }
+        }
+        v.col("settings-vault", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+            v.label_styled("Vault", title)
+            v.label_styled("Personal drive encryption: ${if s.vault.password_set { "password set" } else { "not configured" }}", meta)
+            v.label_styled("Encryption stays with the personal drive; browsing never changes it.", meta)
+            v.button_styled("open-vault", "Manage vault", primary, tdrive_ui.state.Msg.OpenModal(.Vault))
+        }
+        v.col("settings-about", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card }) { mut v =>
+            v.label_styled("About", title)
+            v.label_styled("TDrive Blood shell 0.1.0 · Tokyo Night", meta)
+            v.label_styled("Standalone sample data for UI review.", meta)
+        }
+    }
+}
+
+fn shared_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let heading = tdrive_ui.theme.heading_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let card = tdrive_ui.theme.card_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    v.col("shared-view", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: pad(18.0, 14.0, 18.0, 18.0) }) { mut v =>
+        v.row("shared-title", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.label_styled("Shared drives", heading)
+            v.button_styled("join-open", "Join with invite link", primary, tdrive_ui.state.Msg.OpenModal(.JoinDrive))
+        }
+        if s.join_pending {
+            ui.kit.callout(mut v, "join-pending", .Info, "Join request pending", "An admin needs to approve this invite.", th)
+        }
+        let count: u64 = 0
+        for drive in s.drives {
+            if drive.kind is .Shared {
+                count += 1
+                v.row("shared-drive-${drive.id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: card, pad: pad(14.0, 12.0, 14.0, 12.0) }) { mut v =>
+                    v.col("shared-info", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.label_styled(drive.title.clone(), tdrive_ui.theme.title_style(p, mut v))
+                        v.label_styled(drive.invite_link.clone(), meta)
+                    }
+                    v.button_styled("shared-open-${drive.id}", "Open", tdrive_ui.theme.ghost_button_style(p, mut v), tdrive_ui.state.Msg.ChooseDrive(drive.id))
+                }
+            }
+        }
+        if count == 0 {
+            v.label_styled("No shared drives yet.", meta)
+        }
+    }
+}
+
+fn trash_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let heading = tdrive_ui.theme.heading_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    v.col("trash-view", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: pad(18.0, 14.0, 18.0, 18.0) }) { mut v =>
+        v.label_styled("Trash", heading)
+        v.label_styled("Deleted items stay recoverable until their purge time passes.", meta)
+    }
+}
+
 fn dialog_new_folder_body(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
     let input = tdrive_ui.theme.input_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
     v.field("new-folder-name", "Folder name", s.new_folder_name.clone(), ui.FieldSpec {
-        w: .Fill,
-        h: .Fixed { pt: 34.0 },
-        font: .None,
-        style: input,
+        w: .Fill
+        h: .Fixed { pt: 34.0 }
+        font: .None
+        style: input
     }, { move value => tdrive_ui.state.Msg.NewFolderNameChanged(move value) })
-    v.row("new-folder-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("new-folder-cancel", "Cancel", nav, tdrive_ui.state.Msg.CloseModal)
-        v.button_styled("new-folder-confirm", "Create", accent, tdrive_ui.state.Msg.ConfirmNewFolder)
+    v.row("new-folder-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.button_styled("new-folder-cancel", "Cancel", ghost, tdrive_ui.state.Msg.CloseModal)
+        v.button_styled("new-folder-confirm", "Create", primary, tdrive_ui.state.Msg.ConfirmNewFolder)
     }
 }
 
 fn dialog_rename_body(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
     let input = tdrive_ui.theme.input_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
     v.field("rename-name", "New name", s.rename_name.clone(), ui.FieldSpec {
-        w: .Fill,
-        h: .Fixed { pt: 34.0 },
-        font: .None,
-        style: input,
+        w: .Fill
+        h: .Fixed { pt: 34.0 }
+        font: .None
+        style: input
     }, { move value => tdrive_ui.state.Msg.RenameNameChanged(move value) })
-    v.row("rename-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("rename-cancel", "Cancel", nav, tdrive_ui.state.Msg.CloseModal)
-        v.button_styled("rename-confirm", "Rename", accent, tdrive_ui.state.Msg.ConfirmRename)
+    v.row("rename-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.button_styled("rename-cancel", "Cancel", ghost, tdrive_ui.state.Msg.CloseModal)
+        v.button_styled("rename-confirm", "Rename", primary, tdrive_ui.state.Msg.ConfirmRename)
     }
 }
 
 fn dialog_delete_body(p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
     let danger = tdrive_ui.theme.danger_button_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    v.label_styled("Move the selected item to trash? You can restore it later.", muted)
-    v.row("delete-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("delete-cancel", "Cancel", accent, tdrive_ui.state.Msg.CloseModal)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    v.label_styled("Move the selected item to trash? You can restore it later.", meta)
+    v.row("delete-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.button_styled("delete-cancel", "Cancel", ghost, tdrive_ui.state.Msg.CloseModal)
         v.button_styled("delete-confirm", "Move to trash", danger, tdrive_ui.state.Msg.ConfirmDelete)
     }
 }
 
 fn dialog_preview_body(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
-    let heading = tdrive_ui.theme.heading_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
+    let heading = tdrive_ui.theme.title_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
     let card = tdrive_ui.theme.card_style(p, mut v)
     v.label_styled(tdrive_ui.state.preview_name(s), heading)
-    v.label_styled("Viewer surface for images, video and documents. Bytes stream through the media capability session.", muted)
+    v.label_styled("Streamed through the media capability session.", meta)
     v.col("preview-surface", ui.Box { w: .Fill, h: .Fixed { pt: 220.0 }, style: card, align: .Center, justify: .Center }) { mut v =>
-        v.label_styled("Preview placeholder", muted)
+        v.label_styled("Preview placeholder", meta)
     }
-    v.row("preview-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("preview-close", "Close", accent, tdrive_ui.state.Msg.ClosePreview)
-        v.button_styled("preview-download", "Download", nav, tdrive_ui.state.Msg.ClosePreview)
+    v.row("preview-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.button_styled("preview-close", "Close", primary, tdrive_ui.state.Msg.ClosePreview)
+        v.button_styled("preview-download", "Download", ghost, tdrive_ui.state.Msg.ClosePreview)
     }
 }
 
 fn dialog_join_body(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
     let input = tdrive_ui.theme.input_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    v.label_styled("Paste a Telegram invite link for a shared drive.", muted)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    v.label_styled("Paste a Telegram invite link for a shared drive.", meta)
     v.field("join-link", "Invite link", s.join_link.clone(), ui.FieldSpec {
-        w: .Fill,
-        h: .Fixed { pt: 34.0 },
-        font: .None,
-        style: input,
+        w: .Fill
+        h: .Fixed { pt: 34.0 }
+        font: .None
+        style: input
     }, { move value => tdrive_ui.state.Msg.JoinLinkChanged(move value) })
-    v.row("join-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("join-cancel", "Cancel", nav, tdrive_ui.state.Msg.CloseModal)
-        v.button_styled("join-confirm", "Request to join", accent, tdrive_ui.state.Msg.ConfirmJoin)
+    v.row("join-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.button_styled("join-cancel", "Cancel", ghost, tdrive_ui.state.Msg.CloseModal)
+        v.button_styled("join-confirm", "Request to join", primary, tdrive_ui.state.Msg.ConfirmJoin)
     }
 }
 
 fn dialog_vault_body(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
     let input = tdrive_ui.theme.input_style(p, mut v)
-    let accent = tdrive_ui.theme.accent_button_style(p, mut v)
-    let nav = tdrive_ui.theme.nav_style(p, mut v)
-    let muted = tdrive_ui.theme.muted_style(p, mut v)
-    v.label_styled("Unlock the personal drive vault to read encrypted files.", muted)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    v.label_styled("Unlock the personal drive vault to read encrypted files.", meta)
     v.field("dialog-vault-password", "Vault password", s.vault_password.clone(), ui.FieldSpec {
-        w: .Fill,
-        h: .Fixed { pt: 34.0 },
-        font: .None,
-        style: input,
+        w: .Fill
+        h: .Fixed { pt: 34.0 }
+        font: .None
+        style: input
     }, { move value => tdrive_ui.state.Msg.VaultPasswordChanged(move value) })
-    v.row("vault-dialog-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("vault-dialog-cancel", "Cancel", nav, tdrive_ui.state.Msg.CloseModal)
-        v.button_styled("vault-dialog-unlock", "Unlock", accent, tdrive_ui.state.Msg.VaultUnlock)
+    v.row("vault-dialog-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.button_styled("vault-dialog-cancel", "Cancel", ghost, tdrive_ui.state.Msg.CloseModal)
+        v.button_styled("vault-dialog-unlock", "Unlock", primary, tdrive_ui.state.Msg.VaultUnlock)
     }
 }
 
@@ -670,8 +912,8 @@ test "draws every screen and modal without trapping" {
 
     let locked = ui.View.new<tdrive_ui.state.Msg>(64, 1200.0, 800.0)
     tdrive_ui.view.draw(tdrive_ui.state.State {
-        auth: .SignedIn,
-        vault: tdrive.core.VaultStatus { state: .Locked, password_set: true },
+        auth: .SignedIn
+        vault: tdrive.core.VaultStatus { state: .Locked, password_set: true }
     }, mut locked)
 
     let sample = tdrive_ui.sample.sample_state()
@@ -684,7 +926,7 @@ test "draws every screen and modal without trapping" {
     tdrive_ui.view.draw(gallery, mut gallery_view_state)
 
     let activity = tdrive_ui.sample.sample_state()
-    activity.section = .Activity
+    activity.show_activity = true
     let activity_view_state = ui.View.new<tdrive_ui.state.Msg>(64, 1200.0, 800.0)
     tdrive_ui.view.draw(activity, mut activity_view_state)
 
@@ -703,6 +945,9 @@ test "draws every screen and modal without trapping" {
 test "enabled sections and samples remain coherent" {
     let sample = tdrive_ui.sample.sample_state()
     assert tdrive_ui.state.visible_entries(sample).len() >= 3
-    assert tdrive_ui.view.section_label(.Gallery) == "Gallery"
+    assert tdrive_ui.view.section_label(.Gallery) == "Photos"
     assert tdrive_ui.view.short_size(2048) == "2 KB"
 }
+
+
+

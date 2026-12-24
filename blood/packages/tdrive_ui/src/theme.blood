@@ -1,44 +1,55 @@
-//! Color palette and shared style builders for the TDrive desktop shell.
+//! Tokyo Night / Chalk theme matching the original TDrive desktop UI.
 
 namespace tdrive_ui.theme
 
 @derive(Copy)
 pub struct Palette {
-    pub bg: ui.Color = ui.Color.srgb(18, 20, 24, 1.0)
-    pub panel: ui.Color = ui.Color.srgb(28, 31, 38, 1.0)
-    pub sidebar: ui.Color = ui.Color.srgb(22, 25, 30, 1.0)
-    pub card: ui.Color = ui.Color.srgb(36, 40, 48, 1.0)
-    pub hover: ui.Color = ui.Color.srgb(48, 54, 64, 1.0)
-    pub text: ui.Color = ui.Color.srgb(232, 236, 242, 1.0)
-    pub muted: ui.Color = ui.Color.srgb(150, 158, 170, 1.0)
-    pub accent: ui.Color = ui.Color.srgb(84, 160, 255, 1.0)
-    pub accent_hover: ui.Color = ui.Color.srgb(110, 175, 255, 1.0)
-    pub accent_dim: ui.Color = ui.Color.srgb(36, 58, 88, 1.0)
-    pub danger: ui.Color = ui.Color.srgb(235, 90, 90, 1.0)
-    pub success: ui.Color = ui.Color.srgb(90, 200, 130, 1.0)
-    pub warning: ui.Color = ui.Color.srgb(230, 180, 80, 1.0)
-    pub border: ui.Color = ui.Color.srgb(56, 62, 72, 1.0)
-    pub on_accent: ui.Color = ui.Color.srgb(255, 255, 255, 1.0)
+    pub canvas: ui.Color = ui.Color.srgb(26, 27, 38, 1.0)
+    pub panel: ui.Color = ui.Color.srgb(22, 22, 30, 1.0)
+    pub sidebar: ui.Color = ui.Color.srgb(20, 21, 30, 1.0)
+    pub surface1: ui.Color = ui.Color.srgb(31, 35, 53, 1.0)
+    pub surface2: ui.Color = ui.Color.srgb(36, 40, 59, 1.0)
+    pub surface3: ui.Color = ui.Color.srgb(47, 54, 80, 1.0)
+    pub text: ui.Color = ui.Color.srgb(245, 247, 255, 1.0)
+    pub text_soft: ui.Color = ui.Color.srgb(192, 202, 245, 1.0)
+    pub muted: ui.Color = ui.Color.srgb(139, 149, 197, 1.0)
+    pub subtle: ui.Color = ui.Color.srgb(132, 142, 187, 1.0)
+    pub border: ui.Color = ui.Color.srgb(47, 54, 80, 1.0)
+    pub border_soft: ui.Color = ui.Color.srgb(41, 46, 66, 1.0)
+    pub accent: ui.Color = ui.Color.srgb(122, 162, 247, 1.0)
+    pub accent_hover: ui.Color = ui.Color.srgb(143, 180, 255, 1.0)
+    pub accent_dim: ui.Color = ui.Color.srgb(122, 162, 247, 0.16)
+    pub on_accent: ui.Color = ui.Color.srgb(22, 22, 30, 1.0)
+    pub danger: ui.Color = ui.Color.srgb(247, 118, 142, 1.0)
+    pub success: ui.Color = ui.Color.srgb(52, 199, 89, 1.0)
+    pub warning: ui.Color = ui.Color.srgb(224, 175, 104, 1.0)
+    pub overlay: ui.Color = ui.Color.srgb(0, 0, 0, 0.55)
 }
 
 pub fn palette(mode: tdrive_ui.state.ThemeMode) -> Palette {
     match mode {
-        .Dark => Palette {},
+        .Dark => Palette {}
         .Light => Palette {
-            bg: ui.Color.srgb(244, 246, 249, 1.0),
-            panel: ui.Color.srgb(255, 255, 255, 1.0),
-            sidebar: ui.Color.srgb(235, 238, 243, 1.0),
-            card: ui.Color.srgb(248, 250, 252, 1.0),
-            hover: ui.Color.srgb(228, 234, 242, 1.0),
-            text: ui.Color.srgb(24, 28, 34, 1.0),
-            muted: ui.Color.srgb(94, 102, 114, 1.0),
-            accent: ui.Color.srgb(24, 110, 220, 1.0),
-            accent_hover: ui.Color.srgb(44, 126, 232, 1.0),
-            accent_dim: ui.Color.srgb(214, 228, 248, 1.0),
-            danger: ui.Color.srgb(198, 50, 50, 1.0),
-            success: ui.Color.srgb(34, 140, 80, 1.0),
-            warning: ui.Color.srgb(176, 124, 20, 1.0),
-            border: ui.Color.srgb(214, 220, 228, 1.0),
+            canvas: ui.Color.srgb(244, 245, 246, 1.0)
+            panel: ui.Color.srgb(255, 255, 255, 1.0)
+            sidebar: ui.Color.srgb(255, 255, 255, 1.0)
+            surface1: ui.Color.srgb(247, 247, 248, 1.0)
+            surface2: ui.Color.srgb(238, 239, 241, 1.0)
+            surface3: ui.Color.srgb(227, 228, 231, 1.0)
+            text: ui.Color.srgb(11, 12, 14, 1.0)
+            text_soft: ui.Color.srgb(44, 47, 53, 1.0)
+            muted: ui.Color.srgb(93, 98, 107, 1.0)
+            subtle: ui.Color.srgb(97, 102, 111, 1.0)
+            border: ui.Color.srgb(212, 214, 218, 1.0)
+            border_soft: ui.Color.srgb(230, 231, 234, 1.0)
+            accent: ui.Color.srgb(26, 109, 194, 1.0)
+            accent_hover: ui.Color.srgb(21, 95, 169, 1.0)
+            accent_dim: ui.Color.srgb(26, 109, 194, 0.12)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            danger: ui.Color.srgb(201, 48, 63, 1.0)
+            success: ui.Color.srgb(23, 116, 74, 1.0)
+            warning: ui.Color.srgb(143, 84, 0, 1.0)
+            overlay: ui.Color.srgb(11, 12, 14, 0.30)
         },
     }
 }
@@ -50,153 +61,314 @@ pub fn kit_theme(mode: tdrive_ui.state.ThemeMode) -> ui.tokens.Theme {
     }
 }
 
-fn pad(px: f32) -> ui.Insets {
-    ui.Insets { left: px, top: px, right: px, bottom: px }
+fn pad(l: f32, t: f32, r: f32, b: f32) -> ui.Insets {
+    ui.Insets { left: l, top: t, right: r, bottom: b }
 }
 
 pub fn root_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(p.bg) })
-}
-
-pub fn sidebar_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(p.sidebar),
-        pad: pad(10.0),
-        border: .Some(p.border),
-        border_w: 1.0,
-    })
+    v.style(ui.Style { bg: .Some(p.canvas), color: .Some(p.text) })
 }
 
 pub fn panel_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.panel),
-        pad: pad(10.0),
-        radius: 8.0,
-        border: .Some(p.border),
-        border_w: 1.0,
+        bg: .Some(p.panel)
+        color: .Some(p.text)
+        radius: 12.0
+        border: .Some(p.border)
+        border_w: 1.0
+        pad: pad(18.0, 16.0, 18.0, 16.0)
     })
 }
 
-pub fn card_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+pub fn sidebar_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.sidebar), pad: pad(12.0, 12.0, 12.0, 10.0) })
+}
+
+pub fn content_panel_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.card),
-        hover_bg: .Some(p.hover),
-        color: .Some(p.text),
-        pad: pad(8.0),
-        radius: 8.0,
-        border: .Some(p.border),
-        border_w: 1.0,
+        bg: .Some(p.panel)
+        radius: 12.0
+        border: .Some(p.border_soft)
+        border_w: 1.0
+        clip_children: true
     })
 }
 
-pub fn row_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(p.panel),
-        hover_bg: .Some(p.hover),
-        color: .Some(p.text),
-        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
-        radius: 6.0,
-    })
+pub fn topbar_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.panel), pad: pad(14.0, 8.0, 14.0, 8.0) })
 }
 
-pub fn row_selected_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+pub fn search_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.accent_dim),
-        hover_bg: .Some(p.hover),
-        color: .Some(p.text),
-        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
-        radius: 6.0,
-        border: .Some(p.accent),
-        border_w: 1.0,
+        bg: .Some(p.surface1)
+        hover_bg: .Some(p.surface2)
+        color: .Some(p.muted)
+        radius: 8.0
+        border: .Some(p.border_soft)
+        border_w: 1.0
+        pad: pad(10.0, 6.0, 10.0, 6.0)
     })
 }
 
 pub fn nav_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.sidebar),
-        hover_bg: .Some(p.hover),
-        color: .Some(p.text),
-        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
-        radius: 6.0,
+        bg: .Some(p.sidebar)
+        hover_bg: .Some(p.surface2)
+        pressed_bg: .Some(p.surface3)
+        color: .Some(p.muted)
+        hover_color: .Some(p.text)
+        radius: 8.0
+        pad: pad(10.0, 7.0, 10.0, 7.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
     })
 }
 
 pub fn nav_active_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.accent_dim),
-        hover_bg: .Some(p.hover),
-        color: .Some(p.text),
-        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
-        radius: 6.0,
-        border: .Some(p.accent),
-        border_w: 1.0,
+        bg: .Some(p.accent_dim)
+        hover_bg: .Some(p.accent_dim)
+        pressed_bg: .Some(p.accent_dim)
+        color: .Some(p.accent)
+        hover_color: .Some(p.accent)
+        radius: 8.0
+        pad: pad(10.0, 7.0, 10.0, 7.0)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
     })
 }
 
-pub fn heading_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+pub fn section_title_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        color: .Some(p.text),
-        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 },
+        color: .Some(p.subtle)
+        pad: pad(10.0, 6.0, 10.0, 4.0)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
     })
 }
 
-pub fn muted_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+pub fn primary_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        color: .Some(p.muted),
-        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 },
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(p.accent_hover)
+        color: .Some(p.on_accent)
+        hover_color: .Some(p.on_accent)
+        radius: 8.0
+        pad: pad(14.0, 7.0, 14.0, 7.0)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
     })
 }
 
-pub fn crumb_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+pub fn secondary_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.card),
-        hover_bg: .Some(p.hover),
-        color: .Some(p.text),
-        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 },
-        radius: 6.0,
-    })
-}
-
-pub fn accent_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(p.accent),
-        hover_bg: .Some(p.accent_hover),
-        color: .Some(p.on_accent),
-        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 },
-        radius: 6.0,
-    })
-}
-
-pub fn danger_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(p.danger),
-        hover_bg: .Some(p.danger),
-        color: .Some(p.on_accent),
-        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 },
-        radius: 6.0,
+        bg: .Some(p.surface1)
+        hover_bg: .Some(p.surface2)
+        color: .Some(p.text_soft)
+        hover_color: .Some(p.text)
+        radius: 8.0
+        border: .Some(p.border_soft)
+        border_w: 1.0
+        pad: pad(12.0, 6.0, 12.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
     })
 }
 
 pub fn ghost_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.panel),
-        hover_bg: .Some(p.hover),
-        color: .Some(p.text),
-        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
-        radius: 6.0,
-        border: .Some(p.border),
-        border_w: 1.0,
+        bg: .Some(p.surface1)
+        hover_bg: .Some(p.surface2)
+        color: .Some(p.text_soft)
+        hover_color: .Some(p.text)
+        radius: 8.0
+        pad: pad(8.0, 6.0, 8.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+}
+
+pub fn icon_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.surface1)
+        hover_bg: .Some(p.surface2)
+        color: .Some(p.text_soft)
+        hover_color: .Some(p.text)
+        radius: 8.0
+        pad: pad(7.0, 6.0, 7.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+}
+
+pub fn danger_button_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.danger)
+        hover_bg: .Some(p.danger)
+        color: .Some(p.on_accent)
+        radius: 8.0
+        pad: pad(14.0, 7.0, 14.0, 7.0)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
     })
 }
 
 pub fn input_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.card),
-        hover_bg: .Some(p.hover),
-        color: .Some(p.text),
-        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
-        radius: 6.0,
-        border: .Some(p.border),
-        border_w: 1.0,
+        bg: .Some(p.surface1)
+        hover_bg: .Some(p.surface2)
+        color: .Some(p.text)
+        radius: 8.0
+        border: .Some(p.border_soft)
+        border_w: 1.0
+        pad: pad(10.0, 7.0, 10.0, 7.0)
     })
 }
+
+pub fn row_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.panel)
+        hover_bg: .Some(p.surface2)
+        pressed_bg: .Some(p.surface3)
+        color: .Some(p.text)
+        radius: 8.0
+        pad: pad(10.0, 8.0, 10.0, 8.0)
+    })
+}
+
+pub fn row_selected_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.accent_dim)
+        hover_bg: .Some(p.accent_dim)
+        color: .Some(p.text)
+        radius: 8.0
+        border: .Some(p.accent)
+        border_w: 1.0
+        pad: pad(10.0, 8.0, 10.0, 8.0)
+    })
+}
+
+pub fn card_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.surface1)
+        hover_bg: .Some(p.surface2)
+        color: .Some(p.text)
+        radius: 10.0
+        border: .Some(p.border_soft)
+        border_w: 1.0
+        pad: pad(12.0, 10.0, 12.0, 10.0)
+    })
+}
+
+pub fn tile_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.surface2)
+        hover_bg: .Some(p.surface3)
+        color: .Some(p.text)
+        radius: 12.0
+        clip_children: true
+    })
+}
+
+pub fn heading_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.text)
+        pad: pad(0.0, 0.0, 0.0, 0.0)
+        font: ui.Font.sized(22.0, ui.FACE_BOLD)
+    })
+}
+
+pub fn title_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.text)
+        pad: pad(0.0, 0.0, 0.0, 0.0)
+        font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD)
+    })
+}
+
+pub fn name_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.text)
+        pad: pad(0.0, 0.0, 0.0, 0.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+}
+
+pub fn meta_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.muted)
+        pad: pad(0.0, 0.0, 0.0, 0.0)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+}
+
+pub fn subtle_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.subtle)
+        pad: pad(0.0, 0.0, 0.0, 0.0)
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+}
+
+pub fn muted_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.muted)
+        pad: pad(0.0, 0.0, 0.0, 0.0)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+}
+
+pub fn size_cell_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.muted)
+        pad: pad(0.0, 0.0, 0.0, 0.0)
+        font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right)
+    })
+}
+
+pub fn badge_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.surface2)
+        color: .Some(p.text_soft)
+        radius: 999.0
+        pad: pad(8.0, 3.0, 8.0, 3.0)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+}
+
+pub fn accent_badge_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.accent)
+        color: .Some(p.on_accent)
+        radius: 999.0
+        pad: pad(7.0, 2.0, 7.0, 2.0)
+        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+    })
+}
+
+pub fn divider_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.border_soft) })
+}
+
+pub fn icon_chip_style(color: ui.Color, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color)
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        radius: 7.0
+        pad: pad(5.0, 5.0, 5.0, 5.0)
+        font: ui.Font.sized(9.0, ui.FACE_BOLD)
+    })
+}
+
+pub fn table_head_style(p: Palette, mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.subtle)
+        pad: pad(10.0, 8.0, 10.0, 6.0)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+}
+
+pub fn caption_pill_style(mut v: ui.View<tdrive_ui.state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0, 0, 0, 0.56))
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        radius: 999.0
+        pad: pad(8.0, 3.0, 8.0, 3.0)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+}
+
+

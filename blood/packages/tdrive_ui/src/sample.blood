@@ -23,6 +23,8 @@ pub fn sample_state() -> tdrive_ui.state.State {
             },
         ],
         active_drive: 1,
+        section: .MyDrive,
+        show_activity: false,
         path: "/",
         folders: [
             tdrive.core.Folder { id: "d:photos", drive_id: 1, name: "Photos", parent_id: "", revision: 3 },
@@ -204,8 +206,8 @@ pub fn sample_state() -> tdrive_ui.state.State {
                 },
             ],
             anchors: [
-                tdrive.core.GalleryAnchor { month: "December 2026", count: 7 },
-                tdrive.core.GalleryAnchor { month: "November 2026", count: 3 },
+                tdrive.core.GalleryAnchor { month: "June 2026", count: 7 },
+                tdrive.core.GalleryAnchor { month: "May 2026", count: 3 },
             ],
             next_cursor: "cursor-2",
             has_more: true,
