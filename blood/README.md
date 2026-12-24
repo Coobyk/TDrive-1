@@ -82,6 +82,19 @@ blood check
 - The UI is a native `pkg/ui` application over a state/effect reducer; it can
   run with in-memory sample data without a Telegram session.
 
+## Android and mobile
+
+`tdrive_ui` switches to a mobile shell automatically below 720 logical points:
+compact top bar, full-width search, touch-sized file rows, two-column photo
+grid, Activity and Settings tabs, and a bottom tab bar. Android hosts drive the
+same Blood scene through `ui.android.Surface` (added as a dependency of
+`tdrive_ui`).
+
+The native `ui.android` C host and APK packaging steps are documented in
+[android/README.md](android/README.md). An NDK is required to cross-compile the
+APK; the mobile Blood layout itself is covered by `blood test` on a 412×915
+viewport.
+
 ## Limitations
 
 Blood is pre-alpha and its cryptography/TLS are unaudited. This rewrite is not a

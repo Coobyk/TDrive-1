@@ -243,15 +243,20 @@ fn sidebar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<
 }
 
 pub fn draw(s: tdrive_ui.state.State, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let page_w = v.width()
     let p = tdrive_ui.theme.palette(s.theme)
     let th = tdrive_ui.theme.kit_theme(s.theme)
     let root = tdrive_ui.theme.root_style(p, mut v)
     v.col("tdrive-root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root }) { mut v =>
         match tdrive_ui.state.screen(s) {
-            .Startup => auth_screen(s, p, th, mut v),
-            .SignIn => auth_screen(s, p, th, mut v),
-            .VaultUnlock => vault_screen(s, p, th, mut v),
-            .Main => main_screen(s, p, th, mut v),
+            .Startup => auth_screen(s, p, th, page_w, mut v),
+            .SignIn => auth_screen(s, p, th, page_w, mut v),
+            .VaultUnlock => vault_screen(s, p, th, page_w, mut v),
+            .Main => if page_w < 720.0 {
+                mobile_screen(s, p, th, mut v)
+            } else {
+                main_screen(s, p, th, mut v)
+            },
         }
         overlays(s, p, th, mut v)
         toast_bar(s, p, th, mut v)
@@ -269,16 +274,17 @@ fn brand_mark(p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
     }
 }
 
-fn auth_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
+fn auth_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, page_w: f32, mut v: ui.View<tdrive_ui.state.Msg>) {
     let panel = tdrive_ui.theme.panel_style(p, mut v)
     let heading = tdrive_ui.theme.heading_style(p, mut v)
     let muted = tdrive_ui.theme.muted_style(p, mut v)
     let accent = tdrive_ui.theme.primary_button_style(p, mut v)
     let input = tdrive_ui.theme.input_style(p, mut v)
+    let card_w = if page_w < 460.0 { page_w - 32.0 } else { 420.0 }
     v.col("auth-screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0 }) { mut v =>
         brand_mark(p, mut v)
         v.col("auth-card", ui.Box {
-            w: .Fixed { pt: 420.0 }
+            w: .Fixed { pt: card_w }
             h: .Hug
             gap: 12.0
             style: panel
@@ -315,16 +321,17 @@ fn auth_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.toke
     }
 }
 
-fn vault_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
+fn vault_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, page_w: f32, mut v: ui.View<tdrive_ui.state.Msg>) {
     let panel = tdrive_ui.theme.panel_style(p, mut v)
     let heading = tdrive_ui.theme.heading_style(p, mut v)
     let muted = tdrive_ui.theme.muted_style(p, mut v)
     let accent = tdrive_ui.theme.primary_button_style(p, mut v)
     let input = tdrive_ui.theme.input_style(p, mut v)
+    let card_w = if page_w < 460.0 { page_w - 32.0 } else { 420.0 }
     v.col("vault-screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0 }) { mut v =>
         brand_mark(p, mut v)
         v.col("vault-card", ui.Box {
-            w: .Fixed { pt: 420.0 }
+            w: .Fixed { pt: card_w }
             h: .Hug
             gap: 12.0
             style: panel
@@ -950,6 +957,286 @@ fn toast_bar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens
     }
 }
 
+fn mobile_tab_active(s: tdrive_ui.state.State, tab: str) -> bool {
+    if tab == "files" {
+        s.section is .MyDrive || s.section is .Shared || s.section is .Trash
+    } else if tab == "photos" {
+        s.section is .Gallery || s.section is .Media
+    } else if tab == "transfers" {
+        s.section is .Activity
+    } else {
+        s.section is .Settings
+    }
+}
+
+fn mobile_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
+    v.col("mobile-root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        mobile_topbar(s, p, mut v)
+        v.rect("mobile-topbar-divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: tdrive_ui.theme.divider_style(p, mut v) })
+        v.col("mobile-content", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            if s.section is .Gallery || s.section is .Media {
+                mobile_gallery_view(s, p, th, mut v)
+            } else if s.section is .Activity {
+                activity_view(s, p, th, mut v)
+            } else if s.section is .Settings {
+                settings_view(s, p, th, mut v)
+            } else if s.section is .Shared {
+                shared_view(s, p, th, mut v)
+            } else if s.section is .Trash {
+                trash_view(s, p, th, mut v)
+            } else {
+                mobile_browser_view(s, p, th, mut v)
+            }
+        }
+        v.rect("mobile-tab-divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: tdrive_ui.theme.divider_style(p, mut v) })
+        mobile_tabbar(s, p, mut v)
+    }
+}
+
+fn mobile_topbar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let bar = tdrive_ui.theme.topbar_style(p, mut v)
+    let icon = tdrive_ui.theme.icon_button_style(p, mut v)
+    let disabled = tdrive_ui.theme.disabled_button_style(p, mut v)
+    let title = tdrive_ui.theme.title_style(p, mut v)
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let search = tdrive_ui.theme.search_style(p, mut v)
+    let back_style = if s.back_stack.len() > 0 { icon } else { disabled }
+    v.col("mobile-topbar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: bar, pad: pad(12.0, 10.0, 12.0, 8.0) }) { mut v =>
+        v.row("mobile-top-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if s.section is .MyDrive && s.back_stack.len() > 0 {
+                v.button_styled("mobile-back", "←", back_style, tdrive_ui.state.Msg.GoBack)
+            }
+            v.label_styled(location_title(s), title)
+            v.col("mobile-top-spacer", ui.Box { w: .Fill, h: .Hug }) { mut v => }
+            v.button_styled("mobile-upload", "↑", primary, tdrive_ui.state.Msg.UploadFile)
+            v.button_styled("mobile-folder", "+", icon, tdrive_ui.state.Msg.OpenModal(.NewFolder))
+        }
+        v.field("mobile-search", "Search files...", s.search.clone(), ui.FieldSpec {
+            w: .Fill
+            h: .Fixed { pt: 36.0 }
+            font: .None
+            style: search
+        }, { move value => tdrive_ui.state.Msg.SearchChanged(move value) })
+    }
+}
+
+fn mobile_tabbar(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let nav = tdrive_ui.theme.nav_style(p, mut v)
+    let active = tdrive_ui.theme.nav_active_style(p, mut v)
+    let files_style = if mobile_tab_active(s, "files") { active } else { nav }
+    let photos_style = if mobile_tab_active(s, "photos") { active } else { nav }
+    let transfers_style = if mobile_tab_active(s, "transfers") { active } else { nav }
+    let account_style = if mobile_tab_active(s, "account") { active } else { nav }
+    v.row("mobile-tabbar", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, pad: pad(8.0, 6.0, 8.0, 8.0) }) { mut v =>
+        v.button_styled("mobile-tab-files", "Files", files_style, tdrive_ui.state.Msg.ChooseSection(.MyDrive))
+        v.button_styled("mobile-tab-photos", "Photos", photos_style, tdrive_ui.state.Msg.ChooseSection(.Gallery))
+        v.button_styled("mobile-tab-transfers", "Transfers", transfers_style, tdrive_ui.state.Msg.ChooseSection(.Activity))
+        v.button_styled("mobile-tab-account", "Settings", account_style, tdrive_ui.state.Msg.ChooseSection(.Settings))
+    }
+}
+
+fn mobile_file_row(entry: tdrive_ui.state.Entry, s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let row = if entry.id == s.selected {
+        tdrive_ui.theme.row_selected_style(p, mut v)
+    } else {
+        tdrive_ui.theme.row_style(p, mut v)
+    }
+    let chip = tdrive_ui.theme.icon_chip_style(badge_color(entry.name.clone(), entry.is_folder), mut v)
+    let chip_text = chip_text_style(mut v)
+    let name_style = tdrive_ui.theme.name_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let subtle = tdrive_ui.theme.subtle_style(p, mut v)
+    let tag = if entry.is_folder { "DIR" } else { extension_tag(entry.name.clone()) }
+    let sub = if entry.is_folder {
+        "Folder"
+    } else if entry.encrypted {
+        "${short_size(entry.size)} · locked"
+    } else {
+        short_size(entry.size)
+    }
+    v.row("mfile-${entry.id}", ui.Box { w: .Fill, h: .Fixed { pt: 62.0 }, gap: 10.0, align: .Center, style: row, pad: pad(10.0, 8.0, 10.0, 8.0) }) { mut v =>
+        v.row("mfile-chip-${entry.id}", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: chip, pad: pad(5.0, 5.0, 5.0, 5.0) }) { mut v =>
+            v.label_styled(tag, chip_text)
+        }
+        v.col("mfile-text-${entry.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.label_styled(entry.name.clone(), name_style)
+            v.label_styled(sub, meta)
+        }
+        v.label_styled("›", subtle)
+    }
+    if entry.is_folder {
+        v.on_click(tdrive_ui.state.Msg.OpenFolder(entry.id.clone()))
+    } else {
+        v.on_click(tdrive_ui.state.Msg.Select(entry.id.clone()))
+    }
+}
+
+fn mobile_selection_bar(entry: tdrive_ui.state.Entry, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let bar = v.style(ui.Style {
+        bg: .Some(p.surface2)
+        radius: 999.0
+        border: .Some(p.border)
+        border_w: 1.0
+        pad: pad(10.0, 6.0, 10.0, 6.0)
+    })
+    let primary = tdrive_ui.theme.primary_button_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let open_label = if entry.is_folder { "Open" } else { "Preview" }
+    v.row("mobile-selection", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .Center, pad: pad(10.0, 4.0, 10.0, 8.0) }) { mut v =>
+        v.row("mobile-selection-bar", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: bar }) { mut v =>
+            if entry.is_folder {
+                v.button_styled("ms-open", open_label, primary, tdrive_ui.state.Msg.OpenFolder(entry.id.clone()))
+            } else {
+                v.button_styled("ms-open", open_label, primary, tdrive_ui.state.Msg.Preview(entry.id.clone()))
+            }
+            v.button_styled("ms-rename", "Rename", ghost, tdrive_ui.state.Msg.OpenModal(.Rename))
+            v.button_styled("ms-delete", "Delete", ghost, tdrive_ui.state.Msg.OpenModal(.DeleteConfirm))
+            v.button_styled("ms-close", "×", ghost, tdrive_ui.state.Msg.Select(""))
+        }
+    }
+}
+
+fn mobile_browser_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let subtle = tdrive_ui.theme.subtle_style(p, mut v)
+    let meta = tdrive_ui.theme.meta_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let entries = tdrive_ui.state.visible_entries(s)
+    v.col("mobile-browser", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.row("mobile-browser-count", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(14.0, 8.0, 14.0, 4.0) }) { mut v =>
+            v.label_styled("${entries.len()} items", subtle)
+        }
+        if s.loading {
+            v.col("mobile-loading", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: pad(16.0, 14.0, 16.0, 14.0) }) { mut v =>
+                ui.kit.spinner(mut v, "mobile-spinner", 18.0, p.accent)
+                v.label_styled("Loading ${s.path}...", meta)
+            }
+            return
+        }
+        if !s.error.is_empty() {
+            v.col("mobile-error", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: pad(16.0, 14.0, 16.0, 14.0) }) { mut v =>
+                ui.kit.callout(mut v, "mobile-folder-error", .Danger, "Could not load this folder", s.error.clone(), th)
+                v.button_styled("mobile-retry", "Try again", ghost, tdrive_ui.state.Msg.Refresh)
+            }
+            return
+        }
+        if entries.len() == 0 {
+            v.col("mobile-empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                v.label_styled("This folder is empty", tdrive_ui.theme.title_style(p, mut v))
+                v.label_styled("Create a folder or upload a file.", meta)
+                v.button_styled("mobile-empty-folder", "+ Folder", ghost, tdrive_ui.state.Msg.OpenModal(.NewFolder))
+            }
+            return
+        }
+        v.scroll("mobile-entry-scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: pad(10.0, 4.0, 10.0, 10.0) }) { mut v =>
+            for entry in entries {
+                mobile_file_row(entry.clone(), s, p, mut v)
+            }
+        }
+        let selected = tdrive_ui.state.selected_entry(s)
+        if selected is .Some(entry) {
+            mobile_selection_bar(entry.clone(), p, mut v)
+        }
+    }
+}
+
+fn mobile_photo_tile(item: tdrive.core.GalleryItem, p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let tile = tdrive_ui.theme.tile_style(p, mut v)
+    let caption = tdrive_ui.theme.caption_pill_style(mut v)
+    let (sky, mid, ground) = photo_colors(item.name.clone())
+    let sky_st = v.style(ui.Style { bg: .Some(sky) })
+    let mid_st = v.style(ui.Style { bg: .Some(mid) })
+    let ground_st = v.style(ui.Style { bg: .Some(ground) })
+    let sun_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255, 224, 166, 0.86))
+        radius: 14.0
+    })
+    v.stack("mphoto-${item.file_id}", ui.Box { w: .Fill, h: .Fixed { pt: 132.0 }, style: tile }) { mut v =>
+        v.col("mphoto-bg-${item.file_id}", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.rect("mphoto-sky", ui.Box { w: .Fill, h: .Fixed { pt: 74.0 }, style: sky_st })
+            v.rect("mphoto-mid", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, style: mid_st })
+            v.rect("mphoto-ground", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, style: ground_st })
+        }
+        v.row("mphoto-sun-row", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, pad: pad(10.0, 10.0, 10.0, 0.0), justify: .End, align: .Start }) { mut v =>
+            v.rect("mphoto-sun", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: sun_st })
+        }
+        v.col("mphoto-overlay-${item.file_id}", ui.Box { w: .Fill, h: .Fill, gap: 0.0, justify: .SpaceBetween, pad: pad(8.0, 8.0, 8.0, 8.0) }) { mut v =>
+            v.row("mphoto-top", ui.Box { w: .Fill, h: .Hug, gap: 4.0, justify: .End }) { mut v =>
+                if item.encrypted {
+                    v.label_styled("locked", caption)
+                }
+                if item.kind is .Video {
+                    v.label_styled("▶", caption)
+                }
+            }
+            v.row("mphoto-bottom", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.label_styled(item.name.clone(), caption)
+            }
+        }
+    }
+    v.on_click(tdrive_ui.state.Msg.Preview(item.file_id.clone()))
+}
+
+fn mobile_gallery_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let heading = tdrive_ui.theme.heading_style(p, mut v)
+    let title = tdrive_ui.theme.title_style(p, mut v)
+    let subtle = tdrive_ui.theme.subtle_style(p, mut v)
+    let ghost = tdrive_ui.theme.ghost_button_style(p, mut v)
+    let raw_items = tdrive_ui.state.gallery_page_items(s)
+    let needle = std.text.lower(s.search.trim())
+    let items: Vec<tdrive.core.GalleryItem> = []
+    for item in raw_items {
+        if needle.is_empty() || std.text.lower(item.name.clone()).contains(needle) {
+            items.push(item.clone())
+        }
+    }
+    v.col("mobile-gallery", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.row("mobile-gallery-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(14.0, 10.0, 14.0, 4.0) }) { mut v =>
+            v.label_styled("Photos", heading)
+            v.label_styled("${items.len()} items", subtle)
+        }
+        if items.len() == 0 {
+            v.col("mobile-gallery-empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                v.label_styled("No photos or videos yet", title)
+                v.label_styled("Upload media to fill the timeline.", subtle)
+            }
+        } else {
+            v.scroll("mobile-gallery-scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: pad(14.0, 4.0, 14.0, 12.0) }) { mut v =>
+                let start: u64 = 0
+                let group: u64 = 0
+                while start < items.len() {
+                    let anchor_count = s.gallery.anchors.len()
+                    let month = if group < anchor_count {
+                        s.gallery.anchors[group].month.clone()
+                    } else {
+                        "Recent"
+                    }
+                    v.row("mobile-month-${start}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(0.0, 8.0, 0.0, 8.0) }) { mut v =>
+                        v.label_styled(month, title)
+                    }
+                    let end = if start + 2 < items.len() { start + 2 } else { items.len() }
+                    v.row("mobile-gallery-row-${start}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: pad(0.0, 0.0, 0.0, 10.0) }) { mut v =>
+                        let i = start
+                        while i < end {
+                            mobile_photo_tile(items[i].clone(), p, mut v)
+                            i += 1
+                        }
+                        if end - start < 2 {
+                            v.col("mobile-gallery-spacer", ui.Box { w: .Fill, h: .Fixed { pt: 132.0 }, gap: 0.0 }) { mut v => }
+                        }
+                    }
+                    start = end
+                    group += 1
+                }
+                if s.gallery.has_more {
+                    v.row("mobile-gallery-more-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .Center, pad: pad(0.0, 8.0, 0.0, 0.0) }) { mut v =>
+                        v.button_styled("mobile-gallery-more", "Load more", ghost, tdrive_ui.state.Msg.GalleryLoadMore)
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "draws every screen and modal without trapping" {
     let empty = ui.View.new<tdrive_ui.state.Msg>(64, 1200.0, 800.0)
     tdrive_ui.view.draw(tdrive_ui.state.State {}, mut empty)
@@ -991,6 +1278,22 @@ test "enabled sections and samples remain coherent" {
     assert tdrive_ui.state.visible_entries(sample).len() >= 3
     assert tdrive_ui.view.section_label(.Gallery) == "Photos"
     assert tdrive_ui.view.short_size(2048) == "2 KB"
+}
+
+test "draws the mobile shell and gallery without trapping" {
+    let sample = tdrive_ui.sample.sample_state()
+    let phone = ui.View.new<tdrive_ui.state.Msg>(64, 412.0, 915.0)
+    tdrive_ui.view.draw(sample, mut phone)
+
+    let gallery = tdrive_ui.sample.sample_state()
+    gallery.section = .Gallery
+    let phone_gallery = ui.View.new<tdrive_ui.state.Msg>(64, 412.0, 915.0)
+    tdrive_ui.view.draw(gallery, mut phone_gallery)
+
+    let settings = tdrive_ui.sample.sample_state()
+    settings.section = .Settings
+    let phone_settings = ui.View.new<tdrive_ui.state.Msg>(64, 412.0, 915.0)
+    tdrive_ui.view.draw(settings, mut phone_settings)
 }
 
 
