@@ -54,8 +54,8 @@ jobs:
           - os: windows-latest
             platform: windows/amd64
 
-          - os: macos-26
-            platform: darwin/arm64
+          - os: macos-15-intel
+            platform: darwin/amd64
 
     steps:
       - name: Checkout
@@ -249,11 +249,12 @@ jobs:
         run: |
           mkdir -p dist
           APP_PATH="build/bin/TDrive.app"
+          ARCH="$(uname -m)"
 
           echo "Packaging application from: $APP_PATH"
           ./scripts/package-mpv-darwin.sh "$APP_PATH" "${TDRIVE_MPV_TEST_VERSION:-}"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/TDrive-${TDRIVE_ARTIFACT_VERSION}-macos-arm64.zip"
-          hdiutil create -volname "TDrive" -srcfolder "$APP_PATH" -ov -format UDZO "dist/TDrive-${TDRIVE_ARTIFACT_VERSION}-macos-arm64.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/TDrive-${TDRIVE_ARTIFACT_VERSION}-macos-${ARCH}.zip"
+          hdiutil create -volname "TDrive" -srcfolder "$APP_PATH" -ov -format UDZO "dist/TDrive-${TDRIVE_ARTIFACT_VERSION}-macos-${ARCH}.dmg"
 
       - name: Package CLI (macOS/Linux)
         if: runner.os != 'Windows'
