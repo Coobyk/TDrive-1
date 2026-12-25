@@ -54,7 +54,7 @@ jobs:
           - os: windows-latest
             platform: windows/amd64
 
-          - os: macos-15
+          - os: macos-26
             platform: darwin/arm64
 
     steps:
