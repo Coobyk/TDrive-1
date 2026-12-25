@@ -22,6 +22,7 @@ pub enum Command {
     RestoreSession
     LoadFolder(i64, str)
     Refresh
+    SignOut
     Stop
 }
 
@@ -29,6 +30,7 @@ pub enum Event {
     CodeSent
     PasswordRequired(str)
     SignedIn
+    SignedOut
     Failed(str)
     Drives(Vec<tdrive.core.Drive>, i64)
     Listing(i64, str, Vec<tdrive.core.Folder>, Vec<tdrive.core.FileEntry>)
@@ -604,12 +606,27 @@ priv fn restore_step(events: std.sync.Shared<std.sync.Mutex<Vec<Event>>>, mut w:
     }
 }
 
+/// Forget the saved session and drop the connection.
+priv fn sign_out_step(mut w: Worker) needs { std.sys.Fs } {
+    let path = session_path(w.files_dir)
+    if !path.is_empty() {
+        let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    }
+    w.client = .None
+    w.session = .None
+    w.authorized = false
+    w.synced = false
+    w.projector = .None
+    w.drive_id = 0
+    w.loaded_key = ""
+}
+
 /// Worker loop: pull queued commands and publish their results.
 pub fn run(
     move commands: std.sync.Shared<std.sync.Mutex<Vec<Command>>>,
     move events: std.sync.Shared<std.sync.Mutex<Vec<Event>>>,
     files_dir: str,
-) needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock } {
+) needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let w = Worker { files_dir: files_dir.clone() }
     restore_step(events, mut w)
     let running = true
@@ -647,6 +664,10 @@ pub fn run(
                         if w.synced {
                             sync_drive(events, mut w)
                         }
+                    }
+                    .SignOut => {
+                        sign_out_step(mut w)
+                        push_event(events, .SignedOut)
                     }
                     .Stop => running = false
                 }

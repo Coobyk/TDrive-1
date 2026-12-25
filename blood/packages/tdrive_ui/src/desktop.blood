@@ -24,17 +24,30 @@ pub fn apply_event(mut s: tdrive_ui.state.State, move ev: tdrive_ui.live.Event) 
         .CodeSent => {
             s.auth = .WaitingCode
             s.auth_error = ""
+            s.auth_status = ""
         }
         .PasswordRequired(hint) => {
             let _ = tdrive_ui.state.update(mut s, tdrive_ui.state.Msg.AuthPasswordRequired(hint))
         }
         .SignedIn => {
             let _ = tdrive_ui.state.update(mut s, tdrive_ui.state.Msg.AuthDone(true))
+            s.loading = true
         }
         .Failed(message) => {
             s.auth = .Failed
             s.auth_error = message.clone()
+            s.auth_status = ""
             s.push_toast(.Danger, message)
+        }
+        .SignedOut => {
+            s.auth = .Unconfigured
+            s.auth_status = ""
+            s.drives = []
+            s.active_drive = 0
+            s.folder_id = ""
+            s.folders = []
+            s.files = []
+            s.loading = false
         }
         .Drives(drives, active) => {
             s.drives = drives
@@ -68,6 +81,12 @@ pub fn dispatch_effects(
     }
     if fx.auth_password_submit {
         tdrive_ui.live.enqueue(commands, .SubmitPassword(s.auth_password.clone()))
+    }
+    if fx.sign_out {
+        tdrive_ui.live.enqueue(commands, .SignOut)
+    }
+    if fx.refresh {
+        tdrive_ui.live.enqueue(commands, .Refresh)
     }
     if fx.load is .Some(load) {
         tdrive_ui.live.enqueue(commands, .LoadFolder(load.drive_id, s.folder_id.clone()))

@@ -329,8 +329,14 @@ fn auth_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.toke
                     v.button_styled("auth-verify", "Verify code", accent, tdrive_ui.state.Msg.AuthVerifyCode)
                 }
             }
+            if !s.auth_status.is_empty() {
+                v.row("auth-busy", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.spinner(mut v, "auth-spinner", 16.0, p.accent)
+                    v.label_styled(s.auth_status.clone(), muted)
+                }
+            }
             if !s.auth_error.is_empty() {
-                v.label_styled(s.auth_error.clone(), muted)
+                ui.kit.callout(mut v, "auth-error", .Danger, "Sign-in failed", s.auth_error.clone(), th)
             }
             if page_w < 720.0 {
                 auth_keypad(p, mut v)
@@ -796,6 +802,12 @@ fn settings_view(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.to
                 v.label_styled("Activity drawer", meta)
                 v.button_styled("settings-activity-toggle", if s.show_activity { "Hide" } else { "Show" }, ghost, tdrive_ui.state.Msg.ToggleActivity)
             }
+        }
+        v.col("settings-account", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+            v.label_styled("Account", title)
+            v.label_styled("Signed in to Telegram", meta)
+            v.label_styled("Signing out removes the saved session from this device.", meta)
+            v.button_styled("settings-sign-out", "Sign out", ghost, tdrive_ui.state.Msg.SignOut)
         }
         v.col("settings-vault", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
             v.label_styled("Vault", title)

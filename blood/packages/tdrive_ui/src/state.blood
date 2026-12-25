@@ -114,6 +114,8 @@ pub struct Effects {
     pub auth_start: bool = false
     pub auth_code_submit: bool = false
     pub auth_password_submit: bool = false
+    pub sign_out: bool = false
+    pub refresh: bool = false
     pub vault_unlock: Option<str> = .None
     pub load: Option<FolderLoad> = .None
     pub search: Option<str> = .None
@@ -142,6 +144,7 @@ pub enum Msg {
     AuthPasswordRequired(str)
     AuthPasswordChanged(str)
     AuthPasswordSubmit
+    SignOut
     VaultUnlock
     VaultPasswordChanged(str)
     VaultUnlocked(bool)
@@ -190,6 +193,7 @@ pub struct State {
     pub auth_code: str = ""
     pub auth_password: str = ""
     pub auth_error: str = ""
+    pub auth_status: str = ""
     pub vault: tdrive.core.VaultStatus = tdrive.core.VaultStatus {}
     pub vault_password: str = ""
     pub vault_error: str = ""
@@ -608,6 +612,7 @@ pub fn update(mut s: State, move msg: Msg) -> Effects {
             } else {
                 s.auth = .WaitingCode
                 s.auth_error = ""
+                s.auth_status = "Sending login code..."
                 fx.auth_start = true
             }
         }
@@ -654,12 +659,14 @@ pub fn update(mut s: State, move msg: Msg) -> Effects {
                 s.auth_error = "Enter the login code"
             } else {
                 s.auth_error = ""
+                s.auth_status = "Checking your code..."
                 fx.auth_code_submit = true
             }
         }
         Msg.AuthPasswordRequired(hint) => {
             s.auth = .WaitingPassword
             s.auth_error = ""
+            s.auth_status = ""
             if !hint.is_empty() {
                 s.push_toast(.Info, "Two-step password hint: $hint")
             }
@@ -672,10 +679,12 @@ pub fn update(mut s: State, move msg: Msg) -> Effects {
                 s.auth_error = "Enter your Telegram password"
             } else {
                 s.auth_error = ""
+                s.auth_status = "Signing in..."
                 fx.auth_password_submit = true
             }
         }
         Msg.AuthDone(ok) => {
+            s.auth_status = ""
             if ok {
                 s.auth = .SignedIn
                 s.auth_error = ""
@@ -686,6 +695,28 @@ pub fn update(mut s: State, move msg: Msg) -> Effects {
                 s.auth_error = "Authentication failed"
                 s.push_toast(.Danger, "Authentication failed")
             }
+        }
+        Msg.SignOut => {
+            s.auth = .Unconfigured
+            s.auth_status = ""
+            s.auth_code = ""
+            s.auth_password = ""
+            s.auth_error = ""
+            s.drives = []
+            s.active_drive = 0
+            s.section = .MyDrive
+            s.path = "/"
+            s.folder_id = ""
+            s.folders = []
+            s.files = []
+            s.selected = ""
+            s.loading = false
+            s.error = ""
+            s.preview_id = ""
+            s.gallery = tdrive.core.GalleryPage {}
+            s.gallery_page = 0
+            s.push_toast(.Info, "Signed out")
+            fx.sign_out = true
         }
         Msg.VaultUnlock => {
             let password = s.vault_password.clone()
@@ -770,6 +801,7 @@ pub fn update(mut s: State, move msg: Msg) -> Effects {
             s.loading = true
             s.error = ""
             fx.load = .Some(FolderLoad { drive_id: s.active_drive, path: s.path.clone() })
+            fx.refresh = true
             s.push_toast(.Info, "Refreshing folder")
         }
         Msg.ToggleActivity => {
@@ -1111,6 +1143,49 @@ test "verification and password submit emit integration effects" {
     let prompted = tdrive_ui.state.State { auth: .WaitingCode }
     tdrive_ui.state.update(mut prompted, Msg.AuthPasswordRequired("CM2009"))
     assert prompted.auth is .WaitingPassword
+    assert prompted.auth_status.is_empty()
+}
+
+test "sign in shows progress until the auth step settles" {
+    let s = tdrive_ui.state.State { auth_phone: "+491234" }
+    tdrive_ui.state.update(mut s, Msg.SignIn)
+    assert s.auth_status == "Sending login code..."
+    let code = tdrive_ui.state.State { auth: .WaitingCode, auth_code: "12345" }
+    tdrive_ui.state.update(mut code, Msg.AuthVerifyCode)
+    assert code.auth_status == "Checking your code..."
+    let pw = tdrive_ui.state.State { auth: .WaitingPassword, auth_password: "pw" }
+    tdrive_ui.state.update(mut pw, Msg.AuthPasswordSubmit)
+    assert pw.auth_status == "Signing in..."
+    tdrive_ui.state.update(mut pw, Msg.AuthDone(false))
+    assert pw.auth_status.is_empty()
+}
+
+test "sign out clears the session and emits an effect" {
+    let s = tdrive_ui.state.State {
+        auth: .SignedIn,
+        active_drive: 7,
+        path: "/Docs",
+        folder_id: "d:docs",
+        drives: [tdrive.core.Drive { id: 7 }],
+        folders: [tdrive.core.Folder { id: "d:docs", drive_id: 7, name: "Docs" }],
+        files: [tdrive.core.FileEntry { id: "f:a", drive_id: 7, name: "a.txt" }],
+    }
+    let fx = tdrive_ui.state.update(mut s, Msg.SignOut)
+    assert fx.sign_out
+    assert s.auth is .Unconfigured
+    assert s.drives.len() == 0u64
+    assert s.folders.len() == 0u64
+    assert s.files.len() == 0u64
+    assert s.active_drive == 0
+    assert s.path == "/"
+    assert tdrive_ui.state.screen(s) is .Startup
+}
+
+test "refresh asks the backend to resync" {
+    let s = tdrive_ui.state.State { auth: .SignedIn, active_drive: 7 }
+    let fx = tdrive_ui.state.update(mut s, Msg.Refresh)
+    assert fx.refresh
+    assert fx.load is .Some
 }
 
 test "breadcrumb splits normalized paths" {
