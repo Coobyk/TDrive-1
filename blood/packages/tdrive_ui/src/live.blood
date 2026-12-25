@@ -660,6 +660,40 @@ pub fn run(
     std.sync.Shared.release_mutex<Vec<Event>>(move events)
 }
 
+test "commands are taken in order until empty" {
+    let commands = std.sync.Shared.new_mutex<Vec<Command>>(Vec.new<Command>())
+    enqueue(commands, .SendCode("+1555"))
+    enqueue(commands, .SubmitCode("12345"))
+    let first = take_command(commands)
+    assert first is .Some
+    let second = take_command(commands)
+    assert second is .Some
+    let none = take_command(commands)
+    assert none is .None
+    std.sync.Shared.release_mutex<Vec<Command>>(move commands)
+}
+
+test "drain_events returns every queued event and empties the queue" {
+    let events = std.sync.Shared.new_mutex<Vec<Event>>(Vec.new<Event>())
+    push_event(events, .CodeSent)
+    push_event(events, .PasswordRequired("hint"))
+    let drained = drain_events(events)
+    assert drained.len() == 2u64
+    let again = drain_events(events)
+    assert again.len() == 0u64
+    std.sync.Shared.release_mutex<Vec<Event>>(move events)
+}
+
+test "login outcomes map to events" {
+    let failed = login_event(.Failed("nope"))
+    assert failed is .Failed
+    let password = login_event(.PasswordRequired("hint"))
+    assert password is .PasswordRequired
+    let signed = login_event(.SignedIn)
+    assert signed is .SignedIn
+}
+
+
 
 
 
