@@ -4,8 +4,14 @@ Package {
     entry: "tdrive_ui.main"
     deps: [
         Dep { name: "core", source: .Path { path: "../core" } },
+        Dep { name: "tg_live", source: .Path { path: "../tg_live" } },
+        Dep { name: "tg_client", source: .Path { path: "../tg_client" } },
+        Dep { name: "tg_protocol", source: .Path { path: "../tg_protocol" } },
+        Dep { name: "sync", source: .Path { path: "../sync" } },
+        Dep { name: "projection", source: .Path { path: "../projection" } },
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
         Dep { name: "ui.android", source: .Blood, allow_ffi: true },
     ]
+    ffi: Ffi {}
 }

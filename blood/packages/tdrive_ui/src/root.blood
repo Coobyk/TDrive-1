@@ -2,19 +2,54 @@
 
 namespace tdrive_ui
 
-fn apply(mut s: tdrive_ui.state.State, move msg: tdrive_ui.state.Msg, mut _cmds: ui.Cmds<tdrive_ui.state.Msg>) {
-    let _effects = tdrive_ui.state.update(mut s, move msg)
-}
-
-pub fn main() -> u8 {
-    provide { ui.WindowHost } {
-        ui.app.run(
-            "TDrive",
-            1280.0,
-            820.0,
-            tdrive_ui.sample.sample_state(),
-            tdrive_ui.view.draw,
-            apply,
-        )
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        provide { ui.WindowHost } {
+            let home = tdrive_ui.desktop.data_dir()
+            let commands = std.sync.Shared.new_mutex<Vec<tdrive_ui.live.Command>>(Vec.new<tdrive_ui.live.Command>())
+            let events = std.sync.Shared.new_mutex<Vec<tdrive_ui.live.Event>>(Vec.new<tdrive_ui.live.Event>())
+            let state = tdrive_ui.state.State {}
+            let last_key = ""
+            let r = ui.app.Runner.open<ui.app.Main, tdrive_ui.state.Msg>()
+            defer r.close()
+            scope {
+                let task = fork {
+                    tdrive_ui.live.run(move commands.share(), move events.share(), home.clone())
+                }
+                let running = true
+                while running {
+                    let next = r.next(
+                        mut state,
+                        |_s, mut shell| {
+                            shell.window(ui.app.MAIN, "TDrive", 1280.0, 820.0)
+                            shell.every("poll", std.time.millis(80), tdrive_ui.state.Msg.Tick)
+                        },
+                        |_id, s, mut v| {
+                            tdrive_ui.view.draw(s, mut v)
+                        },
+                        |mut s, move msg, mut _cmds| {
+                            let fx = tdrive_ui.state.update(mut s, move msg)
+                            tdrive_ui.desktop.dispatch_effects(s, fx, commands)
+                            let pending = tdrive_ui.live.drain_events(events)
+                            for ev in pending {
+                                tdrive_ui.desktop.apply_event(mut s, ev.clone())
+                            }
+                            last_key = tdrive_ui.desktop.next_load_key(s, commands, last_key)
+                        },
+                    )
+                    if !next {
+                        running = false
+                    }
+                }
+                tdrive_ui.live.enqueue(commands, .Stop)
+                std.tasks.Task.join_ok<()>(move task)
+            }
+            std.sync.Shared.release_mutex<Vec<tdrive_ui.live.Command>>(move commands)
+            std.sync.Shared.release_mutex<Vec<tdrive_ui.live.Event>>(move events)
+            0u8
+        }
+    }
     }
 }
+

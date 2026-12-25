@@ -1,0 +1,150 @@
+//! Desktop shell glue between the reducer and the live Telegram backend.
+//!
+//! `apply_event` folds worker events into the UI state, `dispatch_effects`
+//! turns reducer effects into worker commands and `next_load_key` tracks the
+//! folder the shell most recently requested so a changed folder triggers one
+//! `LoadFolder` command.
+
+namespace tdrive_ui.desktop
+
+pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let xdg = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+    let dir = if !xdg.is_empty() {
+        std.path.join(xdg, "tdrive")
+    } else {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        if home.is_empty() { "tdrive" } else { "${home}/.local/share/tdrive" }
+    }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    dir
+}
+
+pub fn apply_event(mut s: tdrive_ui.state.State, move ev: tdrive_ui.live.Event) {
+    match ev {
+        .CodeSent => {
+            s.auth = .WaitingCode
+            s.auth_error = ""
+        }
+        .PasswordRequired(hint) => {
+            let _ = tdrive_ui.state.update(mut s, tdrive_ui.state.Msg.AuthPasswordRequired(hint))
+        }
+        .SignedIn => {
+            let _ = tdrive_ui.state.update(mut s, tdrive_ui.state.Msg.AuthDone(true))
+        }
+        .Failed(message) => {
+            s.auth = .Failed
+            s.auth_error = message.clone()
+            s.push_toast(.Danger, message)
+        }
+        .Drives(drives, active) => {
+            s.drives = drives
+            s.active_drive = active
+            s.auth = .SignedIn
+            s.loading = true
+        }
+        .Listing(drive_id, folder_id, folders, files) => {
+            if drive_id == s.active_drive && folder_id == s.folder_id {
+                s.folders = folders
+                s.files = files
+                s.loading = false
+            }
+        }
+        .SyncFailed(message) => {
+            s.push_toast(.Warn, message)
+        }
+    }
+}
+
+pub fn dispatch_effects(
+    s: tdrive_ui.state.State,
+    fx: tdrive_ui.state.Effects,
+    commands: std.sync.Shared<std.sync.Mutex<Vec<tdrive_ui.live.Command>>>,
+) {
+    if fx.auth_start {
+        tdrive_ui.live.enqueue(commands, .SendCode(s.auth_phone.clone()))
+    }
+    if fx.auth_code_submit {
+        tdrive_ui.live.enqueue(commands, .SubmitCode(s.auth_code.clone()))
+    }
+    if fx.auth_password_submit {
+        tdrive_ui.live.enqueue(commands, .SubmitPassword(s.auth_password.clone()))
+    }
+    if fx.load is .Some(load) {
+        tdrive_ui.live.enqueue(commands, .LoadFolder(load.drive_id, s.folder_id.clone()))
+    }
+}
+
+pub fn next_load_key(
+    s: tdrive_ui.state.State,
+    commands: std.sync.Shared<std.sync.Mutex<Vec<tdrive_ui.live.Command>>>,
+    last_key: str,
+) -> str {
+    if !(s.auth is .SignedIn) {
+        return last_key.clone()
+    }
+    if s.active_drive == 0 && s.folder_id.is_empty() {
+        return last_key.clone()
+    }
+    let key = "${s.active_drive}:${s.folder_id}"
+    if key == last_key {
+        return last_key.clone()
+    }
+    tdrive_ui.live.enqueue(commands, .LoadFolder(s.active_drive, s.folder_id.clone()))
+    key
+}
+
+test "login events update the auth screen" {
+    let s = tdrive_ui.state.State {}
+    apply_event(mut s, tdrive_ui.live.Event.CodeSent)
+    assert s.auth is .WaitingCode
+    apply_event(mut s, tdrive_ui.live.Event.PasswordRequired("hint"))
+    assert s.auth is .WaitingPassword
+    assert s.toasts.len() == 1u64
+    apply_event(mut s, tdrive_ui.live.Event.SignedIn)
+    assert s.auth is .SignedIn
+    apply_event(mut s, tdrive_ui.live.Event.Failed("bad code"))
+    assert s.auth is .Failed
+    assert s.auth_error == "bad code"
+}
+
+test "drives and listings reach the browser" {
+    let s = tdrive_ui.state.State {}
+    apply_event(mut s, tdrive_ui.live.Event.Drives([tdrive.core.Drive { id: 7, title: "TDrive" }], 7))
+    assert s.drives.len() == 1u64
+    assert s.active_drive == 7
+    assert s.loading
+    let folders: Vec<tdrive.core.Folder> = [tdrive.core.Folder { id: "d:a", drive_id: 7, name: "Docs" }]
+    let files: Vec<tdrive.core.FileEntry> = [tdrive.core.FileEntry { id: "f:a", drive_id: 7, name: "readme.txt" }]
+    apply_event(mut s, tdrive_ui.live.Event.Listing(7, "", folders, files))
+    assert s.folders.len() == 1u64
+    assert s.files.len() == 1u64
+    assert !s.loading
+}
+
+test "effects enqueue one backend command each" {
+    let commands = std.sync.Shared.new_mutex<Vec<tdrive_ui.live.Command>>(Vec.new<tdrive_ui.live.Command>())
+    let s = tdrive_ui.state.State { auth_phone: "+15551234", auth_code: "12345", auth_password: "pw" }
+    dispatch_effects(s, tdrive_ui.state.Effects { auth_start: true }, commands)
+    dispatch_effects(s, tdrive_ui.state.Effects { auth_code_submit: true }, commands)
+    dispatch_effects(s, tdrive_ui.state.Effects { auth_password_submit: true }, commands)
+    let n = std.sync.Shared.with_mutex<Vec<tdrive_ui.live.Command>, u64>(commands, |mut q: Vec<tdrive_ui.live.Command>| -> u64 {
+        q.len()
+    })
+    assert n == 3u64
+    std.sync.Shared.release_mutex<Vec<tdrive_ui.live.Command>>(move commands)
+}
+
+test "folder changes request one load each" {
+    let commands = std.sync.Shared.new_mutex<Vec<tdrive_ui.live.Command>>(Vec.new<tdrive_ui.live.Command>())
+    let s = tdrive_ui.state.State { auth: .SignedIn, active_drive: 7, folder_id: "d:a", loading: true }
+    let key = next_load_key(s, commands, "")
+    assert key == "7:d:a"
+    let again = next_load_key(s, commands, key)
+    assert again == "7:d:a"
+    let n = std.sync.Shared.with_mutex<Vec<tdrive_ui.live.Command>, u64>(commands, |mut q: Vec<tdrive_ui.live.Command>| -> u64 {
+        q.len()
+    })
+    assert n == 1u64
+    std.sync.Shared.release_mutex<Vec<tdrive_ui.live.Command>>(move commands)
+}
+
