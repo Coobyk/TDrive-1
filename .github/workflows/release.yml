@@ -251,7 +251,7 @@ jobs:
           APP_PATH="build/bin/TDrive.app"
 
           echo "Packaging application from: $APP_PATH"
-          ./scripts/package-mpv-darwin.sh "$APP_PATH"
+          ./scripts/package-mpv-darwin.sh "$APP_PATH" "${TDRIVE_MPV_TEST_VERSION:-}"
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/TDrive-${TDRIVE_ARTIFACT_VERSION}-macos-arm64.zip"
           hdiutil create -volname "TDrive" -srcfolder "$APP_PATH" -ov -format UDZO "dist/TDrive-${TDRIVE_ARTIFACT_VERSION}-macos-arm64.dmg"
 
