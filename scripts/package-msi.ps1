@@ -105,7 +105,7 @@ $featureRefs
 
     $outDir = Split-Path -Parent $OutputPath
     if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
-    & $light -nologo -sice:ICE61 -out $OutputPath @objects
+    & $light -nologo -sice:ICE38 -sice:ICE64 -sice:ICE91 -out $OutputPath @objects
     if ($LASTEXITCODE -ne 0) { Fail "light failed" }
     if (-not (Test-Path -LiteralPath $OutputPath -PathType Leaf)) { Fail "$OutputPath was not created" }
     Write-Host "Created $OutputPath"
