@@ -9,6 +9,7 @@ Package {
         Dep { name: "tg_protocol", source: .Path { path: "../tg_protocol" } },
         Dep { name: "sync", source: .Path { path: "../sync" } },
         Dep { name: "projection", source: .Path { path: "../projection" } },
+        Dep { name: "gallery", source: .Path { path: "../gallery" } },
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
         Dep { name: "ui.android", source: .Blood, allow_ffi: true },

@@ -21,6 +21,8 @@ pub enum Command {
     SubmitPassword(str)
     RestoreSession
     LoadFolder(i64, str)
+    LoadGallery(i64)
+    Search(i64, str)
     Refresh
     SignOut
     Stop
@@ -34,6 +36,8 @@ pub enum Event {
     Failed(str)
     Drives(Vec<tdrive.core.Drive>, i64)
     Listing(i64, str, Vec<tdrive.core.Folder>, Vec<tdrive.core.FileEntry>)
+    Gallery(tdrive.core.GalleryPage)
+    SearchResults(str, Vec<tdrive.projection.SearchHit>)
     SyncFailed(str)
 }
 
@@ -515,6 +519,31 @@ fn channel_drives(channels: Vec<tdrive.tg_client.ChannelInfo>) -> Vec<tdrive.cor
     out
 }
 
+/// Build a newest-first gallery page from the projected files of a drive.
+fn gallery_page_of(projector: tdrive.projection.Projector, drive_id: i64) -> tdrive.core.GalleryPage {
+    let index = tdrive.gallery.GalleryIndex.new(1i64, drive_id, "g1")
+    let hits = projector.search(drive_id, "", 0u64)
+    for hit in hits {
+        if hit.is_folder {
+            continue
+        }
+        let kind = tdrive.gallery.classify_media("", hit.name.clone())
+        if kind is .Other {
+            continue
+        }
+        let _ = index.upsert(tdrive.gallery.GalleryMeta {
+            file_id: hit.object_id.clone()
+            drive_id: drive_id
+            folder_id: hit.parent_id.clone()
+            name: hit.name.clone()
+            kind: kind
+            size: hit.size
+            upload_time: hit.upload_time
+        })
+    }
+    tdrive.gallery.GalleryIndex.page(index, "", 0u64, tdrive.gallery.default_filter())
+}
+
 priv fn list_into(events: std.sync.Shared<std.sync.Mutex<Vec<Event>>>, mut w: Worker, drive_id: i64, folder_id: str) {
     let projector = match w.projector {
         .Some(p) => p
@@ -659,6 +688,20 @@ pub fn run(
                         if w.synced {
                             list_into(events, mut w, drive_id, folder_id)
                         }
+                    }
+                    .LoadGallery(drive_id) => {
+                        let page = match w.projector {
+                            .Some(p) => gallery_page_of(p, drive_id)
+                            .None => tdrive.core.GalleryPage {}
+                        }
+                        push_event(events, .Gallery(page))
+                    }
+                    .Search(drive_id, query) => {
+                        let hits: Vec<tdrive.projection.SearchHit> = match w.projector {
+                            .Some(p) => p.search(drive_id, query.clone(), 128u64)
+                            .None => []
+                        }
+                        push_event(events, .SearchResults(query, hits))
                     }
                     .Refresh => {
                         if w.synced {

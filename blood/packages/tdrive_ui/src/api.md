@@ -6,8 +6,8 @@ function over `ui.app.run`.
 ## Entry points
 
 - `tdrive_ui.main() -> u8` — opens the native window. `0` clean exit, `2` if the
-  window cannot be opened. It uses `tdrive_ui.sample.sample_state()` so the
-  shell runs standalone without a Telegram session.
+  window cannot be opened. It restores the saved theme, forks the live Telegram
+  worker in `tdrive_ui.live` and starts at the sign-in screen.
 - `tdrive_ui.view.draw(s: tdrive_ui.state.State, mut v: ui.View<tdrive_ui.state.Msg>)`
   — renders auth, vault unlock, the three-pane browser, gallery, activity,
   settings, details, dialogs and toasts.
@@ -15,7 +15,12 @@ function over `ui.app.run`.
   — the pure reducer. It mutates presentation state and returns integration
   intents in `Effects`; it performs no I/O.
 - `tdrive_ui.sample.sample_state() -> State` — sample drives, folders, files,
-  transfers and gallery items.
+  transfers and gallery items (used by tests and previews).
+- `tdrive_ui.live` — the background worker: queues commands, owns the MTProto
+  connection/session/projector and publishes login, drive, listing, gallery and
+  search events.
+- `tdrive_ui.desktop` — glue between reducer effects and worker commands, plus
+  theme preference persistence (`load_theme` / `save_theme`).
 
 ## Screens
 
@@ -25,9 +30,10 @@ or `Main` from `AuthState` and `VaultStatus`.
 ## Effects
 
 `Effects` carries integration intents for the host: `load` (folder request),
-`auth_start` / `auth_code_submit`, `vault_unlock`, `search`, `retry`, `cancel`,
-`begin_upload`, `create_folder`, `rename`, `delete`, `join`, `gallery_load`,
-`preview`, `save_prefs` and `quit`.
+`auth_start` / `auth_code_submit` / `auth_password_submit`, `sign_out`,
+`refresh`, `vault_unlock`, `search`, `retry`, `cancel`, `begin_upload`,
+`create_folder`, `rename`, `delete`, `join`, `gallery_load`, `preview`,
+`save_prefs` and `quit`.
 
 ## Navigation and data helpers
 

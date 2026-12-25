@@ -207,6 +207,8 @@ pub struct State {
     pub forward_stack: Vec<PathRef> = []
     pub folders: Vec<tdrive.core.Folder> = []
     pub files: Vec<tdrive.core.FileEntry> = []
+    pub search_hits: Vec<tdrive.projection.SearchHit> = []
+    pub search_query: str = ""
     pub selected: str = ""
     pub search: str = ""
     pub sort: SortKey = .Name
@@ -350,40 +352,57 @@ fn entry_before(a: Entry, b: Entry, key: SortKey, desc: bool) -> bool {
 }
 
 /// Entries in the current folder, filtered by the search box and sorted.
+/// When the projector has answered the active search, those hits are used
+/// instead of filtering only the current folder.
 pub fn visible_entries(s: State) -> Vec<Entry> {
     let needle = std.text.lower(s.search.trim())
     let entries: Vec<Entry> = []
-    for folder in s.folders {
-        if folder.tombstoned || folder.drive_id != s.active_drive || folder.parent_id != s.folder_id {
-            continue
+    let use_hits = !needle.is_empty() && s.search_query == s.search.trim() && s.search_hits.len() > 0u64
+    if use_hits {
+        for hit in s.search_hits {
+            entries.push(Entry {
+                id: hit.object_id.clone(),
+                name: hit.name.clone(),
+                is_folder: hit.is_folder,
+                size: hit.size,
+                updated: hit.upload_time,
+                encrypted: false,
+            })
         }
-        if !lower_contains(folder.name, needle) {
-            continue
-        }
-        entries.push(Entry {
-            id: folder.id.clone(),
-            name: folder.name.clone(),
-            is_folder: true,
-            size: 0,
-            updated: 0,
-            encrypted: false,
-        })
     }
-    for file in s.files {
-        if file.deleted_at != 0 || file.drive_id != s.active_drive || file.parent_id != s.folder_id {
-            continue
+    if !use_hits {
+        for folder in s.folders {
+            if folder.tombstoned || folder.drive_id != s.active_drive || folder.parent_id != s.folder_id {
+                continue
+            }
+            if !lower_contains(folder.name, needle) {
+                continue
+            }
+            entries.push(Entry {
+                id: folder.id.clone(),
+                name: folder.name.clone(),
+                is_folder: true,
+                size: 0,
+                updated: 0,
+                encrypted: false,
+            })
         }
-        if !lower_contains(file.name, needle) {
-            continue
+        for file in s.files {
+            if file.deleted_at != 0 || file.drive_id != s.active_drive || file.parent_id != s.folder_id {
+                continue
+            }
+            if !lower_contains(file.name, needle) {
+                continue
+            }
+            entries.push(Entry {
+                id: file.id.clone(),
+                name: file.name.clone(),
+                is_folder: false,
+                size: file.size,
+                updated: file.upload_time,
+                encrypted: file.encrypted,
+            })
         }
-        entries.push(Entry {
-            id: file.id.clone(),
-            name: file.name.clone(),
-            is_folder: false,
-            size: file.size,
-            updated: file.upload_time,
-            encrypted: file.encrypted,
-        })
     }
     let pass = 0
     while pass < entries.len() {
@@ -442,6 +461,12 @@ pub fn State.move_selection(mut s: State, delta: i64) {
     s.selected = entries[next.to_u64()].id.clone()
 }
 
+pub fn State.clear_search(mut s: State) {
+    s.search = ""
+    s.search_hits = []
+    s.search_query = ""
+}
+
 pub fn State.go_to(mut s: State, path: str, folder_id: str) {
     let next = tdrive.core.normalize_path(path)
     if next != s.path {
@@ -452,6 +477,7 @@ pub fn State.go_to(mut s: State, path: str, folder_id: str) {
     s.folder_id = folder_id.clone()
     s.selected = ""
     s.error = ""
+    s.clear_search()
 }
 
 pub fn State.open_folder(mut s: State, id: str) {
@@ -480,6 +506,7 @@ pub fn State.go_back(mut s: State) {
     s.path = previous.path
     s.folder_id = previous.folder_id
     s.selected = ""
+    s.clear_search()
 }
 
 pub fn State.go_forward(mut s: State) {
@@ -491,6 +518,7 @@ pub fn State.go_forward(mut s: State) {
     s.path = next.path
     s.folder_id = next.folder_id
     s.selected = ""
+    s.clear_search()
 }
 
 pub fn State.go_parent(mut s: State) {
@@ -715,6 +743,7 @@ pub fn update(mut s: State, move msg: Msg) -> Effects {
             s.preview_id = ""
             s.gallery = tdrive.core.GalleryPage {}
             s.gallery_page = 0
+            s.clear_search()
             s.push_toast(.Info, "Signed out")
             fx.sign_out = true
         }
@@ -758,12 +787,13 @@ pub fn update(mut s: State, move msg: Msg) -> Effects {
             s.forward_stack.clear()
             s.selected = ""
             s.loading = true
+            s.clear_search()
             fx.load = .Some(FolderLoad { drive_id: id, path: "/" })
         }
         Msg.ChooseSection(section) => {
             s.section = section
             s.error = ""
-            if section is .Gallery && s.gallery.items.len() == 0 {
+            if section is .Gallery {
                 fx.gallery_load = true
             }
         }
@@ -1254,6 +1284,53 @@ test "search filters entries by name" {
     let hits = tdrive_ui.state.visible_entries(s)
     assert hits.len() == 1
     assert hits[0].name == "Report.pdf"
+}
+
+test "projector search hits replace the folder filter" {
+    let s = tdrive_ui.state.State {
+        active_drive: 1,
+        search: "report",
+        search_query: "report",
+        search_hits: [
+            tdrive.projection.SearchHit {
+                kind: "file",
+                object_id: "f:remote",
+                name: "Report.pdf",
+                size: 12,
+                is_folder: false,
+            },
+        ],
+        files: [tdrive.core.FileEntry { id: "f:local", drive_id: 1, name: "Report.pdf" }],
+    }
+    let hits = tdrive_ui.state.visible_entries(s)
+    assert hits.len() == 1u64
+    assert hits[0].id == "f:remote"
+}
+
+test "navigating clears the active search" {
+    let s = tdrive_ui.state.State {
+        auth: .SignedIn,
+        active_drive: 1,
+        search: "report",
+        search_query: "report",
+        search_hits: [
+            tdrive.projection.SearchHit {
+                kind: "file",
+                object_id: "f:remote",
+                name: "Report.pdf",
+            },
+        ],
+    }
+    s.go_to("/Docs", "d:docs")
+    assert s.search.is_empty()
+    assert s.search_hits.len() == 0u64
+    assert s.search_query.is_empty()
+}
+
+test "entering the gallery asks for a fresh page" {
+    let s = tdrive_ui.state.State { auth: .SignedIn }
+    let fx = tdrive_ui.state.update(mut s, Msg.ChooseSection(.Gallery))
+    assert fx.gallery_load
 }
 
 test "sorting toggles direction when the key repeats" {

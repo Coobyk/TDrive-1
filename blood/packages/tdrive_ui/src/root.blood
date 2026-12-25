@@ -9,7 +9,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
             let home = tdrive_ui.desktop.data_dir()
             let commands = std.sync.Shared.new_mutex<Vec<tdrive_ui.live.Command>>(Vec.new<tdrive_ui.live.Command>())
             let events = std.sync.Shared.new_mutex<Vec<tdrive_ui.live.Event>>(Vec.new<tdrive_ui.live.Event>())
-            let state = tdrive_ui.state.State {}
+            let state = tdrive_ui.state.State { theme: tdrive_ui.desktop.load_theme(home) }
             let last_key = ""
             let r = ui.app.Runner.open<ui.app.Main, tdrive_ui.state.Msg>()
             defer r.close()
@@ -30,6 +30,9 @@ pub fn main() -> u8 needs { std.os.Libc } {
                         },
                         |mut s, move msg, mut _cmds| {
                             let fx = tdrive_ui.state.update(mut s, move msg)
+                            if fx.save_prefs {
+                                tdrive_ui.desktop.save_theme(home, s.theme)
+                            }
                             tdrive_ui.desktop.dispatch_effects(s, fx, commands)
                             let pending = tdrive_ui.live.drain_events(events)
                             for ev in pending {
