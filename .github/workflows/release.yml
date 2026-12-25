@@ -224,6 +224,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "windows installer build failed" }
           Move-Item -Force "build/bin/TDrive-amd64-installer.exe" "dist/TDrive-$env:TDRIVE_ARTIFACT_VERSION-windows-amd64-setup.exe"
 
+      - name: Install WiX
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install wixtoolset -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "WiX install failed" }
+
+      - name: Package MSI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:TDRIVE_ARTIFACT_VERSION -replace '^v', ''
+          ./scripts/package-msi.ps1 -AppExe "build/bin/TDrive.exe" -MediaDir "build/bin/media" -Version $version -OutputPath "dist/TDrive-$env:TDRIVE_ARTIFACT_VERSION-windows-amd64.msi"
+
       - name: Package CLI (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -239,6 +253,7 @@ jobs:
           echo "Packaging application from: $APP_PATH"
           ./scripts/package-mpv-darwin.sh "$APP_PATH"
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/TDrive-${TDRIVE_ARTIFACT_VERSION}-macos-arm64.zip"
+          hdiutil create -volname "TDrive" -srcfolder "$APP_PATH" -ov -format UDZO "dist/TDrive-${TDRIVE_ARTIFACT_VERSION}-macos-arm64.dmg"
 
       - name: Package CLI (macOS/Linux)
         if: runner.os != 'Windows'
@@ -442,12 +457,36 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Detect release signing secrets
+        id: signing_secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.TDRIVE_ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          UPDATE_SIGNING_KEY: ${{ secrets.TDRIVE_UPDATE_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ANDROID_KEYSTORE" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "android=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "$UPDATE_SIGNING_KEY" ]]; then
+            echo "update_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "update_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build Android library
+        if: steps.signing_secrets.outputs.android == 'true'
         env:
           GOFLAGS: ""
         run: wails3 task android:build PRODUCTION=true ARCH=arm64 VERSION="$GITHUB_REF_NAME"
 
       - name: Assemble signed Android APK
+        if: steps.signing_secrets.outputs.android == 'true'
         env:
           GOFLAGS: ""
           TDRIVE_ANDROID_KEYSTORE_BASE64: ${{ secrets.TDRIVE_ANDROID_KEYSTORE_BASE64 }}
@@ -475,6 +514,7 @@ jobs:
           wails3 task android:assemble:apk:release
 
       - name: Verify and stage Android APK
+        if: steps.signing_secrets.outputs.android == 'true'
         env:
           TDRIVE_ANDROID_CERT_SHA256: ${{ vars.TDRIVE_ANDROID_CERT_SHA256 }}
         run: |
@@ -544,6 +584,7 @@ jobs:
           mv checksums.txt.tmp checksums.txt
 
       - name: Sign checksum manifest
+        if: steps.signing_secrets.outputs.update_key == 'true'
         shell: bash
         env:
           TDRIVE_UPDATE_SIGNING_KEY_PEM: ${{ secrets.TDRIVE_UPDATE_SIGNING_KEY_PEM }}
