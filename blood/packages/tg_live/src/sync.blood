@@ -1,0 +1,514 @@
+//! Live drive synchronization: connects the pure `tdrive.sync` engine to a
+//! Telegram remote and projects each applied batch into `tdrive.projection`.
+//!
+//! `Remote` is the pure seam used by `sync_once` (tests script pages), while
+//! `sync_live` runs the same state machine over a live MTProto `Client`. Both
+//! convert Telegram history messages into `SyncEntry` values by decoding their
+//! TDX1 caption headers.
+
+namespace tdrive.tg_live
+
+pub struct RemoteDifference {
+    pub pts: i64 = 0
+    pub final_page: bool = false
+    pub too_long: bool = false
+    pub entries: Vec<tdrive.sync.SyncEntry> = []
+    pub deleted_ids: Vec<i64> = []
+}
+
+pub trait Remote {
+    fn history(
+        mut x: r#Self,
+        scope: tdrive.sync.Scope,
+        scan_id: u64,
+        cursor: i64,
+        min_id: i64,
+        limit: u32,
+    ) -> Vec<tdrive.sync.SyncEntry>
+    fn difference(
+        mut x: r#Self,
+        scope: tdrive.sync.Scope,
+        pts: i64,
+        limit: u32,
+    ) -> RemoteDifference
+}
+
+pub struct SyncSummary {
+    pub applied: u64 = 0
+    pub rejected: u64 = 0
+    pub tampered: u64 = 0
+    pub persisted: u64 = 0
+    pub waiting: bool = false
+    pub rounds: u32 = 0
+    pub last_synced_msg: i64 = 0
+    pub pts: i64 = 0
+    pub initial_sync_done: bool = false
+    pub personal_backfill_done: bool = false
+    pub needs_projection_rebuild: bool = false
+}
+
+fn header_hash(header: str) -> str {
+    let bytes = std.bytes.of_str(header)
+    tdrive.core.hex_encode(std.crypto.sha256(bytes.view_of()))
+}
+
+fn apply_message_defaults(mut op: tdrive.core.Operation, message: tdrive.tg_client.HistoryMessage) {
+    if op.op_type is .FileUpload || op.op_type is .Meta {
+        if op.file_size == 0u64 && message.media_size > 0 {
+            op.file_size = message.media_size.to_u64()
+        }
+        if op.file_upload_time == 0 && message.date > 0 {
+            op.file_upload_time = message.date
+        }
+    }
+}
+
+/// Decode one Telegram history message into a sync entry.
+///
+/// TDX1 captions always win. When `adopt_captionless` is set (personal drives),
+/// a plain document message becomes a root upload under its document name.
+pub fn entry_from_message(
+    scope: tdrive.sync.Scope,
+    message: tdrive.tg_client.HistoryMessage,
+    adopt_captionless: bool,
+) -> Option<tdrive.sync.SyncEntry> {
+    if message.msg_id <= 0 || message.placeholder {
+        return .None
+    }
+    let header = tdrive.projection.extract_header_line(message.text)
+    let parsed: Option<tdrive.core.Operation> = try {
+        .Some(tdrive.projection.parse(header)?)
+    } catch {
+        _ => .None
+    }
+    let op = match parsed {
+        .Some(operation) => {
+            apply_message_defaults(mut operation, message.clone())
+            operation
+        }
+        .None => {
+            if !adopt_captionless || !message.has_media {
+                return .None
+            }
+            let name = if !message.document_name.is_empty() {
+                message.document_name.clone()
+            } else {
+                return .None
+            }
+            let operation = tdrive.core.Operation {
+                op_type: .FileUpload
+                parent: tdrive.core.ROOT_PARENT
+                name: name
+                file_size: if message.media_size > 0 { message.media_size.to_u64() } else { 0u64 }
+                file_upload_time: message.date
+            }
+            operation
+        }
+    }
+    let raw_hash = header_hash(header.clone())
+    op.channel_id = scope.drive_id
+    op.msg_id = message.msg_id
+    op.actor_id = message.from_id
+    op.timestamp = message.date
+    op.raw_hash = raw_hash.clone()
+    .Some(tdrive.sync.SyncEntry {
+        msg_id: message.msg_id
+        actor_id: message.from_id
+        timestamp: message.date
+        raw_hash: raw_hash
+        op: op
+    })
+}
+
+fn entries_from_messages(
+    scope: tdrive.sync.Scope,
+    messages: Vec<tdrive.tg_client.HistoryMessage>,
+    adopt_captionless: bool,
+) -> Vec<tdrive.sync.SyncEntry> {
+    let entries: Vec<tdrive.sync.SyncEntry> = []
+    for message in messages {
+        match entry_from_message(scope, message, adopt_captionless) {
+            .Some(entry) => entries.push(entry),
+            .None => {}
+        }
+    }
+    entries
+}
+
+fn replay_entries(projector: tdrive.projection.Projector, channel_id: i64) -> Vec<tdrive.core.ReplayEntry> {
+    let records = projector.replay_records(channel_id)
+    let entries: Vec<tdrive.core.ReplayEntry> = []
+    for record in records {
+        entries.push(tdrive.core.ReplayEntry {
+            channel_id: record.channel_id
+            msg_id: record.msg_id
+            raw_hash: record.raw_hash.clone()
+            op_id: record.op_id.clone()
+            op_type: record.op_type.clone()
+            actor_id: record.actor_id
+            timestamp: record.timestamp
+            accepted: record.outcome.accepted
+            rejection: record.outcome.rejection.clone()
+        })
+    }
+    entries
+}
+
+fn apply_batch(
+    mut projector: tdrive.projection.Projector,
+    batch: tdrive.sync.ApplyBatch,
+    mut summary: SyncSummary,
+) -> tdrive.sync.ApplyResult {
+    let ok = true
+    for entry in batch.entries {
+        let outcome = projector.apply(entry.op)
+        if outcome.accepted {
+            summary.applied += 1
+        } else {
+            summary.rejected += 1
+        }
+    }
+    for _deleted in batch.deleted_ids {
+        // Deletions arrive as explicit Tomb/Rmdir operations in TDrive; a bare
+        // message deletion has no projection effect here.
+    }
+    tdrive.sync.ApplyResult {
+        batch_id: batch.batch_id
+        scope: batch.scope
+        ok: ok
+        overlap: false
+    }
+}
+
+fn record_persist(state: tdrive.sync.PersistState, mut summary: SyncSummary) {
+    summary.persisted += 1
+    summary.last_synced_msg = state.last_synced_msg
+    summary.pts = state.pts
+    summary.initial_sync_done = state.initial_sync_done
+    summary.personal_backfill_done = state.personal_backfill_done
+    summary.needs_projection_rebuild = state.needs_projection_rebuild
+}
+
+/// Drive the sync engine against `remote` until it settles, applying every
+/// batch to `projector` in message order.
+pub fn sync_once<R: Remote>(
+    mut engine: tdrive.sync.SyncEngine,
+    mut remote: R,
+    mut projector: tdrive.projection.Projector,
+    scope: tdrive.sync.Scope,
+    drive: tdrive.core.Drive,
+    now: i64,
+) -> SyncSummary {
+    let summary = SyncSummary {}
+    let adopt = drive.kind is .Personal
+    let _ = engine.bind_scope(scope, drive.clone(), now)
+    let effects = engine.begin_sync(now)
+    let max_rounds: u32 = 128
+    let round: u32 = 0
+    while effects.len() > 0 && round < max_rounds {
+        let next: Vec<tdrive.sync.SyncEffect> = []
+        for effect in effects {
+            match effect {
+                .Fetch(request) => {
+                    if request.kind is .History {
+                        let entries = remote.history(scope, request.scan_id, request.cursor, request.min_id, request.limit)
+                        let page = tdrive.sync.HistoryPage {
+                            scan_id: request.scan_id
+                            scope: scope
+                            entries: entries
+                        }
+                        let out = engine.on_history_page(page, now)
+                        for item in out {
+                            next.push(item.clone())
+                        }
+                    } else {
+                        let diff = remote.difference(scope, request.pts, request.limit)
+                        let page = tdrive.sync.DifferencePage {
+                            scope: scope
+                            base_pts: request.pts
+                            pts: diff.pts
+                            entries: diff.entries
+                            deleted_ids: diff.deleted_ids
+                            final_page: diff.final_page
+                            too_long: diff.too_long
+                        }
+                        let out = engine.on_difference_page(page, now)
+                        for item in out {
+                            next.push(item.clone())
+                        }
+                    }
+                }
+                .Apply(batch) => {
+                    let result = apply_batch(mut projector, batch.clone(), mut summary)
+                    let out = engine.on_apply_result(result, now)
+                    for item in out {
+                        next.push(item.clone())
+                    }
+                }
+                .Rebuild { scope: rebuild_scope, scan_id } => {
+                    let entries = replay_entries(projector.clone(), rebuild_scope.drive_id)
+                    let rebuilt = projector.rebuild(entries)
+                    let ok = rebuilt.rejected == 0u64
+                    let out = engine.on_rebuild_result(rebuild_scope, scan_id, ok, now)
+                    for item in out {
+                        next.push(item.clone())
+                    }
+                }
+                .Persist(state) => {
+                    record_persist(state, mut summary)
+                }
+                .Wait(_) => {
+                    summary.waiting = true
+                }
+                .Tamper(_) => {
+                    summary.tampered += 1
+                }
+                .Rejected(_) => {
+                    summary.rejected += 1
+                }
+            }
+        }
+        effects = next
+        round += 1
+    }
+    summary.rounds = round
+    let persisted = engine.persist_state()
+    summary.last_synced_msg = persisted.last_synced_msg
+    summary.pts = persisted.pts
+    summary.initial_sync_done = persisted.initial_sync_done
+    summary.personal_backfill_done = persisted.personal_backfill_done
+    summary.needs_projection_rebuild = persisted.needs_projection_rebuild
+    summary
+}
+
+/// Run one sync pass against a live channel connection.
+pub fn sync_live(
+    mut engine: tdrive.sync.SyncEngine,
+    mut client: Client,
+    peer: tdrive.tg_client.Peer,
+    mut projector: tdrive.projection.Projector,
+    scope: tdrive.sync.Scope,
+    drive: tdrive.core.Drive,
+    now: i64,
+    now_ns: u64,
+) -> SyncSummary needs { std.os.Libc } {
+    let summary = SyncSummary {}
+    let adopt = drive.kind is .Personal
+    let _ = engine.bind_scope(scope, drive.clone(), now)
+    let effects = engine.begin_sync(now)
+    let max_rounds: u32 = 128
+    let round: u32 = 0
+    while effects.len() > 0 && round < max_rounds {
+        let next: Vec<tdrive.sync.SyncEffect> = []
+        for effect in effects {
+            match effect {
+                .Fetch(request) => {
+                    if request.kind is .History {
+                        let page = get_history(mut client, now_ns, peer, request.min_id, request.cursor, request.limit)
+                        let history = tdrive.sync.HistoryPage {
+                            scan_id: request.scan_id
+                            scope: scope
+                            entries: entries_from_messages(scope, page.messages, adopt)
+                        }
+                        let out = engine.on_history_page(history, now)
+                        for item in out {
+                            next.push(item.clone())
+                        }
+                    } else {
+                        let page = get_channel_difference(mut client, now_ns, peer, request.pts, request.limit)
+                        let diff = tdrive.sync.DifferencePage {
+                            scope: scope
+                            base_pts: request.pts
+                            pts: page.pts
+                            entries: entries_from_messages(scope, page.new_messages, adopt)
+                            deleted_ids: page.deleted_ids
+                            final_page: page.final
+                            too_long: page.too_long
+                        }
+                        let out = engine.on_difference_page(diff, now)
+                        for item in out {
+                            next.push(item.clone())
+                        }
+                    }
+                }
+                .Apply(batch) => {
+                    let result = apply_batch(mut projector, batch.clone(), mut summary)
+                    let out = engine.on_apply_result(result, now)
+                    for item in out {
+                        next.push(item.clone())
+                    }
+                }
+                .Rebuild { scope: rebuild_scope, scan_id } => {
+                    let entries = replay_entries(projector.clone(), rebuild_scope.drive_id)
+                    let rebuilt = projector.rebuild(entries)
+                    let ok = rebuilt.rejected == 0u64
+                    let out = engine.on_rebuild_result(rebuild_scope, scan_id, ok, now)
+                    for item in out {
+                        next.push(item.clone())
+                    }
+                }
+                .Persist(state) => {
+                    record_persist(state, mut summary)
+                }
+                .Wait(_) => {
+                    summary.waiting = true
+                }
+                .Tamper(_) => {
+                    summary.tampered += 1
+                }
+                .Rejected(_) => {
+                    summary.rejected += 1
+                }
+            }
+        }
+        effects = next
+        round += 1
+    }
+    summary.rounds = round
+    let persisted = engine.persist_state()
+    summary.last_synced_msg = persisted.last_synced_msg
+    summary.pts = persisted.pts
+    summary.initial_sync_done = persisted.initial_sync_done
+    summary.personal_backfill_done = persisted.personal_backfill_done
+    summary.needs_projection_rebuild = persisted.needs_projection_rebuild
+    summary
+}
+
+test "sync_once applies a scripted history to the projector" {
+    let scope = tdrive.sync.Scope { account_id: 1, drive_id: 77 }
+    let drive = tdrive.core.Drive { id: 77, kind: .Personal }
+    let remote = ScriptedRemote {
+        pages: [
+            ScriptedPage { cursor: 0, entries: [
+                scripted_entry(scope, 5, "TDX1|t=fcommit|v=1|oid=op-1|p=d:photos|n=a.txt|cmid=700|sz=12"),
+                scripted_entry(scope, 6, "TDX1|t=mkdir|obj=d:sub|p=d:photos|n=Sub"),
+            ] },
+            ScriptedPage { cursor: 5, entries: [
+                scripted_entry(scope, 2, "TDX1|t=fcommit|v=1|oid=op-2|p=d:photos|n=b.txt|cmid=701|sz=34"),
+                scripted_entry(scope, 3, "TDX1|t=mkdir|obj=d:docs|p=|n=Docs"),
+                scripted_entry(scope, 4, "TDX1|t=mkdir|obj=d:extra|p=|n=Extra"),
+            ] },
+            ScriptedPage { cursor: 2, entries: [
+                scripted_entry(scope, 1, "TDX1|t=mkdir|obj=d:photos|p=|n=Photos"),
+            ] },
+            ScriptedPage { cursor: 7, entries: [
+                scripted_entry(scope, 5, "TDX1|t=fcommit|v=1|oid=op-1|p=d:photos|n=a.txt|cmid=700|sz=12"),
+                scripted_entry(scope, 6, "TDX1|t=mkdir|obj=d:sub|p=d:photos|n=Sub"),
+            ] },
+        ]
+    }
+    let engine = tdrive.sync.SyncEngine.new()
+    let projector = tdrive.projection.Projector.new()
+    let summary = sync_once(mut engine, mut remote, mut projector, scope, drive, 100)
+    assert summary.initial_sync_done
+    assert summary.last_synced_msg == 6
+    assert summary.applied > 0u64
+}
+
+priv struct ScriptedPage {
+    pub cursor: i64 = 0
+    pub entries: Vec<tdrive.sync.SyncEntry> = []
+}
+
+priv struct ScriptedRemote {
+    pub pages: Vec<ScriptedPage> = []
+}
+
+impl Remote for ScriptedRemote {
+    fn history(
+        mut x: ScriptedRemote,
+        scope: tdrive.sync.Scope,
+        scan_id: u64,
+        cursor: i64,
+        min_id: i64,
+        limit: u32,
+    ) -> Vec<tdrive.sync.SyncEntry> {
+        let _ = scope
+        let _ = scan_id
+        let _ = min_id
+        let _ = limit
+        for page in x.pages {
+            if page.cursor == cursor {
+                let out: Vec<tdrive.sync.SyncEntry> = []
+                for entry in page.entries {
+                    out.push(entry.clone())
+                }
+                return out
+            }
+        }
+        []
+    }
+
+    fn difference(
+        mut x: ScriptedRemote,
+        scope: tdrive.sync.Scope,
+        pts: i64,
+        limit: u32,
+    ) -> RemoteDifference {
+        let _ = x
+        let _ = scope
+        let _ = pts
+        let _ = limit
+        RemoteDifference {}
+    }
+}
+
+priv fn scripted_entry(scope: tdrive.sync.Scope, msg_id: i64, caption: str) -> tdrive.sync.SyncEntry {
+    let op = tdrive.projection.parse(caption) ?? tdrive.core.Operation {}
+    op.channel_id = scope.drive_id
+    op.msg_id = msg_id
+    op.actor_id = 42
+    op.timestamp = msg_id * 10
+    op.raw_hash = "h-$msg_id"
+    tdrive.sync.SyncEntry {
+        msg_id: msg_id
+        actor_id: 42
+        timestamp: msg_id * 10
+        raw_hash: "h-$msg_id"
+        op: op
+    }
+}
+
+test "captionless documents are adopted only for personal drives" {
+    let scope = tdrive.sync.Scope { account_id: 1, drive_id: 77 }
+    let message = tdrive.tg_client.HistoryMessage {
+        peer_kind: .Channel
+        channel_id: 77
+        msg_id: 9
+        date: 123
+        from_id: 42
+        has_media: true
+        media_size: 55
+        document_name: "clip.mp4"
+    }
+    let adopted = entry_from_message(scope, message.clone(), true)
+    assert adopted.is_some()
+    let entry = adopted ?? tdrive.sync.SyncEntry {}
+    assert entry.op.op_type is .FileUpload
+    assert entry.op.name == "clip.mp4"
+    assert entry.op.file_size == 55u64
+    assert entry.op.parent == tdrive.core.ROOT_PARENT
+    assert entry_from_message(scope, message, false).is_none()
+}
+
+test "entry_from_message decodes TDX1 captions and hashes the header" {
+    let scope = tdrive.sync.Scope { account_id: 1, drive_id: 77 }
+    let message = tdrive.tg_client.HistoryMessage {
+        peer_kind: .Channel
+        channel_id: 77
+        msg_id: 8
+        date: 1700000000
+        from_id: 5
+        text: "TDX1|t=f|p=d:abc|n=sunset.jpg|sz=99\nTDrive: sunset.jpg"
+    }
+    let entry = entry_from_message(scope, message, false) ?? tdrive.sync.SyncEntry {}
+    assert entry.msg_id == 8
+    assert entry.op.op_type is .FileUpload
+    assert entry.op.parent == "d:abc"
+    assert entry.op.name == "sunset.jpg"
+    assert entry.op.file_size == 99u64
+    assert entry.op.channel_id == 77
+    assert entry.op.msg_id == 8
+    assert entry.op.actor_id == 5
+    assert entry.raw_hash.len() == 64u64
+}

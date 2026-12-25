@@ -1,0 +1,311 @@
+//! MTProto auth-key exchange over a live obfuscated2 connection.
+
+namespace tdrive.tg_live
+
+pub struct AuthSession {
+    pub auth_key: [u8; 256]
+    pub auth_key_id: u64
+    pub session_id: i64
+    pub server_salt: i64
+    pub dc: i32
+}
+
+pub fn now_message_id(now_ns: u64) -> i64 {
+    let secs = now_ns / 1_000_000_000u64
+    let frac = (now_ns % 1_000_000_000u64) & 0xFFFF_FFFCu64
+    ((secs << 32) | frac).to_i64()
+}
+
+pub fn auth_key_id_of(key: [u8; 256]) -> u64 {
+    let h = std.crypto.sha1(key)
+    h[12].to_u64()
+        | (h[13].to_u64() << 8)
+        | (h[14].to_u64() << 16)
+        | (h[15].to_u64() << 24)
+        | (h[16].to_u64() << 32)
+        | (h[17].to_u64() << 40)
+        | (h[18].to_u64() << 48)
+        | (h[19].to_u64() << 56)
+}
+
+priv fn rand_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { tdrive.core.Error } {
+    try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        std.os.Errno { code: _ } => fail tdrive.core.Error.Protocol("random generation failed"),
+    }
+}
+
+priv fn to16(v: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && i < v.len {
+        out[i] = v[i]
+        i += 1
+    }
+    out
+}
+
+priv fn to32(v: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && i < v.len {
+        out[i] = v[i]
+        i += 1
+    }
+    out
+}
+
+priv fn slice_at16(v: [u8], off: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && off + i < v.len {
+        out[i] = v[off + i]
+        i += 1
+    }
+    out
+}
+
+priv fn u64_from_be(v: [u8]) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < v.len && i < 8 {
+        out = (out << 8) | v[i].to_u64()
+        i += 1
+    }
+    out
+}
+
+priv fn trim_be(v: Vec<u8>) -> Vec<u8> {
+    let start: u64 = 0
+    while start + 1 < v.len() && v[start] == 0 {
+        start += 1
+    }
+    let out: Vec<u8> = []
+    let i = start
+    while i < v.len() {
+        out.push(v[i])
+        i += 1
+    }
+    out
+}
+
+/// Random material for one auth-key exchange.
+pub struct ExchangeEntropy {
+    pub nonce: [u8; 16]
+    pub new_nonce: [u8; 32]
+    pub b: Vec<u8>
+    pub session_id: i64
+    pub extra: Vec<u8> = []
+}
+
+/// Perform the full MTProto auth-key exchange on `conn` with caller-supplied
+/// entropy (used where `std.sys.Random` is unavailable, such as C exports).
+pub fn exchange_auth_key_with_entropy(
+    move conn: Connection,
+    now_ns: u64,
+    dc: i32,
+    entropy: ExchangeEntropy,
+) -> (Connection, AuthSession) needs { std.os.Libc } fails { tdrive.core.Error, std.DivByZero } {
+    let nonce = entropy.nonce
+    let id1 = now_message_id(now_ns)
+    let req1 = tdrive.tg_protocol.build_req_pq_multi(nonce)
+    let env1 = tdrive.tg_protocol.encode_unencrypted(id1, req1.view_of())
+    if !conn.send(env1.view_of()) {
+        fail tdrive.core.Error.Protocol("req_pq_multi send failed")
+    }
+    let raw1 = match conn.recv() {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("req_pq_multi response missing"),
+    }
+    let (_, res_body) = match tdrive.tg_protocol.decode_unencrypted(raw1.view_of()) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("req_pq_multi response invalid"),
+    }
+    let res = match tdrive.tg_protocol.parse_res_pq(res_body.view_of()) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("invalid resPQ"),
+    }
+    let same_nonce = true
+    let i: u64 = 0
+    while i < 16 {
+        if res.nonce[i] != nonce[i] {
+            same_nonce = false
+        }
+        i += 1
+    }
+    if !same_nonce {
+        fail tdrive.core.Error.Protocol("resPQ nonce mismatch")
+    }
+
+    let chosen_fp: i64 = 0
+    let chosen_mod: [u8; 256] = [0; 256]
+    let fi: u64 = 0
+    while fi < res.fingerprints.len() && chosen_fp == 0 {
+        let fp = res.fingerprints[fi]
+        if tdrive.tg_protocol.crypto.rsa_modulus(fp) is .Some(m) {
+            chosen_fp = fp
+            chosen_mod = m
+        }
+        fi += 1
+    }
+    if chosen_fp == 0 {
+        fail tdrive.core.Error.Protocol("no supported RSA key fingerprint")
+    }
+    let pq_u64 = u64_from_be(res.pq.view_of())
+    let (p_val, q_val) = match tdrive.tg_protocol.decompose_pq(pq_u64) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("pq factorization failed"),
+    }
+    let pq_bytes = trim_be(tdrive.tg_protocol.crypto.big_to_be(tdrive.tg_protocol.crypto.big_from_be(res.pq.view_of()), 8)?)
+    let p_bytes = trim_be(tdrive.tg_protocol.crypto.big_to_be(std.bigint.BigInt.from_u64(p_val), 8)?)
+    let q_bytes = trim_be(tdrive.tg_protocol.crypto.big_to_be(std.bigint.BigInt.from_u64(q_val), 8)?)
+
+    let new_nonce = entropy.new_nonce
+    let inner = tdrive.tg_protocol.build_pq_inner_data_dc(pq_bytes.view_of(), p_bytes.view_of(), q_bytes.view_of(), nonce, res.server_nonce, new_nonce, dc)?
+
+    let encrypted_data = try {
+        tdrive.tg_protocol.crypto.rsa_pad_encrypt_with_entropy(inner.view_of(), chosen_mod, entropy.extra.view_of())?
+    } catch {
+        std.DivByZero { .. } => fail tdrive.core.Error.Protocol("rsa modulus invalid"),
+    }
+    let req2 = tdrive.tg_protocol.build_req_dh_params(nonce, res.server_nonce, p_bytes.view_of(), q_bytes.view_of(), chosen_fp, encrypted_data.view_of())?
+    let id2 = now_message_id(now_ns + 1_000_000u64)
+    let env2 = tdrive.tg_protocol.encode_unencrypted(id2, req2.view_of())
+    if !conn.send(env2.view_of()) {
+        fail tdrive.core.Error.Protocol("req_DH_params send failed")
+    }
+    let raw2 = match conn.recv() {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("req_DH_params response missing"),
+    }
+    let (_, dh_body) = match tdrive.tg_protocol.decode_unencrypted(raw2.view_of()) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("req_DH_params response invalid"),
+    }
+    let dh_answer = match tdrive.tg_protocol.parse_server_dh_params(dh_body.view_of()) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("invalid server_DH_params"),
+    }
+    let encrypted_answer = match dh_answer {
+        .Ok { nonce: n2, server_nonce: sn2, encrypted_answer: ea } => {
+            let ok_nonce = n2 == nonce
+            let ok_server = sn2 == res.server_nonce
+            if !ok_nonce || !ok_server {
+                fail tdrive.core.Error.Protocol("server_DH_params nonce mismatch")
+            }
+            ea
+        },
+        .Fail { .. } => fail tdrive.core.Error.Protocol("server refused DH parameters"),
+    }
+
+    let (tmp_key_vec, tmp_iv_vec) = tdrive.tg_protocol.crypto.exchange_keys(new_nonce, res.server_nonce)
+    let tmp_key = to32(tmp_key_vec.view_of())
+    let tmp_iv = to32(tmp_iv_vec.view_of())
+    let dh_inner_bytes = match tdrive.tg_protocol.crypto.decrypt_exchange_answer(encrypted_answer.view_of(), tmp_key, tmp_iv) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("failed to decrypt server_DH_inner_data"),
+    }
+    let dh_inner = match tdrive.tg_protocol.parse_server_dh_inner(dh_inner_bytes.view_of()) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("invalid server_DH_inner_data"),
+    }
+    let ok_nonce2 = dh_inner.nonce == nonce && dh_inner.server_nonce == res.server_nonce
+    if !ok_nonce2 {
+        fail tdrive.core.Error.Protocol("server_DH_inner_data nonce mismatch")
+    }
+
+    let modulus = tdrive.tg_protocol.crypto.big_from_be(dh_inner.dh_prime.view_of())
+    if modulus.bit_len() != 2048u64 {
+        fail tdrive.core.Error.Protocol("bad DH prime size")
+    }
+    if dh_inner.g < 2u32 || dh_inner.g > 7u32 {
+        fail tdrive.core.Error.Protocol("bad DH generator")
+    }
+    let gen = std.bigint.BigInt.from_u64(dh_inner.g.to_u64())
+    let g_a = tdrive.tg_protocol.crypto.big_from_be(dh_inner.g_a.view_of())
+    if g_a.bit_len() < 2u64 || g_a.bit_len() > 2048u64 {
+        fail tdrive.core.Error.Protocol("bad DH public value")
+    }
+
+    let b_raw = entropy.b
+    let b_param = tdrive.tg_protocol.crypto.big_from_be(b_raw.view_of())
+    if std.bigint.BigInt.is_zero(b_param) {
+        b_param = std.bigint.BigInt.from_u64(1)
+    }
+    let g_b = tdrive.tg_protocol.crypto.mod_pow(gen, b_param, modulus)?
+    let g_b_bytes = trim_be(tdrive.tg_protocol.crypto.big_to_be(g_b, 256)?)
+    let client_inner = tdrive.tg_protocol.build_client_dh_inner_data(nonce, res.server_nonce, 0i64, g_b_bytes.view_of())?
+    let client_encrypted = tdrive.tg_protocol.crypto.encrypt_exchange_answer_with_entropy(client_inner.view_of(), tmp_key, tmp_iv, entropy.extra.view_of())
+    let req3 = tdrive.tg_protocol.build_set_client_dh_params(nonce, res.server_nonce, client_encrypted.view_of())?
+    let id3 = now_message_id(now_ns + 2_000_000u64)
+    let env3 = tdrive.tg_protocol.encode_unencrypted(id3, req3.view_of())
+    if !conn.send(env3.view_of()) {
+        fail tdrive.core.Error.Protocol("set_client_DH_params send failed")
+    }
+    let raw3 = match conn.recv() {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("set_client_DH_params response missing"),
+    }
+    let (_, gen_body) = match tdrive.tg_protocol.decode_unencrypted(raw3.view_of()) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("set_client_DH_params response invalid"),
+    }
+    let gen = match tdrive.tg_protocol.parse_dh_gen(gen_body.view_of()) {
+        .Some(v) => v,
+        .None => fail tdrive.core.Error.Protocol("invalid dh_gen answer"),
+    }
+    let nonce_hash1 = match gen {
+        .Ok { nonce: n3, server_nonce: sn3, new_nonce_hash1: h1 } => {
+            if n3 != nonce || sn3 != res.server_nonce {
+                fail tdrive.core.Error.Protocol("dh_gen_ok nonce mismatch")
+            }
+            h1
+        },
+        .Retry { .. } => fail tdrive.core.Error.Protocol("DH retry requested"),
+        .Fail { .. } => fail tdrive.core.Error.Protocol("DH exchange failed"),
+    };
+
+    let auth_key_big = tdrive.tg_protocol.crypto.mod_pow(g_a, b_param, modulus)?
+    let auth_key_vec = tdrive.tg_protocol.crypto.big_to_be(auth_key_big, 256)?
+    let auth_key = to_256(auth_key_vec.view_of())
+    let expect_hash = tdrive.tg_protocol.crypto.nonce_hash1(new_nonce, auth_key)
+    let i2: u64 = 0
+    while i2 < 16 {
+        if expect_hash[i2] != nonce_hash1[i2] {
+            fail tdrive.core.Error.Protocol("auth key verification failed")
+        }
+        i2 += 1
+    }
+    let key_id = auth_key_id_of(auth_key)
+    let salt = tdrive.tg_protocol.crypto.server_salt(new_nonce, res.server_nonce)
+    let session_id = entropy.session_id
+
+    (conn, AuthSession { auth_key: auth_key, auth_key_id: key_id, session_id: session_id, server_salt: salt, dc: dc })
+}
+
+/// Perform the full MTProto auth-key exchange on `conn`.
+pub fn exchange_auth_key(
+    move conn: Connection,
+    now_ns: u64,
+    dc: i32,
+) -> (Connection, AuthSession) needs { std.os.Libc, std.sys.Random } fails { tdrive.core.Error, std.DivByZero } {
+    let entropy = ExchangeEntropy {
+        nonce: to16(rand_bytes(16)?)
+        new_nonce: to32(rand_bytes(32)?)
+        b: rand_bytes(32)?
+        session_id: u64_from_be(rand_bytes(8)?.view_of()).to_i64()
+        extra: rand_bytes(64)?
+    }
+    exchange_auth_key_with_entropy(move conn, now_ns, dc, entropy)?
+}
+
+priv fn to_256(v: [u8]) -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    let i: u64 = 0
+    while i < 256 && i < v.len {
+        out[i] = v[i]
+        i += 1
+    }
+    out
+}

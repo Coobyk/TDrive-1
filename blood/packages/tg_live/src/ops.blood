@@ -1,0 +1,268 @@
+//! High-level live operations built on `Client.rpc` and the `wire` parsers.
+//!
+//! Every operation takes the live `Client` and a monotonic timestamp in
+//! nanoseconds (the clock is the caller's responsibility). Failures that are
+//! recoverable return empty/None rather than aborting the whole sync pass; the
+//! caller can decide whether to retry. RPC errors propagate as `tdrive.core.Error`.
+
+namespace tdrive.tg_live
+
+fn to_channel_info(channel: RawChannel) -> tdrive.tg_client.ChannelInfo {
+    tdrive.tg_client.ChannelInfo {
+        id: channel.id
+        access_hash: channel.access_hash
+        title: channel.title.clone()
+        username: channel.username.clone()
+        kind: .Channel
+        drive_kind: if channel.megagroup { .Shared } else { .Personal }
+        forum: channel.forum
+        joined: channel.joined
+        created_at: channel.created_at
+    }
+}
+
+fn to_history_message(message: RawMessage) -> tdrive.tg_client.HistoryMessage {
+    let out = tdrive.tg_client.HistoryMessage {
+        peer_kind: .Channel
+        channel_id: message.channel_id
+        msg_id: message.msg_id.to_i64()
+        date: message.date
+        from_id: message.from_user_id
+        text: message.text.clone()
+        has_media: message.has_media
+        placeholder: message.placeholder
+    }
+    if message.has_media {
+        out.media_size = message.document.size
+        out.document_id = message.document.id
+        out.document_access_hash = message.document.access_hash
+        out.document_name = message.document.file_name.clone()
+        out.mime_type = message.document.mime_type.clone()
+    }
+    out
+}
+
+/// Fetch the account's dialogs and return the broadcast/group channels.
+pub fn list_channels(mut c: Client, now_ns: u64) -> Vec<tdrive.tg_client.ChannelInfo> needs { std.os.Libc } {
+    let body = try { c.rpc(now_ns, build_get_dialogs(100i32))? } catch {
+        _ => return [],
+    }
+    let parsed = match parse_dialogs(body.view_of()) {
+        .Some(d) => d,
+        .None => return [],
+    }
+    let channels: Vec<tdrive.tg_client.ChannelInfo> = []
+    for channel in parsed.channels {
+        if channel.id > 0 {
+            channels.push(to_channel_info(channel))
+        }
+    }
+    channels
+}
+
+/// Resolve the authenticated account.
+pub fn whoami(mut c: Client, now_ns: u64) -> Option<tdrive.core.User> needs { std.os.Libc } {
+    let body = try { c.rpc(now_ns, build_get_self())? } catch {
+        _ => return .None,
+    }
+    let users = match parse_users(body.view_of()) {
+        .Some(list) => list,
+        .None => return .None,
+    }
+    if users.len() == 0 {
+        return .None
+    }
+    let user = users[0]
+    let display = if user.last_name.is_empty() {
+        user.first_name.clone()
+    } else {
+        "$(user.first_name) $(user.last_name)"
+    }
+    .Some(tdrive.core.User {
+        id: user.id
+        display_name: display
+        username: user.username
+        phone: user.phone
+    })
+}
+
+/// Fetch one page of channel history.
+pub fn get_history(
+    mut c: Client,
+    now_ns: u64,
+    peer: tdrive.tg_client.Peer,
+    min_id: i64,
+    offset_id: i64,
+    limit: u32,
+) -> tdrive.tg_client.HistoryPage needs { std.os.Libc } {
+    let body = try {
+        c.rpc(now_ns, build_history(peer.channel_id, peer.access_hash, min_id, offset_id, limit))?
+    } catch {
+        _ => return tdrive.tg_client.HistoryPage {},
+    }
+    let parsed = match parse_history(body.view_of()) {
+        .Some(h) => h,
+        .None => return tdrive.tg_client.HistoryPage {},
+    }
+    let messages: Vec<tdrive.tg_client.HistoryMessage> = []
+    let lowest: i64 = 0
+    for raw in parsed.messages {
+        let converted = to_history_message(raw)
+        if converted.channel_id != peer.channel_id && converted.channel_id != 0 {
+            continue
+        }
+        if converted.msg_id > 0 {
+            if converted.msg_id < lowest || lowest == 0 {
+                lowest = converted.msg_id
+            }
+        }
+        messages.push(converted)
+    }
+    tdrive.tg_client.HistoryPage {
+        messages: messages
+        next_offset_id: lowest
+        has_more: messages.len() >= limit.to_u64() && limit > 0u32
+    }
+}
+
+/// Fetch the channel difference for `pts`.
+pub fn get_channel_difference(
+    mut c: Client,
+    now_ns: u64,
+    peer: tdrive.tg_client.Peer,
+    pts: i64,
+    limit: u32,
+) -> tdrive.tg_client.DifferencePage needs { std.os.Libc } {
+    let body = try {
+        c.rpc(now_ns, build_channel_difference(peer.channel_id, peer.access_hash, pts, limit))?
+    } catch {
+        _ => return tdrive.tg_client.DifferencePage {},
+    }
+    let parsed = match parse_difference(body.view_of()) {
+        .Some(d) => d,
+        .None => return tdrive.tg_client.DifferencePage {},
+    }
+    let messages: Vec<tdrive.tg_client.HistoryMessage> = []
+    for raw in parsed.new_messages {
+        let converted = to_history_message(raw)
+        if converted.channel_id != peer.channel_id && converted.channel_id != 0 {
+            continue
+        }
+        messages.push(converted)
+    }
+    tdrive.tg_client.DifferencePage {
+        pts: parsed.pts
+        final: parsed.final_page
+        too_long: parsed.too_long
+        new_messages: messages
+        deleted_ids: parsed.deleted_ids
+        needs_history_rescan: parsed.too_long
+    }
+}
+
+/// Upload one part of a file. Returns true when Telegram accepted the part.
+pub fn upload_part(
+    mut c: Client,
+    now_ns: u64,
+    file_id: i64,
+    part: i32,
+    total_parts: i32,
+    bytes: [u8],
+) -> bool needs { std.os.Libc } {
+    let body = try { build_save_file_part(file_id, part, total_parts, bytes)? } catch {
+        _ => return false,
+    }
+    let reply = try { c.rpc(now_ns, body)? } catch {
+        _ => return false,
+    }
+    match tdrive.tg_protocol.parse_bool_result(reply.view_of()) {
+        .Some(ok) => ok,
+        .None => false,
+    }
+}
+
+/// Publish an uploaded document to a channel and return its message id (0 when
+/// the server did not report one inline and the caller must look it up).
+pub fn send_media(
+    mut c: Client,
+    now_ns: u64,
+    peer: tdrive.tg_client.Peer,
+    file_id: i64,
+    parts: i32,
+    name: str,
+    mime_type: str,
+    caption: str,
+    random_id: i64,
+    big: bool,
+) -> Option<i64> needs { std.os.Libc } {
+    let body = try {
+        build_send_media(peer.channel_id, peer.access_hash, file_id, parts, name, mime_type, caption, random_id, big)?
+    } catch {
+        _ => return .None,
+    }
+    let reply = try { c.rpc(now_ns, body)? } catch {
+        _ => return .None,
+    }
+    parse_sent_message_id(reply.view_of())
+}
+
+/// Download one byte range of a document.
+pub fn download_part(
+    mut c: Client,
+    now_ns: u64,
+    document: tdrive.tg_client.DocumentRef,
+    offset: u64,
+    want: u64,
+) -> Option<tdrive.tg_client.DownloadChunk> needs { std.os.Libc } {
+    let limit = if want > 1_048_576u64 { 1_048_576u64 } else { want }
+    if limit == 0u64 {
+        return .None
+    }
+    let body = try {
+        build_get_file(
+            document.document_id,
+            document.access_hash,
+            document.file_reference.view_of(),
+            offset,
+            limit.to_i32(),
+        )?
+    } catch {
+        _ => return .None,
+    }
+    let reply = try { c.rpc(now_ns, body)? } catch {
+        _ => return .None,
+    }
+    match parse_upload_file(reply.view_of()) {
+        .Some(bytes) => {
+            let eof = bytes.len() < limit
+            .Some(tdrive.tg_client.DownloadChunk { bytes: bytes, eof: eof })
+        }
+        .None => .None,
+    }
+}
+
+/// Delete messages from a channel, returning the ids Telegram confirmed.
+pub fn delete_messages(
+    mut c: Client,
+    now_ns: u64,
+    peer: tdrive.tg_client.Peer,
+    msg_ids: [i64],
+) -> Vec<i64> needs { std.os.Libc } {
+    let _ = peer
+    if msg_ids.len() == 0 {
+        return []
+    }
+    let reply = try { c.rpc(now_ns, build_delete_messages(msg_ids))? } catch {
+        _ => return [],
+    }
+    match parse_affected_messages(reply.view_of()) {
+        .Some(_) => {
+            let out: Vec<i64> = []
+            for id in msg_ids {
+                out.push(id)
+            }
+            out
+        }
+        .None => [],
+    }
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "tg_live"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } }
+        Dep { name: "tg_protocol", source: .Path { path: "../tg_protocol" } }
+        Dep { name: "tg_client", source: .Path { path: "../tg_client" } }
+        Dep { name: "sync", source: .Path { path: "../sync" } }
+        Dep { name: "projection", source: .Path { path: "../projection" } }
+        Dep { name: "backup", source: .Path { path: "../backup" } }
+        Dep { name: "crypto_stream", source: .Path { path: "../crypto_stream" } }
+    ]
+    ffi: Ffi {}
+}

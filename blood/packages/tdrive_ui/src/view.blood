@@ -247,7 +247,13 @@ pub fn draw(s: tdrive_ui.state.State, mut v: ui.View<tdrive_ui.state.Msg>) {
     let p = tdrive_ui.theme.palette(s.theme)
     let th = tdrive_ui.theme.kit_theme(s.theme)
     let root = tdrive_ui.theme.root_style(p, mut v)
-    v.col("tdrive-root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root }) { mut v =>
+    v.col("tdrive-root", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 0.0
+        style: root
+        pad: pad(s.safe_left, s.safe_top, s.safe_right, s.safe_bottom)
+    }) { mut v =>
         match tdrive_ui.state.screen(s) {
             .Startup => auth_screen(s, p, th, page_w, mut v),
             .SignIn => auth_screen(s, p, th, page_w, mut v),
@@ -290,9 +296,19 @@ fn auth_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.toke
             style: panel
             pad: pad(24.0, 22.0, 24.0, 22.0)
         }) { mut v =>
-            v.label_styled("Connect your Telegram account", heading)
-            v.label_styled("Your files, organized around your own Telegram account.", muted)
-            if s.auth is .Unconfigured || s.auth is .Failed {
+            v.label_styled("Connect Telegram", heading)
+            v.label_styled("Sign in with your Telegram account.", muted)
+            if s.auth is .WaitingPassword {
+                v.field("auth-password", "Two-step password", s.auth_password.clone(), ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 34.0 }
+                    font: .None
+                    style: input
+                }, { move value => tdrive_ui.state.Msg.AuthPasswordChanged(move value) })
+                v.row("auth-password-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.button_styled("auth-password-submit", "Sign in", accent, tdrive_ui.state.Msg.AuthPasswordSubmit)
+                }
+            } else if s.auth is .Unconfigured || s.auth is .Failed {
                 v.field("auth-phone", "Phone number", s.auth_phone.clone(), ui.FieldSpec {
                     w: .Fill
                     h: .Fixed { pt: 34.0 }
@@ -310,15 +326,45 @@ fn auth_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.toke
                     style: input
                 }, { move value => tdrive_ui.state.Msg.CodeChanged(move value) })
                 v.row("auth-verify-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                    v.button_styled("auth-verify", "Verify code", accent, tdrive_ui.state.Msg.AuthDone(true))
+                    v.button_styled("auth-verify", "Verify code", accent, tdrive_ui.state.Msg.AuthVerifyCode)
                 }
             }
             if !s.auth_error.is_empty() {
                 v.label_styled(s.auth_error.clone(), muted)
             }
-            v.label_styled("API credentials and session keys stay on this device.", muted)
+            if page_w < 720.0 {
+                auth_keypad(p, mut v)
+            }
+            v.label_styled("Session keys stay on this device.", muted)
         }
     }
+}
+
+fn auth_keypad(p: tdrive_ui.theme.Palette, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let key_style = tdrive_ui.theme.secondary_button_style(p, mut v)
+    v.col("auth-keypad", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        auth_key_row("auth-keys-1", "1", "2", "3", key_style, mut v)
+        auth_key_row("auth-keys-2", "4", "5", "6", key_style, mut v)
+        auth_key_row("auth-keys-3", "7", "8", "9", key_style, mut v)
+        auth_key_row("auth-keys-4", "+", "0", "<", key_style, mut v)
+    }
+}
+
+fn auth_key_row(key: str, first: str, second: str, third: str, style: ui.StyleId, mut v: ui.View<tdrive_ui.state.Msg>) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        auth_key("${key}-a", first, style, mut v)
+        auth_key("${key}-b", second, style, mut v)
+        auth_key("${key}-c", third, style, mut v)
+    }
+}
+
+fn auth_key(key: str, label: str, style: ui.StyleId, mut v: ui.View<tdrive_ui.state.Msg>) {
+    let msg = if label == "<" {
+        tdrive_ui.state.Msg.AuthBackspace
+    } else {
+        tdrive_ui.state.Msg.AuthKey(label.clone())
+    }
+    v.button_box(key, label, .Fill, .Fixed { pt: 42.0 }, style, msg)
 }
 
 fn vault_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tokens.Theme, page_w: f32, mut v: ui.View<tdrive_ui.state.Msg>) {
@@ -338,7 +384,7 @@ fn vault_screen(s: tdrive_ui.state.State, p: tdrive_ui.theme.Palette, th: ui.tok
             pad: pad(24.0, 22.0, 24.0, 22.0)
         }) { mut v =>
             v.label_styled("Unlock your vault", heading)
-            v.label_styled("Your drives are encrypted with a password that never leaves this device.", muted)
+            v.label_styled("Decrypt with the password for this device.", muted)
             v.field("vault-password", "Vault password", s.vault_password.clone(), ui.FieldSpec {
                 w: .Fill
                 h: .Fixed { pt: 34.0 }

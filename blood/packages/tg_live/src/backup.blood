@@ -1,0 +1,178 @@
+//! Live photo-backup upload: turns a backup `UploadRequest` into a TDX1
+//! upload (optional v1 stream encryption), uploads the stored bytes to a
+//! Telegram channel and publishes the file-upload operation message.
+
+namespace tdrive.tg_live
+
+pub struct BackupReceipt {
+    pub msg_id: i64 = 0
+    pub stored_size: u64 = 0
+    pub encrypted: bool = false
+}
+
+fn mime_for(name: str) -> str {
+    let lower = std.text.lower(name)
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".heic") || lower.ends_with(".heif") {
+        "image/heic"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".mkv") {
+        "video/x-matroska"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// The TDX1 caption for a backup upload.
+pub fn backup_caption(
+    request: tdrive.backup.UploadRequest,
+    encrypted: bool,
+    stored_size: u64,
+) -> str {
+    let name = tdrive.core.base_name(request.relative_path)
+    let final_name = if name.is_empty() { request.item_id.clone() } else { name }
+    let operation = tdrive.core.Operation {
+        op_type: .FileUpload
+        parent: request.destination_parent_id.clone()
+        name: final_name
+        file_size: if encrypted { stored_size } else { request.size }
+        file_upload_time: request.modified_at
+        encrypted: encrypted
+        plaintext_size: if encrypted { request.size } else { 0u64 }
+        encryption_version: if encrypted { 1u32 } else { 0u32 }
+    }
+    tdrive.projection.format(operation)
+}
+
+fn read_file_bytes(path: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if path.is_empty() {
+        return .None
+    }
+    let fd = try { std.os.open(path, 0i32, 0u32)? } catch {
+        _ => return .None,
+    }
+    let out: Vec<u8> = []
+    let chunk: [u8; 65_536] = [0; 65_536]
+    let done = false
+    while !done {
+        let n = try { std.os.read(fd, mut chunk[0..65_536])? } catch {
+            _ => 0u64,
+        }
+        if n == 0u64 {
+            done = true
+        } else {
+            let i: u64 = 0
+            while i < n {
+                out.push(chunk[i])
+                i += 1
+            }
+        }
+    }
+    std.os.close_quiet(move fd)
+    .Some(out)
+}
+
+/// Upload one backup file and publish it as a TDX1 file-upload message.
+///
+/// When `master_key` is present the plaintext is encrypted with the v1 stream
+/// format before upload; `salt` must be fresh per file. Multipart files are
+/// not handled here and return `.None`.
+pub fn upload_backup_file(
+    mut client: Client,
+    now_ns: u64,
+    peer: tdrive.tg_client.Peer,
+    request: tdrive.backup.UploadRequest,
+    master_key: Option<[u8; 32]>,
+    salt: [u8; 16],
+    operation_id: str,
+) -> Option<BackupReceipt> needs { std.os.Libc } {
+    if !request.encrypt {
+        return .None
+    }
+    let plain = match read_file_bytes(request.source_path.clone()) {
+        .Some(bytes) => bytes,
+        .None => return .None,
+    }
+    if plain.len() != request.size {
+        return .None
+    }
+    let encrypted = master_key is .Some(_)
+    let stored: Vec<u8> = []
+    if encrypted {
+        let key = master_key ?? [0; 32]
+        let sealed = try {
+            tdrive.crypto_stream.encrypt_all(plain.view_of(), key, salt)?
+        } catch {
+            _ => return .None,
+        }
+        stored = sealed
+    } else {
+        if !tdrive.uploads.valid_operation_id(operation_id) {
+            return .None
+        }
+        stored = plain
+    };
+    let stored_size = stored.len()
+    if stored_size == 0u64 || !tdrive.core.fits_single_part(stored_size) {
+        return .None
+    }
+    let file_id = tdrive.uploads.stable_random_id(operation_id, "file")
+    if !upload_part(mut client, now_ns, file_id, 0i32, 1i32, stored.view_of()) {
+        return .None
+    }
+    let caption = backup_caption(request.clone(), encrypted, stored_size)
+    let name = tdrive.core.base_name(request.relative_path)
+    let final_name = if name.is_empty() { request.item_id.clone() } else { name }
+    let random_id = tdrive.uploads.body_random_id(operation_id)
+    let msg_id = send_media(
+        mut client,
+        now_ns,
+        peer,
+        file_id,
+        1i32,
+        final_name,
+        mime_for(request.relative_path.clone()),
+        caption,
+        random_id,
+        false,
+    ) ?? 0i64
+    .Some(BackupReceipt { msg_id: msg_id, stored_size: stored_size, encrypted: encrypted })
+}
+
+test "backup captions carry TDX1 upload metadata and encryption fields" {
+    let request = tdrive.backup.UploadRequest {
+        account_id: 1
+        drive_id: 77
+        item_id: "item-1"
+        source_path: "/storage/emulated/0/DCIM/a.jpg"
+        relative_path: "DCIM/a.jpg"
+        size: 1234u64
+        modified_at: 1700000000
+        encrypt: true
+        destination_parent_id: "d:photos"
+    }
+    let plain = backup_caption(request, false, 1234u64)
+    assert plain.starts_with("TDX1|t=f|p=d:photos|n=a.jpg|sz=1234|ts=1700000000")
+    let sealed = backup_caption(request, true, 1314u64)
+    assert sealed.contains("sz=1314")
+    assert sealed.contains("enc=1")
+    assert sealed.contains("psz=1234")
+}
+
+test "mime types map from backup file extensions" {
+    assert mime_for("DCIM/IMG_1.JPG") == "image/jpeg"
+    assert mime_for("clip.mp4") == "video/mp4"
+    assert mime_for("blob") == "application/octet-stream"
+}

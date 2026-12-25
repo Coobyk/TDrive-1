@@ -1,0 +1,273 @@
+//! Photo/video backup for the Android shell.
+//!
+//! The C host enumerates MediaStore into tab-separated lines and exposes the
+//! result through `HostMedia.scan_media`. The worker feeds those entries into
+//! `tdrive.backup`, claims uploads within the shared budget and publishes each
+//! file through `tdrive.tg_live.upload_backup_file`.
+
+namespace tdrive_android
+
+extern service HostMedia {
+    fn scan_media(handle: u64, mut out: [u8]) -> u64 = "blood_android_scan_media"
+}
+
+pub struct BackupPassSummary {
+    pub discovered: u64 = 0
+    pub uploaded: u64 = 0
+    pub failed: u64 = 0
+}
+
+fn now_secs() -> i64 needs { HostLog } {
+    (now_ns() / 1_000_000_000u64).to_i64()
+}
+
+fn parse_scan_text(text: str) -> Vec<tdrive.backup.ScanEntry> {
+    let entries: Vec<tdrive.backup.ScanEntry> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parts = trimmed.split("\t")
+        if parts.len() < 3 {
+            continue
+        }
+        let size = try { std.num.parse_u64(parts[0])? } catch { _ => 0u64 }
+        let mtime = try { std.num.parse_i64(parts[1])? } catch { _ => 0i64 }
+        if size == 0u64 || parts[2].is_empty() {
+            continue
+        }
+        entries.push(tdrive.backup.ScanEntry {
+            path: parts[2].clone()
+            size: size
+            modified_at: mtime
+        })
+    }
+    entries
+}
+
+/// Read the MediaStore scan produced by the host.
+///
+/// `scan_media` returns the required byte length; when a scan was returned the
+/// bytes are handed back as the callback's remaining output.
+fn read_media_scan(handle: u64) -> str needs { HostMedia } {
+    provide { std.mem.Arena } {
+        let probe: [u8] = std.slice.new<u8>(1u64, 0u8)
+        let need = HostMedia.scan_media(handle, mut probe)
+        if need == 0u64 || need > 8_388_608u64 {
+            return ""
+        }
+        let buf: [u8] = std.slice.new<u8>(need, 0u8)
+        let got = HostMedia.scan_media(handle, mut buf)
+        if got == 0u64 {
+            return ""
+        }
+        let len = if got < need { got } else { need }
+        return std.text.from_utf8_slice(buf[0..len]) catch {
+            std.Malformed { .. } => ""
+        }
+    }
+}
+
+fn random_salt() -> [u8; 16] needs { std.os.Libc } {
+    let raw = random_bytes(16u64)
+    let salt: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16u64 && i < raw.len() {
+        salt[i] = raw[i]
+        i += 1
+    }
+    salt
+}
+
+fn ledger_path(files_dir: str) -> str {
+    if files_dir.is_empty() {
+        ""
+    } else {
+        "$files_dir/backup-ledger.json"
+    }
+}
+
+fn read_ledger(files_dir: str) -> Option<tdrive.backup.Ledger> needs { std.os.Libc } {
+    let path = ledger_path(files_dir)
+    if path.is_empty() {
+        return .None
+    }
+    let bytes = match read_text_file(path) {
+        .Some(text) => text,
+        .None => return .None,
+    }
+    match tdrive.backup.Ledger.from_json(bytes) {
+        .Ok(ledger) => .Some(ledger),
+        .Err(_) => .None,
+    }
+}
+
+fn save_ledger(files_dir: str, ledger: tdrive.backup.Ledger) needs { std.os.Libc } {
+    let path = ledger_path(files_dir)
+    if path.is_empty() {
+        return
+    }
+    let text = tdrive.backup.Ledger.to_json(ledger)
+    write_text_file(path, text)
+}
+
+fn read_text_file(path: str) -> Option<str> needs { std.os.Libc } {
+    let fd = try { std.os.open(path, 0i32, 0u32)? } catch {
+        _ => return .None,
+    }
+    let out: Vec<u8> = []
+    let chunk: [u8; 4096] = [0; 4096]
+    let done = false
+    while !done {
+        let n = try { std.os.read(fd, mut chunk[0..4096])? } catch {
+            _ => 0u64,
+        }
+        if n == 0u64 {
+            done = true
+        } else {
+            let i: u64 = 0
+            while i < n {
+                out.push(chunk[i])
+                i += 1
+            }
+        }
+    }
+    std.os.close_quiet(move fd)
+    let result: Option<str> = try {
+        .Some(std.text.from_utf8_slice(out.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    result
+}
+
+fn write_text_file(path: str, text: str) needs { std.os.Libc } {
+    let fd = try { std.os.open(path, 1i32 | 64i32 | 512i32, 384u32)? } catch {
+        _ => return,
+    }
+    let bytes = std.bytes.of_str(text)
+    let _ = try { std.os.write_all(fd, bytes.view_of())? } catch {
+        _ => ()
+    }
+    std.os.close_quiet(move fd)
+}
+
+/// Run one photo-backup pass: scan MediaStore, enqueue new media, upload the
+/// queued items within the policy budget and persist the ledger.
+pub fn backup_pass(handle: u64, mut w: Worker) needs { std.os.Libc, HostMedia, HostLog, HostMail } {
+    if !w.synced {
+        return
+    }
+    let peer = match w.peer {
+        .Some(p) => p,
+        .None => return,
+    }
+    let client = match w.client {
+        .Some(c) => c,
+        .None => return,
+    }
+    let text = read_media_scan(handle)
+    if text.is_empty() {
+        return
+    }
+    let entries = parse_scan_text(text)
+    if entries.len() == 0 {
+        return
+    }
+    let scope = tdrive.backup.BackupScope { account_id: 1, drive_id: w.drive.id }
+    let ledger = match read_ledger(w.files_dir) {
+        .Some(stored) => stored,
+        .None => tdrive.backup.Ledger.new(scope),
+    }
+    let queue = tdrive.backup.Queue {}
+    let policy = tdrive.backup.UploadPolicy {
+        encrypt: true
+        require_encryption: false
+        destination_parent_id: ""
+        destination_folder: "Photo backup"
+        max_plaintext_bytes: tdrive.core.MAX_FILE_BYTES
+    }
+    let config = tdrive.backup.DiscoveryConfig {
+        selected_roots: []
+        media: .ImagesAndVideos
+        max_entries: 500u64
+        max_candidates: 500u64
+    }
+    let discovery = tdrive.backup.discover(entries, config)
+    let enqueued = queue.enqueue(mut ledger, discovery.candidates, now_secs())
+    let summary = BackupPassSummary { discovered: enqueued.added + enqueued.changed }
+    let mut_client = client
+    let round: u32 = 0
+    while round < 20u32 {
+        let request_opt: Option<tdrive.backup.UploadRequest> = match queue.claim(mut ledger, policy, now_secs()) {
+            .Ok(found) => found,
+            .Err(_) => .None,
+        }
+        let request = match request_opt {
+            .Some(r) => r,
+            .None => break
+        }
+        let receipt = tdrive.tg_live.upload_backup_file(
+            mut mut_client,
+            now_ns(),
+            peer,
+            request.clone(),
+            .None,
+            random_salt(),
+            request.item_id.clone(),
+        )
+        match receipt {
+            .Some(ok) => {
+                let _ = queue.complete(mut ledger, request.item_id.clone(), tdrive.backup.UploadOutcome.Receipt {
+                    remote_id: "m:${ok.msg_id}"
+                    remote_message_id: ok.msg_id
+                }, now_secs())
+                summary.uploaded += 1
+            }
+            .None => {
+                let _ = queue.complete(mut ledger, request.item_id.clone(), tdrive.backup.UploadOutcome.Failed {
+                    error: "upload failed"
+                    retryable: true
+                }, now_secs())
+                summary.failed += 1
+            }
+        }
+        round += 1u32
+    }
+    w.client = .Some(mut_client)
+    save_ledger(w.files_dir, ledger)
+    if summary.uploaded > 0u64 || summary.failed > 0u64 {
+        notify_backup(handle, summary)
+    }
+}
+
+fn notify_backup(handle: u64, summary: BackupPassSummary) needs { HostMail, HostLog } {
+    match tdrive_android.state_share_of(handle) {
+        .Some(shared) => {
+            let _ = std.sync.Shared.with_mutex<tdrive_ui.state.State, ()>(shared, |mut st: tdrive_ui.state.State| -> () {
+                if summary.uploaded > 0u64 {
+                    st.push_toast(.Ok, "Backed up ${summary.uploaded} photo(s)")
+                }
+                if summary.failed > 0u64 {
+                    st.push_toast(.Danger, "${summary.failed} backup upload(s) failed")
+                }
+            })
+            tdrive_android.state_release(move shared)
+            HostMail.push(5i32, b"")
+            HostLog.notify(handle)
+        }
+        .None => ()
+    }
+}
+
+test "parses MediaStore scan lines and skips malformed entries" {
+    let text = "1234\t1700000000\t/storage/emulated/0/DCIM/a.jpg\n0\t1700000001\t/storage/emulated/0/DCIM/empty.jpg\nnot-a-number\t1700000002\t/x.jpg\n\ngarbage\n55\t1700000003\t/storage/emulated/0/DCIM/b.mp4\n"
+    let entries = parse_scan_text(text)
+    assert entries.len() == 2u64
+    assert entries[0].path == "/storage/emulated/0/DCIM/a.jpg"
+    assert entries[0].size == 1234u64
+    assert entries[0].modified_at == 1700000000i64
+    assert entries[1].path == "/storage/emulated/0/DCIM/b.mp4"
+    assert entries[1].size == 55u64
+}

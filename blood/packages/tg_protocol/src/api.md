@@ -91,3 +91,19 @@ Hex ids in `STANDARD_CONSTRUCTORS` are constants; each request has an
 - `updates.getChannelDifference` uses the empty channel-messages filter.
 - The transport decoder does not perform MTProto's initial `ReReqPQ` handshake
   or TCP keepalive.
+
+## Live transport primitives (new)
+
+- `aes.blood` — pure-Blood AES-128/256 block cipher with IGE and big-endian
+  CTR modes (`encrypt_block`, `decrypt_block`, `ige_encrypt`, `ige_decrypt`,
+  `ctr_xor`). Tested against FIPS-197 and the IGE/CTR reference vectors.
+- `crypto.blood` — auth-key exchange crypto: bigint `mod_pow`, big-endian
+  conversion, `RSA_MODULUS_0/1` with fingerprints, `rsa_pad_encrypt_with`,
+  `exchange_keys`, `nonce_hash1`, `server_salt`, and exchange-answer
+  encrypt/decrypt.
+- `handshake.blood` — unencrypted MTProto envelopes, `req_pq_multi`,
+  `resPQ`, `p_q_inner_data_dc`, `req_DH_params`, `server_DH_params_ok`,
+  `server_DH_inner_data`, `set_client_DH_params`, `dh_gen_*`, and deterministic
+  `decompose_pq`.
+- `mtproto_cipher.blood` — MTProto 2.0 message key/KDF derivation, encrypted
+  message construction and verification.

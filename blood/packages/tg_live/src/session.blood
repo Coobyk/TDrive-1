@@ -1,0 +1,109 @@
+//! Durable session record for the live MTProto auth key.
+//!
+//! The record contains only what an MTProto session needs to resume: the DC
+//! id, the 256-byte auth key, its id, the session id and the server salt. It
+//! carries an explicit authorization flag so a pre-login auth key is never
+//! mistaken for a signed-in account.
+
+namespace tdrive.tg_live
+
+pub const SESSION_MAGIC: [u8; 8] = [84, 68, 86, 83, 69, 83, 83, 49]
+pub const SESSION_BYTES: u64 = 293
+
+/// Serialize a session. `authorized` records whether login completed.
+pub fn encode_session(session: AuthSession, authorized: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SESSION_BYTES)
+    out.push_bytes(SESSION_MAGIC)
+    out.push_u32_le(session.dc.to_u32())
+    out.push_bytes(session.auth_key)
+    out.push_u64_le(session.auth_key_id)
+    out.push_u64_le(session.session_id.to_u64())
+    out.push_u64_le(session.server_salt.to_u64())
+    out.push_byte(if authorized { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a session record, rejecting wrong magic or truncated data.
+pub fn decode_session(data: [u8]) -> Option<AuthSession> {
+    if data.len() != SESSION_BYTES {
+        return .None
+    }
+    let i: u64 = 0
+    while i < 8 {
+        if data[i] != SESSION_MAGIC[i] {
+            return .None
+        }
+        i += 1
+    }
+    let dc = read_i32_at(data, 8)
+    let auth_key: [u8; 256] = [0; 256]
+    let k: u64 = 0
+    while k < 256 {
+        auth_key[k] = data[12 + k]
+        k += 1
+    }
+    let auth_key_id = read_u64_at(data, 268)
+    let session_id = read_u64_at(data, 276).to_i64()
+    let server_salt = read_u64_at(data, 284).to_i64()
+    .Some(AuthSession {
+        auth_key: auth_key
+        auth_key_id: auth_key_id
+        session_id: session_id
+        server_salt: server_salt
+        dc: dc
+    })
+}
+
+/// Whether a session record marks a completed login.
+pub fn session_authorized(data: [u8]) -> bool {
+    data.len() == SESSION_BYTES && data[292] == 1u8
+}
+
+priv fn read_i32_at(data: [u8], at: u64) -> i32 {
+    (data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)).to_i32()
+}
+
+priv fn read_u64_at(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v |= data[at + i].to_u64() << (i * 8u64)
+        i += 1
+    }
+    v
+}
+
+test "session record round-trips and preserves the authorization flag" {
+    let key: [u8; 256] = [0; 256]
+    let i: u64 = 0
+    while i < 256 {
+        key[i] = (i % 251).to_u8()
+        i += 1
+    }
+    let session = AuthSession {
+        auth_key: key
+        auth_key_id: 0x1122334455667788u64
+        session_id: -1234567890i64
+        server_salt: 99887766i64
+        dc: 1i32
+    }
+    let raw = encode_session(session, true)
+    assert raw.len() == SESSION_BYTES
+    assert session_authorized(raw.view_of())
+    let back = decode_session(raw.view_of())
+    assert back.is_some()
+    let parsed = decode_session(raw.view_of()) ?? AuthSession {
+        auth_key: key, auth_key_id: 0u64, session_id: 0i64, server_salt: 0i64, dc: 0i32
+    }
+    assert parsed.auth_key_id == 0x1122334455667788u64
+    assert parsed.session_id == -1234567890i64
+    assert parsed.server_salt == 99887766i64
+    assert parsed.dc == 1i32
+    assert parsed.auth_key[0] == 0u8 && parsed.auth_key[255] == (255u64 % 251u64).to_u8()
+    let unauthorized = encode_session(session, false)
+    assert !session_authorized(unauthorized.view_of())
+    assert decode_session(b"short").is_none()
+}

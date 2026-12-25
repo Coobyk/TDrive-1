@@ -1,0 +1,130 @@
+//! Encryption, RPC framing and response decoding over a live MTProto connection.
+
+namespace tdrive.tg_live
+
+pub struct Client {
+    pub conn: Connection
+    pub session: AuthSession
+    pub seq_no: i32 = 1i32
+    rng: u64 = 0x9E3779B97F4A7C15u64
+}
+
+pub fn Client.new(move conn: Connection, move session: AuthSession) -> Client {
+    let seed = session.session_id.to_u64() ^ session.server_salt.to_u64() ^ 0x9E3779B97F4A7C15u64
+    let rng = if seed == 0u64 { 0x2545F4914F6CDD1Du64 } else { seed }
+    Client { conn: conn, session: session, seq_no: 1i32, rng: rng }
+}
+
+priv fn next_rand(mut c: Client) -> u64 {
+    let x = c.rng
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    c.rng = x
+    x
+}
+
+priv fn message_padding(mut c: Client) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8u64 {
+        let word = next_rand(mut c)
+        let j: u64 = 0
+        while j < 8u64 {
+            out.push(((word >> (j * 8u64)) & 0xffu64).to_u8())
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether the underlying TCP connection is still usable.
+pub fn Client.is_connected(c: Client) -> bool {
+    c.conn.is_open()
+}
+
+/// Send one encrypted RPC request and return the result body (or fail with the RPC error).
+pub fn Client.rpc(mut c: Client, now_ns: u64, body: [u8]) -> Vec<u8> needs { std.os.Libc } fails { tdrive.core.Error, std.DivByZero } {
+    let msg_id = now_message_id(now_ns)
+    let seq = c.seq_no
+    c.seq_no += 2i32
+    let padding = message_padding(mut c)
+    let message = tdrive.tg_protocol.mtproto_cipher.encrypt_message_with_padding(
+        c.session.auth_key,
+        c.session.auth_key_id,
+        c.session.server_salt,
+        c.session.session_id,
+        msg_id,
+        seq,
+        body,
+        padding.view_of(),
+    )
+    if !c.conn.send(message.view_of()) {
+        fail tdrive.core.Error.Protocol("RPC send failed")
+    }
+    let done = false
+    let result: Vec<u8> = []
+    while !done {
+        let raw = match c.conn.recv() {
+            .Some(v) => v,
+            .None => fail tdrive.core.Error.Protocol("RPC response missing"),
+        }
+        if raw.len() < 8 {
+            continue
+        }
+        let key_id = std.bytes.load_u64_le(raw.view_of(), 0)
+        if key_id != c.session.auth_key_id {
+            continue
+        }
+        let dec = match tdrive.tg_protocol.mtproto_cipher.decrypt_message(c.session.auth_key, raw.view_of()) {
+            .Some(v) => v,
+            .None => fail tdrive.core.Error.Protocol("failed to decrypt RPC message"),
+        }
+        let resp = dec.body
+        if resp.len() < 4 {
+            continue
+        }
+        if resp[0..4] == boxed_id_bytes(0xf35c6d01u32) {
+            let rpc = tdrive.tg_protocol.decode_rpc_result(resp.view_of())?
+            if rpc.req_msg_id == msg_id {
+                if rpc.body.len() >= 4 && rpc.body[0..4] == boxed_id_bytes(0x2144ca19u32) {
+                    let err = tdrive.tg_protocol.decode_rpc_error(rpc.body.view_of())?
+                    fail tdrive.core.Error.Unavailable(err.message)
+                }
+                let i: u64 = 0
+                while i < rpc.body.len() {
+                    result.push(rpc.body[i])
+                    i += 1
+                }
+                done = true
+            }
+        }
+    }
+    result
+}
+
+priv fn boxed_id_bytes(id: u32) -> [u8; 4] {
+    [ (id & 0xff).to_u8(), ((id >> 8) & 0xff).to_u8(), ((id >> 16) & 0xff).to_u8(), ((id >> 24) & 0xff).to_u8() ]
+}
+
+/// Wrap a first API query in `invokeWithLayer(225) { initConnection { ... } }`.
+pub fn wrap_init_query(api_id: i32, query: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    let inner = std.bytes.Bytes.with_capacity(128 + query.len)
+    tdrive.tg_protocol.write_u32(mut inner, 0xc1cd5ea9u32)
+    tdrive.tg_protocol.write_u32(mut inner, 0u32)
+    tdrive.tg_protocol.write_i32(mut inner, api_id)
+    tdrive.tg_protocol.write_tl_string(mut inner, "Android")?
+    tdrive.tg_protocol.write_tl_string(mut inner, "Android 11")?
+    tdrive.tg_protocol.write_tl_string(mut inner, "TDrive 0.1.0")?
+    tdrive.tg_protocol.write_tl_string(mut inner, "en")?
+    tdrive.tg_protocol.write_tl_string(mut inner, "android")?
+    tdrive.tg_protocol.write_tl_string(mut inner, "en")?
+    inner.push_bytes(query)
+
+    let outer = std.bytes.Bytes.with_capacity(8 + inner.len())
+    tdrive.tg_protocol.write_u32(mut outer, 0xda9b0d0du32)
+    tdrive.tg_protocol.write_i32(mut outer, 225i32)
+    outer.push_bytes(inner.view_of())
+    std.bytes.Bytes.into_vec(move outer)
+}

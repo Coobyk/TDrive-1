@@ -1,0 +1,2200 @@
+//! Layer-225 TL builders and parsers for the high-level Telegram methods
+//! TDrive drives over a live connection.
+//!
+//! Only the constructors the client needs are modelled. Optional fields of
+//! parsed objects are skipped using the exact layer-225 field order; anything
+//! the parsers do not understand fails with a protocol error rather than
+//! reading garbage.
+
+namespace tdrive.tg_live
+
+// --- method and constructor ids (Telegram layer 225) -------------------------
+
+pub const MESSAGES_GET_DIALOGS: u32 = 0xa0f4cb4f
+pub const MESSAGES_DIALOGS: u32 = 0x15ba6c40
+pub const MESSAGES_DIALOGS_SLICE: u32 = 0x71e094f3
+pub const MESSAGES_MESSAGES: u32 = 0x1d73e7ea
+pub const MESSAGES_MESSAGES_SLICE: u32 = 0x5f206716
+pub const MESSAGES_CHANNEL_MESSAGES: u32 = 0xc776ba4e
+pub const MESSAGES_MESSAGES_NOT_MODIFIED: u32 = 0x74535f21
+pub const MESSAGES_CHAT_FULL: u32 = 0xe5d7d19c
+pub const USERS_GET_USERS: u32 = 0xd91a548
+pub const INPUT_USER_SELF: u32 = 0xf7c1b13f
+pub const INPUT_CHANNEL: u32 = 0xf35aec28
+pub const INPUT_DOCUMENT_FILE_LOCATION: u32 = 0xbad07584
+pub const UPLOAD_GET_FILE: u32 = 0xbe5335be
+pub const UPLOAD_FILE: u32 = 0x96a18d5
+pub const UPLOAD_FILE_CDN_REDIRECT: u32 = 0xf18cda44
+pub const UPDATES: u32 = 0x74ae4240
+pub const UPDATE_SHORT_SENT_MESSAGE: u32 = 0x9015e101
+pub const UPDATE_NEW_CHANNEL_MESSAGE: u32 = 0x62ba04d9
+pub const UPDATE_NEW_MESSAGE: u32 = 0x1f2b0afd
+pub const UPDATE_EDIT_CHANNEL_MESSAGE: u32 = 0x1b3f4df7
+pub const UPDATE_EDIT_MESSAGE: u32 = 0xed4b9d1c
+pub const UPDATE_DELETE_CHANNEL_MESSAGES: u32 = 0xc32d5b12
+pub const UPDATE_DELETE_MESSAGES: u32 = 0xa20db0e5
+pub const UPDATE_CHANNEL_TOO_LONG: u32 = 0x108d941f
+pub const UPDATE_MESSAGE_ID: u32 = 0x4e90bfd6
+pub const UPDATES_CHANNEL_DIFFERENCE: u32 = 0x2064674e
+pub const UPDATES_CHANNEL_DIFFERENCE_EMPTY: u32 = 0x3e11affb
+pub const UPDATES_CHANNEL_DIFFERENCE_TOO_LONG: u32 = 0xa4bcc6fe
+pub const MESSAGES_DELETE_MESSAGES: u32 = 0xe58e95d2
+pub const MESSAGES_AFFECTED_MESSAGES: u32 = 0x84d19185
+pub const USER: u32 = 0x31774388
+pub const CHANNEL: u32 = 0x1c32b11c
+pub const CHAT: u32 = 0x41cbf256
+pub const CHAT_EMPTY: u32 = 0x29562865
+pub const CHAT_FORBIDDEN: u32 = 0x6592a1a7
+pub const CHANNEL_FORBIDDEN: u32 = 0x17d493d5
+pub const PEER_USER: u32 = 0x59511722
+pub const PEER_CHAT: u32 = 0x36c6019a
+pub const PEER_CHANNEL: u32 = 0xa2a5371e
+pub const CHAT_PHOTO_EMPTY: u32 = 0x37c1011c
+pub const CHAT_PHOTO: u32 = 0x1c6e1c11
+pub const USER_PROFILE_PHOTO_EMPTY: u32 = 0x4f11bae1
+pub const USER_PROFILE_PHOTO: u32 = 0x82d1f706
+pub const DOCUMENT: u32 = 0x8fd4c4d8
+pub const DOCUMENT_EMPTY: u32 = 0x36f8c871
+pub const PHOTO: u32 = 0xfb197a65
+pub const MESSAGE: u32 = 0x95ef6f2b
+pub const MESSAGE_EMPTY: u32 = 0x90a6ca84
+pub const MESSAGE_SERVICE: u32 = 0x7a800e0a
+pub const MESSAGE_MEDIA_EMPTY: u32 = 0x3ded6320
+pub const MESSAGE_MEDIA_DOCUMENT: u32 = 0x52d8ccd9
+pub const MESSAGE_MEDIA_PHOTO: u32 = 0xe216eb63
+pub const MESSAGE_MEDIA_UNSUPPORTED: u32 = 0x9f84f49e
+pub const DOCUMENT_ATTRIBUTE_FILENAME: u32 = 0x15590068
+pub const DOCUMENT_ATTRIBUTE_IMAGE_SIZE: u32 = 0x6c37c15c
+pub const DOCUMENT_ATTRIBUTE_ANIMATED: u32 = 0x11b58939
+pub const DOCUMENT_ATTRIBUTE_STICKER: u32 = 0x6319d612
+pub const DOCUMENT_ATTRIBUTE_VIDEO: u32 = 0x43c57c48
+pub const DOCUMENT_ATTRIBUTE_AUDIO: u32 = 0x9852f9c6
+pub const DOCUMENT_ATTRIBUTE_HAS_STICKERS: u32 = 0x9801d2f7
+pub const DOCUMENT_ATTRIBUTE_CUSTOM_EMOJI: u32 = 0xfd149899
+pub const DIALOG: u32 = 0xfc89f7f3
+pub const PHOTO_SIZE_EMPTY: u32 = 0xe17e23c
+pub const PHOTO_SIZE: u32 = 0x75c78e60
+pub const PHOTO_CACHED_SIZE: u32 = 0x21e1ad6
+pub const PHOTO_STRIPPED_SIZE: u32 = 0xe0b0bc2e
+pub const PHOTO_SIZE_PROGRESSIVE: u32 = 0xfa3efb95
+pub const PHOTO_PATH_SIZE: u32 = 0xd8214d41
+pub const VIDEO_SIZE: u32 = 0xde33b094
+pub const VIDEO_SIZE_EMOJI_MARKUP: u32 = 0xf85c413c
+pub const VIDEO_SIZE_STICKER_MARKUP: u32 = 0xda082fe
+pub const CHAT_ADMIN_RIGHTS: u32 = 0x5fb224d5
+pub const CHAT_BANNED_RIGHTS: u32 = 0x9f120418
+pub const USERNAME: u32 = 0xb4073647
+pub const RECENT_STORY: u32 = 0x711d692d
+pub const PEER_COLOR: u32 = 0xb54b5acf
+pub const EMOJI_STATUS_EMPTY: u32 = 0x2de11aae
+pub const EMOJI_STATUS: u32 = 0xe7ff068a
+pub const EMOJI_STATUS_COLLECTIBLE: u32 = 0x7184603b
+pub const PEER_NOTIFY_SETTINGS: u32 = 0x99622c0c
+pub const NOTIFICATION_SOUND_DEFAULT: u32 = 0x97e8bebe
+pub const NOTIFICATION_SOUND_NONE: u32 = 0x6f0c34df
+pub const NOTIFICATION_SOUND_LOCAL: u32 = 0x830b9ae4
+pub const NOTIFICATION_SOUND_RINGTONE: u32 = 0xff6c8049
+pub const DRAFT_MESSAGE_EMPTY: u32 = 0x1b0c841a
+pub const DRAFT_MESSAGE: u32 = 0x96eaa5eb
+pub const USER_STATUS_EMPTY: u32 = 0x9d05049
+pub const USER_STATUS_ONLINE: u32 = 0xedb93949
+pub const USER_STATUS_OFFLINE: u32 = 0x8c703f
+pub const USER_STATUS_RECENTLY: u32 = 0x7b197dc8
+pub const USER_STATUS_LAST_WEEK: u32 = 0x541a1d1a
+pub const USER_STATUS_LAST_MONTH: u32 = 0x65899777
+pub const RESTRICTION_REASON: u32 = 0xd072acb4
+pub const MESSAGE_REPLY_HEADER: u32 = 0x1b97dd66
+pub const MESSAGE_FWD_HEADER: u32 = 0x4e4df4bb
+pub const MESSAGE_REPLIES: u32 = 0x83d60fc2
+pub const MESSAGE_REACTIONS: u32 = 0xa339f0b
+pub const REACTION_COUNT: u32 = 0xa3d1cb80
+pub const REACTION_EMPTY: u32 = 0x79f5d419
+pub const REACTION_EMOJI: u32 = 0x1b2286b8
+pub const REACTION_CUSTOM_EMOJI: u32 = 0x8935fc73
+pub const MESSAGE_PEER_REACTION: u32 = 0x8c79b63c
+pub const MESSAGE_REACTOR: u32 = 0x4ba3a95a
+pub const TEXT_WITH_ENTITIES: u32 = 0x751f3146
+pub const STARS_AMOUNT: u32 = 0xbbb6b4a3
+pub const FACT_CHECK: u32 = 0xb89bfccf
+pub const SUGGESTED_POST: u32 = 0xe8e37e5
+pub const REPLY_KEYBOARD_HIDE: u32 = 0xa03e5b85
+pub const REPLY_KEYBOARD_FORCE_REPLY: u32 = 0x86b40b08
+pub const REPLY_KEYBOARD_MARKUP: u32 = 0x85dd99d1
+pub const REPLY_INLINE_MARKUP: u32 = 0x48a30254
+pub const KEYBOARD_BUTTON_ROW: u32 = 0x77608b83
+pub const INPUT_STICKER_SET_EMPTY: u32 = 0xffb62b95
+pub const INPUT_STICKER_SET_ID: u32 = 0x9de7a269
+pub const INPUT_STICKER_SET_SHORT_NAME: u32 = 0x861cc8a0
+pub const INPUT_STICKER_SET_ANIMATED_EMOJI: u32 = 0x28703c8
+pub const INPUT_STICKER_SET_DICE: u32 = 0xe67f520e
+pub const INPUT_STICKER_SET_ANIMATED_EMOJI_ANIMATIONS: u32 = 0xcde3739
+pub const INPUT_STICKER_SET_PREMIUM_GIFTS: u32 = 0xc88b3b02
+pub const INPUT_STICKER_SET_EMOJI_GENERIC_ANIMATIONS: u32 = 0x4c4d4ce
+pub const INPUT_STICKER_SET_EMOJI_DEFAULT_STATUSES: u32 = 0x29d0f5ee
+pub const INPUT_STICKER_SET_EMOJI_DEFAULT_TOPIC_ICONS: u32 = 0x44c1f8e9
+pub const INPUT_STICKER_SET_EMOJI_CHANNEL_DEFAULT_STATUSES: u32 = 0x49748553
+pub const INPUT_STICKER_SET_TON_GIFTS: u32 = 0x1cf671a0
+pub const MASK_COORDS: u32 = 0xed81ce95
+
+// --- data types --------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum PeerRefKind {
+    User
+    Chat
+    Channel
+}
+
+@derive(Copy, Eq)
+pub struct PeerRef {
+    pub kind: PeerRefKind = .Channel
+    pub id: i64 = 0
+}
+
+pub struct RawChannel {
+    pub id: i64 = 0
+    pub access_hash: i64 = 0
+    pub title: str = ""
+    pub username: str = ""
+    pub broadcast: bool = false
+    pub megagroup: bool = false
+    pub joined: bool = true
+    pub forum: bool = false
+    pub created_at: i64 = 0
+}
+
+pub struct RawUser {
+    pub id: i64 = 0
+    pub access_hash: i64 = 0
+    pub first_name: str = ""
+    pub last_name: str = ""
+    pub username: str = ""
+    pub phone: str = ""
+}
+
+pub struct RawDocument {
+    pub id: i64 = 0
+    pub access_hash: i64 = 0
+    pub file_reference: Vec<u8> = []
+    pub size: i64 = 0
+    pub dc_id: i32 = 0
+    pub mime_type: str = ""
+    pub file_name: str = ""
+}
+
+pub struct RawMessage {
+    pub msg_id: i32 = 0
+    pub date: i64 = 0
+    pub from_user_id: i64 = 0
+    pub channel_id: i64 = 0
+    pub text: str = ""
+    pub has_media: bool = false
+    pub document: RawDocument = RawDocument {}
+    pub placeholder: bool = false
+}
+
+pub struct DialogsResult {
+    pub channels: Vec<RawChannel> = []
+    pub users: Vec<RawUser> = []
+}
+
+pub struct PtsInfo {
+    pub pts: i64 = 0
+    pub count: i64 = 0
+}
+
+// --- request builders --------------------------------------------------------
+
+/// `messages.getDialogs#a0f4cb4f` for the newest `limit` dialogs.
+pub fn build_get_dialogs(limit: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48)
+    tdrive.tg_protocol.write_u32(mut out, MESSAGES_GET_DIALOGS)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_i32(mut out, 0i32)
+    tdrive.tg_protocol.write_i32(mut out, 0i32)
+    tdrive.tg_protocol.write_u32(mut out, 0x7f3b18eau32)
+    tdrive.tg_protocol.write_i32(mut out, limit)
+    tdrive.tg_protocol.write_i64(mut out, 0i64)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `users.getUsers#d91a548` for the authorized account itself.
+pub fn build_get_self() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    tdrive.tg_protocol.write_u32(mut out, USERS_GET_USERS)
+    tdrive.tg_protocol.write_vector_header(mut out, 1u32)
+    tdrive.tg_protocol.write_u32(mut out, INPUT_USER_SELF)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `upload.getFile#be5335be` for one document byte range.
+pub fn build_get_file(document_id: i64, access_hash: i64, file_reference: [u8], offset: u64, limit: i32) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(96)
+    tdrive.tg_protocol.write_u32(mut out, UPLOAD_GET_FILE)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_u32(mut out, INPUT_DOCUMENT_FILE_LOCATION)
+    tdrive.tg_protocol.write_i64(mut out, document_id)
+    tdrive.tg_protocol.write_i64(mut out, access_hash)
+    tdrive.tg_protocol.write_tl_bytes(mut out, file_reference)?
+    tdrive.tg_protocol.write_tl_string(mut out, "")?
+    tdrive.tg_protocol.write_u64(mut out, offset)
+    tdrive.tg_protocol.write_i32(mut out, limit)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `messages.deleteMessages#e58e95d2` with `revoke=false`.
+pub fn build_delete_messages(msg_ids: [i64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + msg_ids.len * 4)
+    tdrive.tg_protocol.write_u32(mut out, MESSAGES_DELETE_MESSAGES)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_vector_header(mut out, msg_ids.len.to_u32())
+    for id in msg_ids {
+        tdrive.tg_protocol.write_i32(mut out, id.to_i32())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `channels.getFullChannel#8736a09` for one channel.
+pub fn build_get_full_channel(channel_id: i64, access_hash: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    tdrive.tg_protocol.write_u32(mut out, 0x08736a09u32)
+    tdrive.tg_protocol.write_u32(mut out, INPUT_CHANNEL)
+    tdrive.tg_protocol.write_i64(mut out, channel_id)
+    tdrive.tg_protocol.write_i64(mut out, access_hash)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- shared readers ----------------------------------------------------------
+
+priv fn read_bool_id(mut r: tdrive.tg_protocol.TlReader) -> bool fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        0x997275b5u32 => true,
+        0xbc799737u32 => false,
+        _ => fail tdrive.core.Error.Protocol("expected TL Bool"),
+    }
+}
+
+/// Read a `Peer` constructor into a typed peer reference.
+pub fn read_peer(mut r: tdrive.tg_protocol.TlReader) -> PeerRef fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        PEER_USER => PeerRef { kind: .User, id: r.read_i64()? },
+        PEER_CHAT => PeerRef { kind: .Chat, id: r.read_i64()? },
+        PEER_CHANNEL => PeerRef { kind: .Channel, id: r.read_i64()? },
+        _ => fail tdrive.core.Error.Protocol("unsupported Peer constructor"),
+    }
+}
+
+fn read_restriction_reason_vec(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let i: u64 = 0
+    while i < count {
+        let id = r.read_u32()?
+        if id != RESTRICTION_REASON {
+            fail tdrive.core.Error.Protocol("unsupported RestrictionReason")
+        }
+        let _ = r.read_string()?
+        let _ = r.read_string()?
+        let _ = r.read_string()?
+        i += 1
+    }
+}
+
+fn read_chat_photo(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == CHAT_PHOTO_EMPTY {
+        return
+    }
+    if id != CHAT_PHOTO {
+        fail tdrive.core.Error.Protocol("unsupported ChatPhoto")
+    }
+    let flags = r.read_u32()?
+    let _ = r.read_i64()?
+    if (flags & 2u32) != 0u32 {
+        let _ = r.read_bytes()?
+    }
+    let _ = r.read_i32()?
+}
+
+fn read_user_profile_photo(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == USER_PROFILE_PHOTO_EMPTY {
+        return
+    }
+    if id != USER_PROFILE_PHOTO {
+        fail tdrive.core.Error.Protocol("unsupported UserProfilePhoto")
+    }
+    let flags = r.read_u32()?
+    let _ = r.read_i64()?
+    if (flags & 2u32) != 0u32 {
+        let _ = r.read_bytes()?
+    }
+    let _ = r.read_i32()?
+}
+
+fn read_user_status(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        USER_STATUS_EMPTY => (),
+        USER_STATUS_ONLINE | USER_STATUS_OFFLINE => {
+            let _ = r.read_i32()?
+        }
+        USER_STATUS_RECENTLY | USER_STATUS_LAST_WEEK | USER_STATUS_LAST_MONTH => {
+            let _ = r.read_u32()?
+        }
+        _ => fail tdrive.core.Error.Protocol("unsupported UserStatus"),
+    }
+}
+
+fn read_admin_rights(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != CHAT_ADMIN_RIGHTS {
+        fail tdrive.core.Error.Protocol("unsupported ChatAdminRights")
+    }
+    let _ = r.read_u32()?
+}
+
+fn read_banned_rights(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != CHAT_BANNED_RIGHTS {
+        fail tdrive.core.Error.Protocol("unsupported ChatBannedRights")
+    }
+    let _ = r.read_u32()?
+    let _ = r.read_i32()?
+}
+
+fn read_username_vec(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let i: u64 = 0
+    while i < count {
+        let id = r.read_u32()?
+        if id != USERNAME {
+            fail tdrive.core.Error.Protocol("unsupported Username")
+        }
+        let _ = r.read_u32()?
+        let _ = r.read_string()?
+        i += 1
+    }
+}
+
+fn read_recent_story(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != RECENT_STORY {
+        fail tdrive.core.Error.Protocol("unsupported RecentStory")
+    }
+    let flags = r.read_u32()?
+    if (flags & 2u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+}
+
+fn read_peer_color(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != PEER_COLOR {
+        fail tdrive.core.Error.Protocol("unsupported PeerColor")
+    }
+    let flags = r.read_u32()?
+    if (flags & 1u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 2u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+}
+
+fn read_emoji_status(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == EMOJI_STATUS_EMPTY {
+        return
+    }
+    if id == EMOJI_STATUS {
+        let flags = r.read_u32()?
+        let _ = r.read_i64()?
+        if (flags & 1u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        return
+    }
+    if id == EMOJI_STATUS_COLLECTIBLE {
+        let flags = r.read_u32()?
+        let _ = r.read_i64()?
+        let _ = r.read_i64()?
+        let _ = r.read_string()?
+        let _ = r.read_string()?
+        let _ = r.read_i64()?
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        if (flags & 1u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        return
+    }
+    fail tdrive.core.Error.Protocol("unsupported EmojiStatus")
+}
+
+fn read_notification_sound(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        NOTIFICATION_SOUND_DEFAULT | NOTIFICATION_SOUND_NONE => (),
+        NOTIFICATION_SOUND_LOCAL => {
+            let _ = r.read_string()?
+            let _ = r.read_string()?
+        }
+        NOTIFICATION_SOUND_RINGTONE => {
+            let _ = r.read_i64()?
+        }
+        _ => fail tdrive.core.Error.Protocol("unsupported NotificationSound"),
+    }
+}
+
+fn read_peer_notify_settings(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != PEER_NOTIFY_SETTINGS {
+        fail tdrive.core.Error.Protocol("unsupported PeerNotifySettings")
+    }
+    let flags = r.read_u32()?
+    if (flags & 1u32) != 0u32 {
+        let _ = read_bool_id(mut r)?
+    }
+    if (flags & 2u32) != 0u32 {
+        let _ = read_bool_id(mut r)?
+    }
+    if (flags & 4u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 8u32) != 0u32 {
+        read_notification_sound(mut r)?
+    }
+    if (flags & 16u32) != 0u32 {
+        read_notification_sound(mut r)?
+    }
+    if (flags & 32u32) != 0u32 {
+        read_notification_sound(mut r)?
+    }
+    if (flags & 64u32) != 0u32 {
+        let _ = read_bool_id(mut r)?
+    }
+    if (flags & 128u32) != 0u32 {
+        let _ = read_bool_id(mut r)?
+    }
+    if (flags & 256u32) != 0u32 {
+        read_notification_sound(mut r)?
+    }
+    if (flags & 512u32) != 0u32 {
+        read_notification_sound(mut r)?
+    }
+    if (flags & 1024u32) != 0u32 {
+        read_notification_sound(mut r)?
+    }
+}
+
+fn read_photo_size_vec(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let i: u64 = 0
+    while i < count {
+        let id = r.read_u32()?
+        match id {
+            PHOTO_SIZE_EMPTY => {
+                let _ = r.read_string()?
+            }
+            PHOTO_SIZE => {
+                let _ = r.read_string()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+            }
+            PHOTO_CACHED_SIZE => {
+                let _ = r.read_string()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let _ = r.read_bytes()?
+            }
+            PHOTO_STRIPPED_SIZE | PHOTO_PATH_SIZE => {
+                let _ = r.read_string()?
+                let _ = r.read_bytes()?
+            }
+            PHOTO_SIZE_PROGRESSIVE => {
+                let _ = r.read_string()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let sizes = r.read_vector_len()?
+                let j: u64 = 0
+                while j < sizes {
+                    let _ = r.read_i32()?
+                    j += 1
+                }
+            }
+            _ => fail tdrive.core.Error.Protocol("unsupported PhotoSize"),
+        }
+        i += 1
+    }
+}
+
+fn read_video_size_vec(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let i: u64 = 0
+    while i < count {
+        let id = r.read_u32()?
+        match id {
+            VIDEO_SIZE => {
+                let flags = r.read_u32()?
+                let _ = r.read_string()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                if (flags & 1u32) != 0u32 {
+                    let _ = r.read_u64()?
+                }
+            }
+            VIDEO_SIZE_EMOJI_MARKUP => {
+                let _ = r.read_i64()?
+                let count_colors = r.read_vector_len()?
+                let j: u64 = 0
+                while j < count_colors {
+                    let _ = r.read_i32()?
+                    j += 1
+                }
+            }
+            VIDEO_SIZE_STICKER_MARKUP => {
+                read_input_sticker_set(mut r)?
+                let _ = r.read_i64()?
+                let count_colors = r.read_vector_len()?
+                let j: u64 = 0
+                while j < count_colors {
+                    let _ = r.read_i32()?
+                    j += 1
+                }
+            }
+            _ => fail tdrive.core.Error.Protocol("unsupported VideoSize"),
+        }
+        i += 1
+    }
+}
+
+fn read_input_sticker_set(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        INPUT_STICKER_SET_EMPTY | INPUT_STICKER_SET_ANIMATED_EMOJI | INPUT_STICKER_SET_ANIMATED_EMOJI_ANIMATIONS | INPUT_STICKER_SET_PREMIUM_GIFTS | INPUT_STICKER_SET_EMOJI_GENERIC_ANIMATIONS | INPUT_STICKER_SET_EMOJI_DEFAULT_STATUSES | INPUT_STICKER_SET_EMOJI_DEFAULT_TOPIC_ICONS | INPUT_STICKER_SET_EMOJI_CHANNEL_DEFAULT_STATUSES | INPUT_STICKER_SET_TON_GIFTS => ()
+        INPUT_STICKER_SET_ID => {
+            let _ = r.read_i64()?
+            let _ = r.read_i64()?
+        }
+        INPUT_STICKER_SET_SHORT_NAME => {
+            let _ = r.read_string()?
+        }
+        INPUT_STICKER_SET_DICE => {
+            let _ = r.read_string()?
+        }
+        _ => fail tdrive.core.Error.Protocol("unsupported InputStickerSet"),
+    }
+}
+
+fn read_mask_coords(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != MASK_COORDS {
+        fail tdrive.core.Error.Protocol("unsupported MaskCoords")
+    }
+    let _ = r.read_i32()?
+    let _ = r.read_u64()?
+    let _ = r.read_u64()?
+}
+
+fn read_photo(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != PHOTO {
+        fail tdrive.core.Error.Protocol("unsupported Photo")
+    }
+    let flags = r.read_u32()?
+    let _ = r.read_i64()?
+    let _ = r.read_i64()?
+    let _ = r.read_bytes()?
+    let _ = r.read_i32()?
+    read_photo_size_vec(mut r)?
+    if (flags & 2u32) != 0u32 {
+        read_video_size_vec(mut r)?
+    }
+    let _ = r.read_i32()?
+}
+
+fn read_document_attribute_vec(mut r: tdrive.tg_protocol.TlReader, mut file_name: str) -> () fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let i: u64 = 0
+    while i < count {
+        let id = r.read_u32()?
+        match id {
+            DOCUMENT_ATTRIBUTE_IMAGE_SIZE => {
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+            }
+            DOCUMENT_ATTRIBUTE_ANIMATED | DOCUMENT_ATTRIBUTE_HAS_STICKERS => ()
+            DOCUMENT_ATTRIBUTE_STICKER => {
+                let flags = r.read_u32()?
+                let _ = r.read_string()?
+                read_input_sticker_set(mut r)?
+                if (flags & 1u32) != 0u32 {
+                    read_mask_coords(mut r)?
+                }
+            }
+            DOCUMENT_ATTRIBUTE_VIDEO => {
+                let flags = r.read_u32()?
+                let _ = r.read_u64()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                if (flags & 4u32) != 0u32 {
+                    let _ = r.read_i32()?
+                }
+                if (flags & 16u32) != 0u32 {
+                    let _ = r.read_u64()?
+                }
+                if (flags & 32u32) != 0u32 {
+                    let _ = r.read_string()?
+                }
+            }
+            DOCUMENT_ATTRIBUTE_AUDIO => {
+                let flags = r.read_u32()?
+                let _ = r.read_i32()?
+                if (flags & 1u32) != 0u32 {
+                    let _ = r.read_string()?
+                }
+                if (flags & 2u32) != 0u32 {
+                    let _ = r.read_string()?
+                }
+                if (flags & 4u32) != 0u32 {
+                    let _ = r.read_bytes()?
+                }
+            }
+            DOCUMENT_ATTRIBUTE_FILENAME => {
+                file_name = r.read_string()?
+            }
+            DOCUMENT_ATTRIBUTE_CUSTOM_EMOJI => {
+                let _ = r.read_u32()?
+                let _ = r.read_string()?
+                read_input_sticker_set(mut r)?
+            }
+            _ => fail tdrive.core.Error.Protocol("unsupported DocumentAttribute"),
+        }
+        i += 1
+    }
+}
+
+fn read_document(mut r: tdrive.tg_protocol.TlReader) -> RawDocument fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == DOCUMENT_EMPTY {
+        let _ = r.read_i64()?
+        return RawDocument {}
+    }
+    if id != DOCUMENT {
+        fail tdrive.core.Error.Protocol("unsupported Document")
+    }
+    let flags = r.read_u32()?
+    let doc_id = r.read_i64()?
+    let access_hash = r.read_i64()?
+    let file_reference = r.read_bytes()?
+    let _ = r.read_i32()?
+    let mime_type = r.read_string()?
+    let size = r.read_i64()?
+    if (flags & 1u32) != 0u32 {
+        read_photo_size_vec(mut r)?
+    }
+    if (flags & 2u32) != 0u32 {
+        read_video_size_vec(mut r)?
+    }
+    let dc_id = r.read_i32()?
+    let file_name = ""
+    read_document_attribute_vec(mut r, mut file_name)?
+    RawDocument {
+        id: doc_id
+        access_hash: access_hash
+        file_reference: file_reference
+        size: size
+        dc_id: dc_id
+        mime_type: mime_type
+        file_name: file_name
+    }
+}
+
+fn read_message_media(mut r: tdrive.tg_protocol.TlReader) -> Option<RawDocument> fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == MESSAGE_MEDIA_EMPTY || id == MESSAGE_MEDIA_UNSUPPORTED {
+        return .None
+    }
+    if id == MESSAGE_MEDIA_DOCUMENT {
+        let flags = r.read_u32()?
+        if (flags & 1u32) != 0u32 {
+            let doc = read_document(mut r)?
+            if (flags & 32u32) != 0u32 {
+                let alt_count = r.read_vector_len()?
+                let j: u64 = 0
+                while j < alt_count {
+                    let _ = read_document(mut r)?
+                    j += 1
+                }
+            }
+            if (flags & 512u32) != 0u32 {
+                read_photo(mut r)?
+            }
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_i32()?
+            }
+            if (flags & 4u32) != 0u32 {
+                let _ = r.read_i32()?
+            }
+            return .Some(doc)
+        }
+        if (flags & 32u32) != 0u32 {
+            let alt_count = r.read_vector_len()?
+            let j: u64 = 0
+            while j < alt_count {
+                let _ = read_document(mut r)?
+                j += 1
+            }
+        }
+        if (flags & 512u32) != 0u32 {
+            read_photo(mut r)?
+        }
+        if (flags & 1024u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        if (flags & 4u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        return .None
+    }
+    if id == MESSAGE_MEDIA_PHOTO {
+        let flags = r.read_u32()?
+        if (flags & 1u32) != 0u32 {
+            read_photo(mut r)?
+        }
+        if (flags & 4u32) != 0u32 {
+            let _ = read_document(mut r)?
+        }
+        if (flags & 4u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        return .None
+    }
+    fail tdrive.core.Error.Protocol("unsupported MessageMedia")
+}
+
+fn read_message_entity_vec(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let i: u64 = 0
+    while i < count {
+        let id = r.read_u32()?
+        match id {
+            0xbb92ba95u32 | 0xfa04579du32 | 0x6f635b0du32 | 0x6cef8ac7u32 | 0x6ed02538u32 | 0x64e475c2u32 | 0xbd610bc9u32 | 0x826f8b60u32 | 0x28a20571u32 | 0x9b69e34bu32 | 0x4c4e743fu32 | 0x9c4e7e8bu32 | 0xbf0693d4u32 | 0x761e6af4u32 | 0x32ca960fu32 | 0x71777116u32 | 0x652c1c5u32 => {
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+            }
+            0x73924be0u32 => {
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let _ = r.read_string()?
+            }
+            0x76a6d327u32 => {
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let _ = r.read_string()?
+            }
+            0xdc7b1140u32 | 0xc8cf05f8u32 => {
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let _ = r.read_i64()?
+            }
+            0xf1ccaaacu32 => {
+                let _ = r.read_u32()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+            }
+            0x904ac7c7u32 => {
+                let _ = r.read_u32()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+            }
+            0xc6c1e5a7u32 => {
+                let _ = r.read_i32()?
+                let _ = r.read_i32()?
+                let _ = r.read_string()?
+            }
+            _ => fail tdrive.core.Error.Protocol("unsupported MessageEntity"),
+        }
+        i += 1
+    }
+}
+
+fn read_message_fwd_header(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != MESSAGE_FWD_HEADER {
+        fail tdrive.core.Error.Protocol("unsupported MessageFwdHeader")
+    }
+    let flags = r.read_u32()?
+    if (flags & 1u32) != 0u32 {
+        let _ = read_peer(mut r)?
+    }
+    if (flags & 32u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    let _ = r.read_i32()?
+    if (flags & 4u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 8u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    if (flags & 16u32) != 0u32 {
+        let _ = read_peer(mut r)?
+        let _ = r.read_i32()?
+    }
+    if (flags & 256u32) != 0u32 {
+        let _ = read_peer(mut r)?
+    }
+    if (flags & 512u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    if (flags & 1024u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 64u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+}
+
+fn read_message_reply_header(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != MESSAGE_REPLY_HEADER {
+        fail tdrive.core.Error.Protocol("unsupported MessageReplyHeader")
+    }
+    let flags = r.read_u32()?
+    if (flags & 16u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 1u32) != 0u32 {
+        let _ = read_peer(mut r)?
+    }
+    if (flags & 32u32) != 0u32 {
+        read_message_fwd_header(mut r)?
+    }
+    if (flags & 256u32) != 0u32 {
+        let _ = read_message_media(mut r)?
+    }
+    if (flags & 2u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 64u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    if (flags & 128u32) != 0u32 {
+        read_message_entity_vec(mut r)?
+    }
+    if (flags & 1024u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 2048u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 4096u32) != 0u32 {
+        let _ = r.read_bytes()?
+    }
+}
+
+fn read_message_replies(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != MESSAGE_REPLIES {
+        fail tdrive.core.Error.Protocol("unsupported MessageReplies")
+    }
+    let flags = r.read_u32()?
+    let _ = r.read_i32()?
+    let _ = r.read_i32()?
+    if (flags & 2u32) != 0u32 {
+        let count = r.read_vector_len()?
+        let j: u64 = 0
+        while j < count {
+            let _ = read_peer(mut r)?
+            j += 1
+        }
+    }
+    if (flags & 1u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    if (flags & 4u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 8u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+}
+
+fn read_reaction(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        REACTION_EMPTY => ()
+        REACTION_EMOJI => {
+            let _ = r.read_string()?
+        }
+        REACTION_CUSTOM_EMOJI => {
+            let _ = r.read_i64()?
+        }
+        _ => fail tdrive.core.Error.Protocol("unsupported Reaction"),
+    }
+}
+
+fn read_message_reactions(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != MESSAGE_REACTIONS {
+        fail tdrive.core.Error.Protocol("unsupported MessageReactions")
+    }
+    let flags = r.read_u32()?
+    let results = r.read_vector_len()?
+    let i: u64 = 0
+    while i < results {
+        let cid = r.read_u32()?
+        if cid != REACTION_COUNT {
+            fail tdrive.core.Error.Protocol("unsupported ReactionCount")
+        }
+        let rflags = r.read_u32()?
+        if (rflags & 1u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        read_reaction(mut r)?
+        let _ = r.read_i32()?
+        i += 1
+    }
+    if (flags & 2u32) != 0u32 {
+        let recent = r.read_vector_len()?
+        let j: u64 = 0
+        while j < recent {
+            let rid = r.read_u32()?
+            if rid != MESSAGE_PEER_REACTION {
+                fail tdrive.core.Error.Protocol("unsupported MessagePeerReaction")
+            }
+            let rflags = r.read_u32()?
+            let _ = read_peer(mut r)?
+            let _ = r.read_i32()?
+            read_reaction(mut r)?
+            j += 1
+        }
+    }
+    if (flags & 16u32) != 0u32 {
+        let top = r.read_vector_len()?
+        let j: u64 = 0
+        while j < top {
+            let rid = r.read_u32()?
+            if rid != MESSAGE_REACTOR {
+                fail tdrive.core.Error.Protocol("unsupported MessageReactor")
+            }
+            let rflags = r.read_u32()?
+            if (rflags & 8u32) != 0u32 {
+                let _ = read_peer(mut r)?
+            }
+            let _ = r.read_i32()?
+            j += 1
+        }
+    }
+}
+
+fn read_text_with_entities(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != TEXT_WITH_ENTITIES {
+        fail tdrive.core.Error.Protocol("unsupported TextWithEntities")
+    }
+    let _ = r.read_string()?
+    read_message_entity_vec(mut r)?
+}
+
+fn read_stars_amount(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != STARS_AMOUNT {
+        fail tdrive.core.Error.Protocol("unsupported StarsAmount")
+    }
+    let _ = r.read_i64()?
+    let _ = r.read_i32()?
+}
+
+fn read_fact_check(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != FACT_CHECK {
+        fail tdrive.core.Error.Protocol("unsupported FactCheck")
+    }
+    let flags = r.read_u32()?
+    if (flags & 2u32) != 0u32 {
+        let _ = r.read_string()?
+        read_text_with_entities(mut r)?
+    }
+    let _ = r.read_i64()?
+}
+
+fn read_suggested_post(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != SUGGESTED_POST {
+        fail tdrive.core.Error.Protocol("unsupported SuggestedPost")
+    }
+    let flags = r.read_u32()?
+    if (flags & 8u32) != 0u32 {
+        read_stars_amount(mut r)?
+    }
+    if (flags & 1u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+}
+
+fn read_keyboard_button(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        0x7d170cffu32 => {
+            let flags = r.read_u32()?
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_u32()?
+            }
+            let _ = r.read_string()?
+        }
+        0xd80c25ecu32 => {
+            let flags = r.read_u32()?
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_u32()?
+            }
+            let _ = r.read_string()?
+            let _ = r.read_string()?
+        }
+        0xe62bc960u32 => {
+            let flags = r.read_u32()?
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_u32()?
+            }
+            let _ = r.read_string()?
+            let _ = r.read_bytes()?
+        }
+        0x417efd8fu32 | 0xaa40f94du32 | 0x89c590f9u32 | 0x3fa53905u32 | 0xe846b1a0u32 | 0xe15c4370u32 | 0xc0fd5d09u32 => {
+            let flags = r.read_u32()?
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_u32()?
+            }
+            let _ = r.read_string()?
+            if id == 0xe846b1a0u32 || id == 0xe15c4370u32 {
+                let _ = r.read_string()?
+            }
+            if id == 0xc0fd5d09u32 {
+                let _ = r.read_i64()?
+            }
+        }
+        0x991399fcu32 => {
+            let flags = r.read_u32()?
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_u32()?
+            }
+            let _ = r.read_string()?
+            let _ = r.read_string()?
+            if (flags & 2u32) != 0u32 {
+                let count = r.read_vector_len()?
+                let j: u64 = 0
+                while j < count {
+                    let _ = r.read_u32()?
+                    j += 1
+                }
+            }
+        }
+        0xf51006f9u32 => {
+            let flags = r.read_u32()?
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_u32()?
+            }
+            let _ = r.read_string()?
+            if (flags & 1u32) != 0u32 {
+                let _ = r.read_string()?
+            }
+            let _ = r.read_string()?
+            let _ = r.read_i32()?
+        }
+        0x7a11d782u32 => {
+            let flags = r.read_u32()?
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_u32()?
+            }
+            if (flags & 1u32) != 0u32 {
+                let _ = read_bool_id(mut r)?
+            }
+            let _ = r.read_string()?
+        }
+        0xbcc4af10u32 => {
+            let flags = r.read_u32()?
+            if (flags & 1024u32) != 0u32 {
+                let _ = r.read_u32()?
+            }
+            let _ = r.read_string()?
+            let _ = r.read_string()?
+        }
+        _ => fail tdrive.core.Error.Protocol("unsupported KeyboardButton"),
+    }
+}
+
+fn read_keyboard_button_row_vec(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let i: u64 = 0
+    while i < count {
+        let id = r.read_u32()?
+        if id != KEYBOARD_BUTTON_ROW {
+            fail tdrive.core.Error.Protocol("unsupported KeyboardButtonRow")
+        }
+        let buttons = r.read_vector_len()?
+        let j: u64 = 0
+        while j < buttons {
+            read_keyboard_button(mut r)?
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn read_reply_markup(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    match id {
+        REPLY_KEYBOARD_HIDE => {
+            let _ = r.read_u32()?
+        }
+        REPLY_KEYBOARD_FORCE_REPLY => {
+            let flags = r.read_u32()?
+            if (flags & 8u32) != 0u32 {
+                let _ = r.read_string()?
+            }
+        }
+        REPLY_KEYBOARD_MARKUP => {
+            let flags = r.read_u32()?
+            read_keyboard_button_row_vec(mut r)?
+            if (flags & 8u32) != 0u32 {
+                let _ = r.read_string()?
+            }
+        }
+        REPLY_INLINE_MARKUP => {
+            read_keyboard_button_row_vec(mut r)?
+        }
+        _ => fail tdrive.core.Error.Protocol("unsupported ReplyMarkup"),
+    }
+}
+
+fn read_draft_message(mut r: tdrive.tg_protocol.TlReader) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == DRAFT_MESSAGE_EMPTY {
+        let flags = r.read_u32()?
+        if (flags & 1u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        return
+    }
+    if id != DRAFT_MESSAGE {
+        fail tdrive.core.Error.Protocol("unsupported DraftMessage")
+    }
+    let flags = r.read_u32()?
+    if (flags & 16u32) != 0u32 {
+        fail tdrive.core.Error.Protocol("unsupported InputReplyTo in draft")
+    }
+    let _ = r.read_string()?
+    if (flags & 8u32) != 0u32 {
+        read_message_entity_vec(mut r)?
+    }
+    if (flags & 32u32) != 0u32 {
+        fail tdrive.core.Error.Protocol("unsupported draft media")
+    }
+    let _ = r.read_i32()?
+    if (flags & 128u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    if (flags & 256u32) != 0u32 {
+        read_suggested_post(mut r)?
+    }
+}
+
+// --- object readers ----------------------------------------------------------
+
+/// Read a `User#31774388`, extracting identity fields and skipping the rest.
+pub fn read_user(mut r: tdrive.tg_protocol.TlReader) -> RawUser fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != USER {
+        fail tdrive.core.Error.Protocol("expected User")
+    }
+    let flags = r.read_u32()?
+    let flags2 = r.read_u32()?
+    let user = RawUser { id: r.read_i64()? }
+    if (flags & 1u32) != 0u32 {
+        user.access_hash = r.read_i64()?
+    }
+    if (flags & 2u32) != 0u32 {
+        user.first_name = r.read_string()?
+    }
+    if (flags & 4u32) != 0u32 {
+        user.last_name = r.read_string()?
+    }
+    if (flags & 8u32) != 0u32 {
+        user.username = r.read_string()?
+    }
+    if (flags & 16u32) != 0u32 {
+        user.phone = r.read_string()?
+    }
+    if (flags & 32u32) != 0u32 {
+        read_user_profile_photo(mut r)?
+    }
+    if (flags & 64u32) != 0u32 {
+        read_user_status(mut r)?
+    }
+    if (flags & 16384u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 262144u32) != 0u32 {
+        read_restriction_reason_vec(mut r)?
+    }
+    if (flags & 524288u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    if (flags & 4194304u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    if (flags & 1073741824u32) != 0u32 {
+        read_emoji_status(mut r)?
+    }
+    if (flags2 & 1u32) != 0u32 {
+        read_username_vec(mut r)?
+    }
+    if (flags2 & 32u32) != 0u32 {
+        read_recent_story(mut r)?
+    }
+    if (flags2 & 256u32) != 0u32 {
+        read_peer_color(mut r)?
+    }
+    if (flags2 & 512u32) != 0u32 {
+        read_peer_color(mut r)?
+    }
+    if (flags2 & 4096u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags2 & 16384u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    if (flags2 & 32768u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    user
+}
+
+/// Read a `channel#1c32b11c` or a non-channel `Chat` constructor.
+pub fn read_chat(mut r: tdrive.tg_protocol.TlReader) -> Option<RawChannel> fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == CHANNEL {
+        let flags = r.read_u32()?
+        let flags2 = r.read_u32()?
+        let channel = RawChannel {
+            broadcast: (flags & 32u32) != 0u32
+            megagroup: (flags & 256u32) != 0u32
+            joined: (flags & 4u32) == 0u32
+            forum: (flags & 1073741824u32) != 0u32
+            id: r.read_i64()?
+        }
+        if (flags & 8192u32) != 0u32 {
+            channel.access_hash = r.read_i64()?
+        }
+        channel.title = r.read_string()?
+        if (flags & 64u32) != 0u32 {
+            channel.username = r.read_string()?
+        }
+        read_chat_photo(mut r)?
+        if (flags & 512u32) != 0u32 {
+            read_restriction_reason_vec(mut r)?
+        }
+        if (flags & 16384u32) != 0u32 {
+            read_admin_rights(mut r)?
+        }
+        if (flags & 32768u32) != 0u32 {
+            read_banned_rights(mut r)?
+        }
+        if (flags & 262144u32) != 0u32 {
+            read_banned_rights(mut r)?
+        }
+        if (flags & 131072u32) != 0u32 {
+            channel.created_at = r.read_i32()?.to_i64()
+        }
+        if (flags2 & 1u32) != 0u32 {
+            read_username_vec(mut r)?
+        }
+        if (flags2 & 16u32) != 0u32 {
+            read_recent_story(mut r)?
+        }
+        if (flags2 & 128u32) != 0u32 {
+            read_peer_color(mut r)?
+        }
+        if (flags2 & 256u32) != 0u32 {
+            read_peer_color(mut r)?
+        }
+        if (flags2 & 512u32) != 0u32 {
+            read_emoji_status(mut r)?
+        }
+        if (flags2 & 1024u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        if (flags2 & 2048u32) != 0u32 {
+            let _ = r.read_i32()?
+        }
+        if (flags2 & 8192u32) != 0u32 {
+            let _ = r.read_i64()?
+        }
+        if (flags2 & 16384u32) != 0u32 {
+            let _ = r.read_i64()?
+        }
+        if (flags2 & 262144u32) != 0u32 {
+            let _ = r.read_i64()?
+        }
+        return .Some(channel)
+    }
+    if id == CHANNEL_FORBIDDEN {
+        let flags = r.read_u32()?
+        let _ = flags
+        let _ = r.read_i64()?
+        let _ = r.read_i64()?
+        let _ = r.read_string()?
+        let _ = r.read_u32()?
+        return .None
+    }
+    if id == CHAT {
+        let flags = r.read_u32()?
+        let _ = r.read_i64()?
+        let _ = r.read_string()?
+        read_chat_photo(mut r)?
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        if (flags & 64u32) != 0u32 {
+            let _ = read_bool_id(mut r)?
+            let _ = r.read_u32()?
+            let _ = r.read_i64()?
+            let _ = r.read_i64()?
+        }
+        if (flags & 16384u32) != 0u32 {
+            read_admin_rights(mut r)?
+        }
+        if (flags & 262144u32) != 0u32 {
+            read_banned_rights(mut r)?
+        }
+        return .None
+    }
+    if id == CHAT_FORBIDDEN {
+        let _ = r.read_i64()?
+        let _ = r.read_string()?
+        return .None
+    }
+    if id == CHAT_EMPTY {
+        let _ = r.read_i64()?
+        return .None
+    }
+    fail tdrive.core.Error.Protocol("unsupported Chat")
+}
+
+fn read_dialog(mut r: tdrive.tg_protocol.TlReader) -> PeerRef fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id != DIALOG {
+        fail tdrive.core.Error.Protocol("unsupported Dialog")
+    }
+    let flags = r.read_u32()?
+    let peer = read_peer(mut r)?
+    let _ = r.read_i32()?
+    let _ = r.read_i32()?
+    let _ = r.read_i32()?
+    let _ = r.read_i32()?
+    let _ = r.read_i32()?
+    let _ = r.read_i32()?
+    let _ = r.read_i32()?
+    read_peer_notify_settings(mut r)?
+    if (flags & 1u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 2u32) != 0u32 {
+        read_draft_message(mut r)?
+    }
+    if (flags & 4u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 8u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    peer
+}
+
+fn read_chat_vec(mut r: tdrive.tg_protocol.TlReader) -> Vec<RawChannel> fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let channels: Vec<RawChannel> = []
+    let i: u64 = 0
+    while i < count {
+        if read_chat(mut r)? is .Some(channel) {
+            channels.push(channel)
+        }
+        i += 1
+    }
+    channels
+}
+
+fn read_user_vec(mut r: tdrive.tg_protocol.TlReader) -> Vec<RawUser> fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let users: Vec<RawUser> = []
+    let i: u64 = 0
+    while i < count {
+        users.push(read_user(mut r)?)
+        i += 1
+    }
+    users
+}
+
+fn read_message_vec(mut r: tdrive.tg_protocol.TlReader) -> Vec<RawMessage> fails { tdrive.core.Error } {
+    let count = r.read_vector_len()?
+    let messages: Vec<RawMessage> = []
+    let i: u64 = 0
+    while i < count {
+        messages.push(read_message(mut r)?)
+        i += 1
+    }
+    messages
+}
+
+/// Read one `Message`, `MessageEmpty` or `MessageService`.
+pub fn read_message(mut r: tdrive.tg_protocol.TlReader) -> RawMessage fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == MESSAGE_EMPTY {
+        let flags = r.read_u32()?
+        let msg_id = r.read_i32()?
+        if (flags & 1u32) != 0u32 {
+            let _ = read_peer(mut r)?
+        }
+        return RawMessage { msg_id: msg_id, placeholder: true }
+    }
+    if id == MESSAGE_SERVICE {
+        let flags = r.read_u32()?
+        let msg_id = r.read_i32()?
+        if (flags & 256u32) != 0u32 {
+            let _ = read_peer(mut r)?
+        }
+        let _ = read_peer(mut r)?
+        if (flags & 268435456u32) != 0u32 {
+            let _ = read_peer(mut r)?
+        }
+        if (flags & 8u32) != 0u32 {
+            fail tdrive.core.Error.Protocol("unsupported service reply header")
+        }
+        let _ = r.read_i32()?
+        fail tdrive.core.Error.Protocol("unsupported MessageService")
+    }
+    if id != MESSAGE {
+        fail tdrive.core.Error.Protocol("unsupported Message constructor")
+    }
+    let flags = r.read_u32()?
+    let flags2 = r.read_u32()?
+    let msg = RawMessage { msg_id: r.read_i32()? }
+    if (flags & 256u32) != 0u32 {
+        let from = read_peer(mut r)?
+        if from.kind is .User {
+            msg.from_user_id = from.id
+        }
+    }
+    if (flags & 536870912u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags2 & 4096u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    let peer = read_peer(mut r)?
+    if peer.kind is .Channel {
+        msg.channel_id = peer.id
+    }
+    if (flags & 268435456u32) != 0u32 {
+        let _ = read_peer(mut r)?
+    }
+    if (flags & 4u32) != 0u32 {
+        read_message_fwd_header(mut r)?
+    }
+    if (flags & 2048u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    if (flags2 & 1u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    if (flags2 & 524288u32) != 0u32 {
+        let _ = read_peer(mut r)?
+    }
+    if (flags & 8u32) != 0u32 {
+        read_message_reply_header(mut r)?
+    }
+    msg.date = r.read_i32()?.to_i64()
+    msg.text = r.read_string()?
+    if (flags & 512u32) != 0u32 {
+        if read_message_media(mut r)? is .Some(doc) {
+            msg.has_media = true
+            msg.document = doc
+        }
+    }
+    if (flags & 64u32) != 0u32 {
+        read_reply_markup(mut r)?
+    }
+    if (flags & 128u32) != 0u32 {
+        read_message_entity_vec(mut r)?
+    }
+    if (flags & 1024u32) != 0u32 {
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+    }
+    if (flags & 8388608u32) != 0u32 {
+        read_message_replies(mut r)?
+    }
+    if (flags & 32768u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 65536u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    if (flags & 131072u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    if (flags & 1048576u32) != 0u32 {
+        read_message_reactions(mut r)?
+    }
+    if (flags & 4194304u32) != 0u32 {
+        read_restriction_reason_vec(mut r)?
+    }
+    if (flags & 33554432u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags & 1073741824u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags2 & 4u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    if (flags2 & 8u32) != 0u32 {
+        read_fact_check(mut r)?
+    }
+    if (flags2 & 32u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags2 & 64u32) != 0u32 {
+        let _ = r.read_i64()?
+    }
+    if (flags2 & 128u32) != 0u32 {
+        read_suggested_post(mut r)?
+    }
+    if (flags2 & 1024u32) != 0u32 {
+        let _ = r.read_i32()?
+    }
+    if (flags2 & 2048u32) != 0u32 {
+        let _ = r.read_string()?
+    }
+    msg
+}
+
+// --- response parsers --------------------------------------------------------
+
+/// Parse a `messages.Dialogs` / `messages.DialogsSlice` response.
+pub fn parse_dialogs(body: [u8]) -> Option<DialogsResult> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        if id == 0x74535f21u32 {
+            return .None
+        }
+        if id == 0xe5d7d19cu32 {
+            return .None
+        }
+        if id != MESSAGES_DIALOGS && id != MESSAGES_DIALOGS_SLICE {
+            fail tdrive.core.Error.Protocol("expected messages.Dialogs")
+        }
+        if id == MESSAGES_DIALOGS_SLICE {
+            let _ = r.read_i32()?
+        }
+        let dialog_count = r.read_vector_len()?
+        let i: u64 = 0
+        while i < dialog_count {
+            let _ = read_dialog(mut r)?
+            i += 1
+        }
+        let message_count = r.read_vector_len()?
+        let j: u64 = 0
+        while j < message_count {
+            let _ = read_message(mut r)?
+            j += 1
+        }
+        let channels = read_chat_vec(mut r)?
+        let users = read_user_vec(mut r)?
+        .Some(DialogsResult { channels: channels, users: users })
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parse a `Vector<User>` response (e.g. `users.getUsers`).
+pub fn parse_users(body: [u8]) -> Option<Vec<RawUser>> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let users = read_user_vec(mut r)?
+        .Some(users)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub struct HistoryResult {
+    pub messages: Vec<RawMessage> = []
+    pub count: i64 = 0
+    pub pts: i64 = 0
+}
+
+/// Parse a `messages.Messages` / `messages.ChannelMessages` response.
+pub fn parse_history(body: [u8]) -> Option<HistoryResult> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        let result = HistoryResult {}
+        if id == MESSAGES_MESSAGES_NOT_MODIFIED {
+            return .None
+        }
+        if id == MESSAGES_CHANNEL_MESSAGES {
+            let flags = r.read_u32()?
+            result.pts = r.read_i32()?.to_i64()
+            result.count = r.read_i32()?.to_i64()
+            if (flags & 2u32) != 0u32 {
+                let _ = r.read_i32()?
+            }
+            result.messages = read_message_vec(mut r)?
+            let topics = r.read_vector_len()?
+            if topics != 0 {
+                fail tdrive.core.Error.Protocol("unsupported forum topics")
+            }
+            let _ = read_chat_vec(mut r)?
+            let _ = read_user_vec(mut r)?
+            return .Some(result)
+        }
+        if id == MESSAGES_MESSAGES {
+            result.messages = read_message_vec(mut r)?
+            let topics = r.read_vector_len()?
+            if topics != 0 {
+                fail tdrive.core.Error.Protocol("unsupported forum topics")
+            }
+            let _ = read_chat_vec(mut r)?
+            let _ = read_user_vec(mut r)?
+            return .Some(result)
+        }
+        if id == MESSAGES_MESSAGES_SLICE {
+            let flags = r.read_u32()?
+            result.count = r.read_i32()?.to_i64()
+            if (flags & 1u32) != 0u32 {
+                let _ = r.read_i32()?
+            }
+            if (flags & 2u32) != 0u32 {
+                let _ = r.read_i32()?
+            }
+            if (flags & 4u32) != 0u32 {
+                fail tdrive.core.Error.Protocol("unsupported search flood")
+            }
+            result.messages = read_message_vec(mut r)?
+            let topics = r.read_vector_len()?
+            if topics != 0 {
+                fail tdrive.core.Error.Protocol("unsupported forum topics")
+            }
+            let _ = read_chat_vec(mut r)?
+            let _ = read_user_vec(mut r)?
+            return .Some(result)
+        }
+        .None
+    } catch {
+        _ => .None,
+    }
+}
+
+pub struct DifferenceResult {
+    pub pts: i64 = 0
+    pub final_page: bool = false
+    pub too_long: bool = false
+    pub new_messages: Vec<RawMessage> = []
+    pub deleted_ids: Vec<i64> = []
+    pub channel_too_long_pts: i64 = 0
+}
+
+fn read_update(mut r: tdrive.tg_protocol.TlReader, mut result: DifferenceResult) -> () fails { tdrive.core.Error } {
+    let id = r.read_u32()?
+    if id == UPDATE_NEW_CHANNEL_MESSAGE || id == UPDATE_EDIT_CHANNEL_MESSAGE {
+        let message = read_message(mut r)?
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        result.new_messages.push(message)
+        return
+    }
+    if id == UPDATE_NEW_MESSAGE || id == UPDATE_EDIT_MESSAGE {
+        let message = read_message(mut r)?
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        result.new_messages.push(message)
+        return
+    }
+    if id == UPDATE_DELETE_CHANNEL_MESSAGES {
+        let _ = r.read_i64()?
+        let count = r.read_vector_len()?
+        let i: u64 = 0
+        while i < count {
+            result.deleted_ids.push(r.read_i32()?.to_i64())
+            i += 1
+        }
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        return
+    }
+    if id == UPDATE_DELETE_MESSAGES {
+        let count = r.read_vector_len()?
+        let i: u64 = 0
+        while i < count {
+            result.deleted_ids.push(r.read_i32()?.to_i64())
+            i += 1
+        }
+        let _ = r.read_i32()?
+        let _ = r.read_i32()?
+        return
+    }
+    if id == UPDATE_CHANNEL_TOO_LONG {
+        let flags = r.read_u32()?
+        let _ = r.read_i64()?
+        if (flags & 1u32) != 0u32 {
+            result.channel_too_long_pts = r.read_i32()?.to_i64()
+        }
+        return
+    }
+    if id == UPDATE_MESSAGE_ID {
+        let _ = r.read_i32()?
+        let _ = r.read_i64()?
+        return
+    }
+    fail tdrive.core.Error.Protocol("unsupported Update")
+}
+
+/// Parse an `updates.ChannelDifference` response.
+pub fn parse_difference(body: [u8]) -> Option<DifferenceResult> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        let result = DifferenceResult {}
+        if id == UPDATES_CHANNEL_DIFFERENCE_EMPTY {
+            let flags = r.read_u32()?
+            result.final_page = (flags & 1u32) != 0u32
+            result.pts = r.read_i32()?.to_i64()
+            if (flags & 2u32) != 0u32 {
+                let _ = r.read_i32()?
+            }
+            return .Some(result)
+        }
+        if id == UPDATES_CHANNEL_DIFFERENCE_TOO_LONG {
+            let flags = r.read_u32()?
+            result.final_page = (flags & 1u32) != 0u32
+            result.too_long = true
+            if (flags & 2u32) != 0u32 {
+                let _ = r.read_i32()?
+            }
+            let _ = read_dialog(mut r)?
+            let messages = read_message_vec(mut r)?
+            result.new_messages = messages
+            let _ = read_chat_vec(mut r)?
+            let _ = read_user_vec(mut r)?
+            return .Some(result)
+        }
+        if id == UPDATES_CHANNEL_DIFFERENCE {
+            let flags = r.read_u32()?
+            result.final_page = (flags & 1u32) != 0u32
+            result.pts = r.read_i32()?.to_i64()
+            if (flags & 2u32) != 0u32 {
+                let _ = r.read_i32()?
+            }
+            result.new_messages = read_message_vec(mut r)?
+            let update_count = r.read_vector_len()?
+            let i: u64 = 0
+            while i < update_count {
+                read_update(mut r, mut result)?
+                i += 1
+            }
+            let _ = read_chat_vec(mut r)?
+            let _ = read_user_vec(mut r)?
+            return .Some(result)
+        }
+        .None
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parse a `messages.ChatFull` response and return the channel `pts`.
+pub fn parse_chat_full_pts(body: [u8]) -> Option<i64> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        if id != MESSAGES_CHAT_FULL {
+            return .None
+        }
+        let full_id = r.read_u32()?
+        if full_id != 0xe4e0b29du32 {
+            return .None
+        }
+        let _flags = r.read_u32()?
+        let _flags2 = r.read_u32()?
+        let _ = r.read_i64()?
+        let _ = r.read_string()?
+        // remaining optional fields make this parser incomplete; callers use the
+        // difference endpoint for pts instead.
+        .None
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parse an `upload.File#96a18d5` response into its byte payload.
+pub fn parse_upload_file(body: [u8]) -> Option<Vec<u8>> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        if id != UPLOAD_FILE {
+            return .None
+        }
+        let _file_type = r.read_u32()?
+        let _mtime = r.read_i32()?
+        let bytes = r.read_bytes()?
+        .Some(bytes)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parse a `messages.AffectedMessages` response into `(pts, pts_count)`.
+pub fn parse_affected_messages(body: [u8]) -> Option<(i64, i64)> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        if id != MESSAGES_AFFECTED_MESSAGES {
+            return .None
+        }
+        let pts = r.read_i32()?.to_i64()
+        let count = r.read_i32()?.to_i64()
+        .Some((pts, count))
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parse the message id from a `messages.sendMedia` response when the server
+/// answers with `updateShortSentMessage`; other update containers return 0 and
+/// the caller looks the message up in history.
+pub fn parse_sent_message_id(body: [u8]) -> Option<i64> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        if id == UPDATE_SHORT_SENT_MESSAGE {
+            let flags = r.read_u32()?
+            let msg_id = r.read_i32()?
+            let _ = r.read_i32()?
+            let _ = r.read_i32()?
+            let _ = r.read_i32()?
+            let _ = flags
+            return .Some(msg_id.to_i64())
+        }
+        if id == UPDATES {
+            return .Some(0i64)
+        }
+        .None
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Build a `messages.getHistory` request body (peer must be a channel).
+pub fn build_history(channel_id: i64, access_hash: i64, min_id: i64, offset_id: i64, limit: u32) -> Vec<u8> {
+    tdrive.tg_protocol.encode_get_history(tdrive.tg_protocol.GetHistoryRequest {
+        peer: .Channel { channel_id: channel_id, access_hash: access_hash }
+        offset_id: offset_id.to_i32()
+        offset_date: 0i32
+        add_offset: 0i32
+        limit: limit.to_i32()
+        max_id: 0i32
+        min_id: min_id.to_i32()
+        hash: 0i64
+    })
+}
+
+/// Build an `updates.getChannelDifference` request body.
+pub fn build_channel_difference(channel_id: i64, access_hash: i64, pts: i64, limit: u32) -> Vec<u8> {
+    tdrive.tg_protocol.encode_get_difference(tdrive.tg_protocol.GetChannelDifferenceRequest {
+        force: false
+        channel: tdrive.tg_protocol.InputChannel { channel_id: channel_id, access_hash: access_hash }
+        pts: pts.to_i32()
+        limit: limit.to_i32()
+    })
+}
+
+/// Build an `upload.saveFilePart`/`saveBigFilePart` request for one part.
+pub fn build_save_file_part(file_id: i64, part: i32, total_parts: i32, bytes: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    let copy: Vec<u8> = []
+    for byte in bytes {
+        copy.push(byte)
+    }
+    if total_parts <= 1i32 {
+        tdrive.tg_protocol.encode_save_file_part(tdrive.tg_protocol.SaveFilePartRequest {
+            file_id: file_id
+            file_part: part
+            bytes: copy
+        })?
+    } else {
+        tdrive.tg_protocol.encode_save_big_file_part(tdrive.tg_protocol.SaveBigFilePartRequest {
+            file_id: file_id
+            file_part: part
+            file_total_parts: total_parts
+            bytes: copy
+        })?
+    }
+}
+
+/// Build a `messages.sendMedia` request for an uploaded document.
+pub fn build_send_media(
+    channel_id: i64,
+    access_hash: i64,
+    file_id: i64,
+    parts: i32,
+    name: str,
+    mime_type: str,
+    caption: str,
+    random_id: i64,
+    big: bool,
+) -> Vec<u8> fails { tdrive.core.Error } {
+    let file = if big {
+        tdrive.tg_protocol.InputFile.Big { id: file_id, parts: parts, name: name.clone() }
+    } else {
+        tdrive.tg_protocol.InputFile.Uploaded { id: file_id, parts: parts, name: name.clone(), md5_checksum: "" }
+    }
+    tdrive.tg_protocol.encode_send_media(tdrive.tg_protocol.SendMediaRequest {
+        peer: .Channel { channel_id: channel_id, access_hash: access_hash }
+        file: file
+        mime_type: mime_type.clone()
+        file_name: name.clone()
+        message: caption.clone()
+        random_id: random_id
+        silent: true
+        background: false
+        clear_draft: false
+        noforwards: true
+        force_file: true
+    })?
+}
+
+// --- tests -------------------------------------------------------------------
+
+priv fn test_document(flags: u32) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut out, DOCUMENT)
+    tdrive.tg_protocol.write_u32(mut out, flags)
+    tdrive.tg_protocol.write_i64(mut out, 900)
+    tdrive.tg_protocol.write_i64(mut out, 901)
+    tdrive.tg_protocol.write_tl_bytes(mut out, b"ref")?
+    tdrive.tg_protocol.write_i32(mut out, 1700000000)
+    tdrive.tg_protocol.write_tl_string(mut out, "image/jpeg")?
+    tdrive.tg_protocol.write_i64(mut out, 4321)
+    tdrive.tg_protocol.write_i32(mut out, 2)
+    tdrive.tg_protocol.write_vector_header(mut out, 1)
+    tdrive.tg_protocol.write_u32(mut out, DOCUMENT_ATTRIBUTE_FILENAME)
+    tdrive.tg_protocol.write_tl_string(mut out, "sunset.jpg")?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_message(msg_id: i32, text: str) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut out, MESSAGE)
+    tdrive.tg_protocol.write_u32(mut out, 0x300u32)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_i32(mut out, msg_id)
+    tdrive.tg_protocol.write_u32(mut out, PEER_USER)
+    tdrive.tg_protocol.write_i64(mut out, 42)
+    tdrive.tg_protocol.write_u32(mut out, PEER_CHANNEL)
+    tdrive.tg_protocol.write_i64(mut out, 77)
+    tdrive.tg_protocol.write_i32(mut out, 1700000000)
+    tdrive.tg_protocol.write_tl_string(mut out, text)?
+    tdrive.tg_protocol.write_u32(mut out, MESSAGE_MEDIA_DOCUMENT)
+    tdrive.tg_protocol.write_u32(mut out, 1u32)
+    out.push_bytes(test_document(0u32)?)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "parses users.getUsers response" {
+    let out = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_vector_header(mut out, 1)
+    tdrive.tg_protocol.write_u32(mut out, USER)
+    tdrive.tg_protocol.write_u32(mut out, 11u32)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_i64(mut out, 42)
+    tdrive.tg_protocol.write_i64(mut out, 4242)
+    tdrive.tg_protocol.write_tl_string(mut out, "Ada")?
+    tdrive.tg_protocol.write_tl_string(mut out, "ada")?
+    let users = parse_users(out.view_of()) ?? []
+    assert users.len() == 1
+    assert users[0].id == 42
+    assert users[0].access_hash == 4242
+    assert users[0].first_name == "Ada"
+    assert users[0].username == "ada"
+}
+
+test "parses channel history with a TDX1 document message" {
+    let out = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut out, MESSAGES_CHANNEL_MESSAGES)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_i32(mut out, 15)
+    tdrive.tg_protocol.write_i32(mut out, 1)
+    tdrive.tg_protocol.write_vector_header(mut out, 1)
+    out.push_bytes(test_message(7, "TDX1|t=f|n=sunset.jpg")?)
+    tdrive.tg_protocol.write_vector_header(mut out, 0)
+    tdrive.tg_protocol.write_vector_header(mut out, 0)
+    tdrive.tg_protocol.write_vector_header(mut out, 0)
+    let history = parse_history(out.view_of())
+    assert history.is_some()
+    let h2 = parse_history(out.view_of()) ?? HistoryResult {}
+    assert h2.pts == 15
+    assert h2.messages.len() == 1
+    let msg = h2.messages[0]
+    assert msg.msg_id == 7
+    assert msg.channel_id == 77
+    assert msg.from_user_id == 42
+    assert msg.text == "TDX1|t=f|n=sunset.jpg"
+    assert msg.has_media
+    assert msg.document.file_name == "sunset.jpg"
+    assert msg.document.id == 900
+    assert msg.document.access_hash == 901
+    assert msg.document.size == 4321
+    assert msg.document.dc_id == 2
+    assert msg.document.mime_type == "image/jpeg"
+}
+
+test "parses dialogsSlice with a joined broadcast channel" {
+    let out = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut out, MESSAGES_DIALOGS_SLICE)
+    tdrive.tg_protocol.write_i32(mut out, 1)
+    tdrive.tg_protocol.write_vector_header(mut out, 1)
+    tdrive.tg_protocol.write_u32(mut out, DIALOG)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_u32(mut out, PEER_CHANNEL)
+    tdrive.tg_protocol.write_i64(mut out, 77)
+    tdrive.tg_protocol.write_i32(mut out, 9)
+    tdrive.tg_protocol.write_i32(mut out, 0)
+    tdrive.tg_protocol.write_i32(mut out, 0)
+    tdrive.tg_protocol.write_i32(mut out, 0)
+    tdrive.tg_protocol.write_i32(mut out, 0)
+    tdrive.tg_protocol.write_i32(mut out, 0)
+    tdrive.tg_protocol.write_i32(mut out, 0)
+    tdrive.tg_protocol.write_u32(mut out, PEER_NOTIFY_SETTINGS)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_vector_header(mut out, 0)
+    tdrive.tg_protocol.write_vector_header(mut out, 1)
+    tdrive.tg_protocol.write_u32(mut out, CHANNEL)
+    tdrive.tg_protocol.write_u32(mut out, 8288u32)
+    tdrive.tg_protocol.write_u32(mut out, 0u32)
+    tdrive.tg_protocol.write_i64(mut out, 77)
+    tdrive.tg_protocol.write_i64(mut out, 770)
+    tdrive.tg_protocol.write_tl_string(mut out, "TDrive")?
+    tdrive.tg_protocol.write_tl_string(mut out, "tdrive")?
+    tdrive.tg_protocol.write_u32(mut out, CHAT_PHOTO_EMPTY)
+    tdrive.tg_protocol.write_vector_header(mut out, 0)
+    let dialogs = parse_dialogs(out.view_of())
+    assert dialogs.is_some()
+    let d2 = parse_dialogs(out.view_of()) ?? DialogsResult {}
+    assert d2.channels.len() == 1
+    let channel = d2.channels[0]
+    assert channel.id == 77
+    assert channel.access_hash == 770
+    assert channel.title == "TDrive"
+    assert channel.username == "tdrive"
+    assert channel.broadcast
+    assert channel.joined
+    assert !channel.megagroup
+}
+
+test "parses upload.file, affected messages and short sent message" {
+    let file = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut file, UPLOAD_FILE)
+    tdrive.tg_protocol.write_u32(mut file, 0xaa963b05u32)
+    tdrive.tg_protocol.write_i32(mut file, 1700000000)
+    tdrive.tg_protocol.write_tl_bytes(mut file, b"payload")?
+    let bytes = parse_upload_file(file.view_of())
+    assert bytes.is_some()
+    let got = parse_upload_file(file.view_of()) ?? []
+    assert got.len() == 7u64
+    assert got[0] == 'p'
+
+    let affected = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut affected, MESSAGES_AFFECTED_MESSAGES)
+    tdrive.tg_protocol.write_i32(mut affected, 12)
+    tdrive.tg_protocol.write_i32(mut affected, 1)
+    let pts = parse_affected_messages(affected.view_of())
+    assert pts.is_some()
+    let p = parse_affected_messages(affected.view_of()) ?? (0i64, 0i64)
+    assert p.0 == 12 && p.1 == 1
+
+    let sent = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut sent, UPDATE_SHORT_SENT_MESSAGE)
+    tdrive.tg_protocol.write_u32(mut sent, 0x11u32)
+    tdrive.tg_protocol.write_i32(mut sent, 55)
+    tdrive.tg_protocol.write_i32(mut sent, 12)
+    tdrive.tg_protocol.write_i32(mut sent, 1)
+    tdrive.tg_protocol.write_i32(mut sent, 1700000000)
+    let sent_id = parse_sent_message_id(sent.view_of())
+    assert sent_id.is_some()
+}
+
+test "parses channel differences including deletions and too-long" {
+    let empty = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut empty, UPDATES_CHANNEL_DIFFERENCE_EMPTY)
+    tdrive.tg_protocol.write_u32(mut empty, 1u32)
+    tdrive.tg_protocol.write_i32(mut empty, 20)
+    let e = parse_difference(empty.view_of()) ?? DifferenceResult {}
+    assert e.final_page
+    assert e.pts == 20
+    assert e.new_messages.len() == 0u64
+
+    let full = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut full, UPDATES_CHANNEL_DIFFERENCE)
+    tdrive.tg_protocol.write_u32(mut full, 1u32)
+    tdrive.tg_protocol.write_i32(mut full, 21)
+    tdrive.tg_protocol.write_vector_header(mut full, 1)
+    full.push_bytes(test_message(8, "TDX1|t=mkdir|obj=d:a|p=|n=X")?)
+    tdrive.tg_protocol.write_vector_header(mut full, 1)
+    tdrive.tg_protocol.write_u32(mut full, UPDATE_DELETE_CHANNEL_MESSAGES)
+    tdrive.tg_protocol.write_i64(mut full, 77)
+    tdrive.tg_protocol.write_vector_header(mut full, 1)
+    tdrive.tg_protocol.write_i32(mut full, 5)
+    tdrive.tg_protocol.write_i32(mut full, 21)
+    tdrive.tg_protocol.write_i32(mut full, 1)
+    tdrive.tg_protocol.write_vector_header(mut full, 0)
+    tdrive.tg_protocol.write_vector_header(mut full, 0)
+    let d = parse_difference(full.view_of())
+    assert d.is_some()
+    let d2 = parse_difference(full.view_of()) ?? DifferenceResult {}
+    assert d2.final_page
+    assert d2.pts == 21
+    assert d2.new_messages.len() == 1
+    assert d2.new_messages[0].msg_id == 8
+    assert d2.deleted_ids.len() == 1
+    assert d2.deleted_ids[0] == 5
+
+    let too_long = std.bytes.Bytes.new()
+    tdrive.tg_protocol.write_u32(mut too_long, UPDATES_CHANNEL_DIFFERENCE_TOO_LONG)
+    tdrive.tg_protocol.write_u32(mut too_long, 0u32)
+    tdrive.tg_protocol.write_u32(mut too_long, DIALOG)
+    tdrive.tg_protocol.write_u32(mut too_long, 0u32)
+    tdrive.tg_protocol.write_u32(mut too_long, PEER_CHANNEL)
+    tdrive.tg_protocol.write_i64(mut too_long, 77)
+    tdrive.tg_protocol.write_i32(mut too_long, 9)
+    tdrive.tg_protocol.write_i32(mut too_long, 0)
+    tdrive.tg_protocol.write_i32(mut too_long, 0)
+    tdrive.tg_protocol.write_i32(mut too_long, 0)
+    tdrive.tg_protocol.write_i32(mut too_long, 0)
+    tdrive.tg_protocol.write_i32(mut too_long, 0)
+    tdrive.tg_protocol.write_i32(mut too_long, 0)
+    tdrive.tg_protocol.write_u32(mut too_long, PEER_NOTIFY_SETTINGS)
+    tdrive.tg_protocol.write_u32(mut too_long, 0u32)
+    tdrive.tg_protocol.write_vector_header(mut too_long, 0)
+    tdrive.tg_protocol.write_vector_header(mut too_long, 0)
+    tdrive.tg_protocol.write_vector_header(mut too_long, 0)
+    let tl = parse_difference(too_long.view_of()) ?? DifferenceResult {}
+    assert tl.too_long
+}

@@ -1,0 +1,181 @@
+//! Telegram SRP 2FA client computation (account password check).
+
+namespace tdrive.tg_live
+
+priv const PBKDF2_SHA512_ITERS: u64 = 100_000u64
+
+/// PBKDF2-HMAC-SHA512 for one 64-byte output block.
+pub fn pbkdf2_sha512_64(password: [u8], salt: [u8], iterations: u64) -> [u8; 64] {
+    let salt_block = std.bytes.Bytes.with_capacity(salt.len + 4)
+    salt_block.push_bytes(salt)
+    salt_block.push_u32_be(1u32)
+    let first = std.crypto.hmac_sha512(password, salt_block.view_of())
+    let t = first
+    let u = first
+    let i: u64 = 1
+    while i < iterations {
+        let next = std.crypto.hmac_sha512(password, u)
+        let k: u64 = 0
+        while k < 64 {
+            t[k] ^= next[k]
+            k += 1
+        }
+        u = next
+        i += 1
+    }
+    t
+}
+
+priv fn sha256_of(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+priv fn concat2(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len + b.len)
+    out.push_bytes(a)
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn concat3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len + b.len + c.len)
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn salted_hash(data: [u8], salt: [u8]) -> [u8; 32] {
+    let out = concat3(salt, data, salt)
+    std.crypto.sha256(out.view_of())
+}
+
+priv fn pad256(data: [u8]) -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    if data.len >= 256 {
+        let i: u64 = 0
+        while i < 256 {
+            out[i] = data[data.len - 256 + i]
+            i += 1
+        }
+        return out
+    }
+    let base = 256 - data.len
+    let j: u64 = 0
+    while j < data.len {
+        out[base + j] = data[j]
+        j += 1
+    }
+    out
+}
+
+priv fn xor32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = a[i] ^ b[i]
+        i += 1
+    }
+    out
+}
+
+/// The SRP client answer: public `A` and password proof `M1`, both 256/32 bytes.
+pub struct SrpAnswer {
+    pub a: Vec<u8>
+    pub m1: Vec<u8>
+}
+
+/// Compute `A` and `M1` for Telegram's SRP 2FA.
+pub fn srp_answer(
+    password: [u8],
+    salt1: [u8],
+    salt2: [u8],
+    g: i32,
+    p: [u8],
+    srp_b: [u8],
+    random_a: [u8],
+) -> SrpAnswer fails { tdrive.core.Error, std.DivByZero } {
+    let p_big = tdrive.tg_protocol.crypto.big_from_be(p)
+    let g_big = std.bigint.BigInt.from_u64(g.to_i64().to_u64())
+    let b_big = tdrive.tg_protocol.crypto.big_from_be(srp_b)
+    let a_big = tdrive.tg_protocol.crypto.big_from_be(random_a)
+
+    let g_pad = tdrive.tg_protocol.crypto.big_to_be(g_big, 256)?
+    let g_bytes = pad256(g_pad.view_of())
+
+    let a_pow = tdrive.tg_protocol.crypto.mod_pow(g_big, a_big, p_big)?
+    let a_pad = tdrive.tg_protocol.crypto.big_to_be(a_pow, 256)?
+    let a_bytes = pad256(a_pad.view_of())
+    let b_bytes = pad256(srp_b)
+
+    let u_buf = concat2(a_bytes, b_bytes)
+    let u_big = tdrive.tg_protocol.crypto.big_from_be(sha256_of(u_buf.view_of()))
+
+    let ph1_inner = salted_hash(password, salt1)
+    let ph1 = salted_hash(ph1_inner, salt2)
+    let dk = pbkdf2_sha512_64(ph1, salt1, PBKDF2_SHA512_ITERS)
+    let x_bytes = salted_hash(dk, salt2)
+    let x_big = tdrive.tg_protocol.crypto.big_from_be(x_bytes)
+
+    let v_big = tdrive.tg_protocol.crypto.mod_pow(g_big, x_big, p_big)?
+    let k_in = concat2(p, g_bytes)
+    let k_big = tdrive.tg_protocol.crypto.big_from_be(sha256_of(k_in.view_of()))
+    let kv = std.bigint.BigInt.rem(std.bigint.BigInt.mul(k_big, v_big), p_big)?
+
+    let mut_t = b_big
+    mut_t = std.bigint.BigInt.sub(mut_t, kv)
+    if std.bigint.BigInt.is_neg(mut_t) {
+        mut_t = std.bigint.BigInt.add(mut_t, p_big)
+    }
+    let ux = std.bigint.BigInt.mul(u_big, x_big)
+    let exp = std.bigint.BigInt.add(ux, a_big)
+    let s_pow = tdrive.tg_protocol.crypto.mod_pow(mut_t, exp, p_big)?
+    let s_pad = tdrive.tg_protocol.crypto.big_to_be(s_pow, 256)?
+    let s_bytes = pad256(s_pad.view_of())
+    let ka = sha256_of(s_bytes)
+
+    let hp = sha256_of(p)
+    let hg = sha256_of(g_bytes)
+    let hx = xor32(hp, hg)
+    let hs1 = sha256_of(salt1)
+    let hs2 = sha256_of(salt2)
+    let m1_in = std.bytes.Bytes.with_capacity(32 * 5 + 256 * 2)
+    m1_in.push_bytes(hx)
+    m1_in.push_bytes(hs1)
+    m1_in.push_bytes(hs2)
+    m1_in.push_bytes(a_bytes)
+    m1_in.push_bytes(b_bytes)
+    m1_in.push_bytes(ka)
+    let m1 = sha256_of(m1_in.view_of())
+
+    SrpAnswer { a: a_pad, m1: concat32(m1) }
+}
+
+priv fn concat32(b: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 32 {
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+test "SRP answer matches the reference vector" {
+    let password = "123123"
+    let salt1 = std.text.from_hex("4D11FB6BEC38F9D2546BB0F61E4F1C99A1BC0DB8F0D5F35B1291B37B213123D7ED48F3C6794D495B")?
+    let salt2 = std.text.from_hex("A1B181AAFE88188680AE32860D60BB01")?
+    let p = std.text.from_hex("C71CAEB9C6B1C9048E6C522F70F13F73980D40238E3E21C14934D037563D930F48198A0AA7C14058229493D22530F4DBFA336F6E0AC925139543AED44CCE7C3720FD51F69458705AC68CD4FE6B6B13ABDC9746512969328454F18FAF8C595F642477FE96BB2A941D5BCD1D4AC8CC49880708FA9B378E3C4F3A9060BEE67CF9A4A4A695811051907E162753B56B0F6B410DBA74D8A84B2A14B3144E0EF1284754FD17ED950D5965B4B9DD46582DB1178D169C6BC465B0D6FF9CA3928FEF5B9AE4E418FC15E83EBEA0F87FA9FF5EED70050DED2849F47BF959D956850CE929851F0D8115F635B105EE2E4E15D04B2454BF6F4FADF034B10403119CD8E3B92FCC5B")?
+    let srp_b = std.text.from_hex("9C52401A6A8084EC82F01C3725D3FB448BD2F0C909F9D97726EAC4B7A74172D952F02466BE6734FA274D2B7429E27397F10372D66B400B80A5C5AE3F28B17BF3105D7A2D2A885998CDC2DEFC208AEC217AB58859A9ABC2374AD93DC285F4B3FBCAFF4143D7888F2425BD2FB711B25609CEB21757D935B1EF2F042173AD0CE2FE0E474DAC53914BD25A8A9AED4AEA8953D55CB88621DB37B871EA0D04393AC0987F68094CCC9DE8239251375D8FFFD263316CD528C097B7BC9FB919FBEDB76C525DF3413C374EE076D97A1E6D352BB7CC80FD13651B04B32E2E48C5268150842CFD07CF855958B1B5EA9C36FDAD697FE3AEC8DCC6B1EFEC36874AF226204676CF")?
+    let random_a = std.text.from_hex("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001")?
+    let ans = srp_answer(password, salt1.view_of(), salt2.view_of(), 3i32, p.view_of(), srp_b.view_of(), random_a.view_of())?
+    let want_m1 = std.text.from_hex("999DF906BDA2C6CBB52F503406EBA2D0D0503ACE0CC302C38F13EE5010AD4051")?
+    assert ans.m1.len() == 32u64
+    let i: u64 = 0
+    while i < 32 {
+        assert ans.m1[i] == want_m1[i]
+        i += 1
+    }
+    assert ans.a.len() == 256u64
+    assert ans.a[253] == 0 && ans.a[254] == 0 && ans.a[255] == 3
+}

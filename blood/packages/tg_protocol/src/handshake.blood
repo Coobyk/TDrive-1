@@ -1,0 +1,356 @@
+//! MTProto auth-key handshake TL: unencrypted envelopes, PQ factoring, and
+//! request builders for `req_pq_multi`, `req_DH_params` and `set_client_DH_params`.
+
+namespace tdrive.tg_protocol
+
+pub const REQ_PQ_MULTI: u32 = 0xbe7e8ef1
+pub const RES_PQ: u32 = 0x05162463
+pub const PQ_INNER_DATA_DC: u32 = 0xa9f55f95
+pub const REQ_DH_PARAMS: u32 = 0xd712e4be
+pub const SERVER_DH_PARAMS_OK: u32 = 0xd0e8075c
+pub const SERVER_DH_PARAMS_FAIL: u32 = 0x79cb045d
+pub const SERVER_DH_INNER_DATA: u32 = 0xb5890dba
+pub const CLIENT_DH_INNER_DATA: u32 = 0x6643b654
+pub const SET_CLIENT_DH_PARAMS: u32 = 0xf5045f1f
+pub const DH_GEN_OK: u32 = 0x3bcbf734
+pub const DH_GEN_RETRY: u32 = 0x46dc1fb9
+pub const DH_GEN_FAIL: u32 = 0xa69dae02
+
+/// Encode an unencrypted MTProto message envelope.
+pub fn encode_unencrypted(msg_id: i64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20 + payload.len)
+    out.push_u64_le(0u64)
+    out.push_u64_le(msg_id.to_u64())
+    out.push_u32_le(payload.len.to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode an unencrypted MTProto message envelope, returning the message id and TL body.
+pub fn decode_unencrypted(raw: [u8]) -> Option<(i64, Vec<u8>)> {
+    if raw.len < 20 {
+        return .None
+    }
+    let key_id = std.bytes.load_u64_le(raw, 0)
+    if key_id != 0u64 {
+        return .None
+    }
+    let msg_id = std.bytes.load_u64_le(raw, 8).to_i64()
+    let len = std.bytes.load_u32_le(raw, 16).to_u64()
+    if raw.len < 20 + len {
+        return .None
+    }
+    let body: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        body.push(raw[20 + i])
+        i += 1
+    }
+    .Some((msg_id, body))
+}
+
+/// Build `req_pq_multi#be7e8ef1`.
+pub fn build_req_pq_multi(nonce: [u8; 16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20)
+    write_u32(mut out, REQ_PQ_MULTI)
+    out.push_bytes(nonce)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build `p_q_inner_data_dc#a9f55f95` for RSA-PAD encryption.
+pub fn build_pq_inner_data_dc(
+    pq: [u8],
+    p: [u8],
+    q: [u8],
+    nonce: [u8; 16],
+    server_nonce: [u8; 16],
+    new_nonce: [u8; 32],
+    dc: i32,
+) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    write_u32(mut out, PQ_INNER_DATA_DC)
+    write_tl_bytes(mut out, pq)?
+    write_tl_bytes(mut out, p)?
+    write_tl_bytes(mut out, q)?
+    out.push_bytes(nonce)
+    out.push_bytes(server_nonce)
+    out.push_bytes(new_nonce)
+    write_i32(mut out, dc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build `req_DH_params#d712e4be`.
+pub fn build_req_dh_params(
+    nonce: [u8; 16],
+    server_nonce: [u8; 16],
+    p: [u8],
+    q: [u8],
+    fingerprint: i64,
+    encrypted_data: [u8],
+) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(160)
+    write_u32(mut out, REQ_DH_PARAMS)
+    out.push_bytes(nonce)
+    out.push_bytes(server_nonce)
+    write_tl_bytes(mut out, p)?
+    write_tl_bytes(mut out, q)?
+    write_i64(mut out, fingerprint)
+    write_tl_bytes(mut out, encrypted_data)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build `client_DH_inner_data#6643b654`.
+pub fn build_client_dh_inner_data(
+    nonce: [u8; 16],
+    server_nonce: [u8; 16],
+    retry_id: i64,
+    g_b: [u8],
+) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(80)
+    write_u32(mut out, CLIENT_DH_INNER_DATA)
+    out.push_bytes(nonce)
+    out.push_bytes(server_nonce)
+    write_i64(mut out, retry_id)
+    write_tl_bytes(mut out, g_b)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build `set_client_DH_params#f5045f1f`.
+pub fn build_set_client_dh_params(
+    nonce: [u8; 16],
+    server_nonce: [u8; 16],
+    encrypted_data: [u8],
+) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_u32(mut out, SET_CLIENT_DH_PARAMS)
+    out.push_bytes(nonce)
+    out.push_bytes(server_nonce)
+    write_tl_bytes(mut out, encrypted_data)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn vec16(raw: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && i < raw.len {
+        out[i] = raw[i]
+        i += 1
+    }
+    out
+}
+
+priv fn vec32(raw: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && i < raw.len {
+        out[i] = raw[i]
+        i += 1
+    }
+    out
+}
+
+/// Parsed `resPQ`.
+pub struct ResPQInfo {
+    pub nonce: [u8; 16]
+    pub server_nonce: [u8; 16]
+    pub pq: Vec<u8>
+    pub fingerprints: Vec<i64>
+}
+
+/// Parse `resPQ#05162463`.
+pub fn parse_res_pq(body: [u8]) -> Option<ResPQInfo> {
+    try {
+        let r = TlReader.new(body)
+        let id = r.read_u32()?
+        if id != RES_PQ {
+            fail tdrive.core.Error.Protocol("expected resPQ")
+        }
+        let nonce = vec16(r.read_exact(16)?)
+        let server_nonce = vec16(r.read_exact(16)?)
+        let pq = r.read_bytes()?
+        let count = r.read_vector_len()?
+        let fingerprints: Vec<i64> = []
+        let i: u64 = 0
+        while i < count {
+            fingerprints.push(r.read_i64()?)
+            i += 1
+        }
+        .Some(ResPQInfo { nonce: nonce, server_nonce: server_nonce, pq: pq, fingerprints: fingerprints })
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parsed `server_DH_params` response.
+pub enum ServerDhAnswer {
+    Ok { nonce: [u8; 16], server_nonce: [u8; 16], encrypted_answer: Vec<u8> }
+    Fail { nonce: [u8; 16], server_nonce: [u8; 16] }
+}
+
+/// Parse `server_DH_params_ok#d0e8075c` or `server_DH_params_fail#79cb045d`.
+pub fn parse_server_dh_params(body: [u8]) -> Option<ServerDhAnswer> {
+    try {
+        let r = TlReader.new(body)
+        let id = r.read_u32()?
+        let nonce = vec16(r.read_exact(16)?)
+        let server_nonce = vec16(r.read_exact(16)?)
+        if id == SERVER_DH_PARAMS_OK {
+            let encrypted = r.read_bytes()?
+            return .Some(.Ok { nonce: nonce, server_nonce: server_nonce, encrypted_answer: encrypted })
+        }
+        if id == SERVER_DH_PARAMS_FAIL {
+            let _ = r.read_bytes()?
+            return .Some(.Fail { nonce: nonce, server_nonce: server_nonce })
+        }
+        .None
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parsed `server_DH_inner_data`.
+pub struct ServerDhInner {
+    pub nonce: [u8; 16]
+    pub server_nonce: [u8; 16]
+    pub g: u32
+    pub dh_prime: Vec<u8>
+    pub g_a: Vec<u8>
+}
+
+/// Parse `server_DH_inner_data#b5890dba` after decrypting the exchange answer.
+pub fn parse_server_dh_inner(body: [u8]) -> Option<ServerDhInner> {
+    try {
+        let r = TlReader.new(body)
+        let id = r.read_u32()?
+        if id != SERVER_DH_INNER_DATA {
+            fail tdrive.core.Error.Protocol("expected server_DH_inner_data")
+        }
+        let nonce = vec16(r.read_exact(16)?)
+        let server_nonce = vec16(r.read_exact(16)?)
+        let g = r.read_i32()?.to_u32()
+        let dh_prime = r.read_bytes()?
+        let g_a = r.read_bytes()?
+        .Some(ServerDhInner { nonce: nonce, server_nonce: server_nonce, g: g, dh_prime: dh_prime, g_a: g_a })
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parsed `set_client_DH_params_answer`.
+pub enum DhGen {
+    Ok { nonce: [u8; 16], server_nonce: [u8; 16], new_nonce_hash1: [u8; 16] }
+    Retry { nonce: [u8; 16], server_nonce: [u8; 16], new_nonce_hash2: [u8; 16] }
+    Fail { nonce: [u8; 16], server_nonce: [u8; 16], new_nonce_hash3: [u8; 16] }
+}
+
+/// Parse `dh_gen_ok#3bcbf734`, `dh_gen_retry#46dc1fb9` or `dh_gen_fail#a69dae02`.
+pub fn parse_dh_gen(body: [u8]) -> Option<DhGen> {
+    try {
+        let r = TlReader.new(body)
+        let id = r.read_u32()?
+        let nonce = vec16(r.read_exact(16)?)
+        let server_nonce = vec16(r.read_exact(16)?)
+        let hash = vec16(r.read_exact(16)?)
+        if id == DH_GEN_OK {
+            return .Some(.Ok { nonce: nonce, server_nonce: server_nonce, new_nonce_hash1: hash })
+        }
+        if id == DH_GEN_RETRY {
+            return .Some(.Retry { nonce: nonce, server_nonce: server_nonce, new_nonce_hash2: hash })
+        }
+        if id == DH_GEN_FAIL {
+            return .Some(.Fail { nonce: nonce, server_nonce: server_nonce, new_nonce_hash3: hash })
+        }
+        .None
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn add_mod(a: u64, b: u64, m: u64) -> u64 {
+    let x = a % m
+    let y = b % m
+    if x >= m - y {
+        x - (m - y)
+    } else {
+        x + y
+    }
+}
+
+priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    let res: u64 = 0
+    let x = a % m
+    let y = b % m
+    while y > 0 {
+        if (y & 1) != 0 {
+            res = add_mod(res, x, m)
+        }
+        x = add_mod(x, x, m)
+        y = y >> 1
+    }
+    res
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+
+/// Factor a 63-bit `pq` into two primes p < q using trial division and Pollard's rho.
+pub fn decompose_pq(pq: u64) -> Option<(u64, u64)> {
+    let small: [u64; 25] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]
+    let i: u64 = 0
+    while i < 25 {
+        let p = small[i]
+        if pq % p == 0 {
+            return .Some((p, pq / p))
+        }
+        i += 1
+    }
+    if pq < 4 {
+        return .None
+    }
+    let attempts: u64 = 0
+    while attempts < 64 {
+        let c = attempts + 1
+        let x0 = 2u64
+        let x = x0
+        let y = x0
+        let d: u64 = 1
+        let steps: u64 = 0
+        while d == 1 && steps < 200_000 {
+            let fx = add_mod(mul_mod(x, x, pq), c, pq)
+            let fy = add_mod(mul_mod(y, y, pq), c, pq)
+            let fy2 = add_mod(mul_mod(fy, fy, pq), c, pq)
+            x = fx
+            y = fy2
+            let diff = if x > y { x - y } else { y - x }
+            d = gcd_u64(diff, pq)
+            steps += 1
+        }
+        if d > 1 && d < pq {
+            let other = pq / d
+            if d < other {
+                return .Some((d, other))
+            }
+            return .Some((other, d))
+        }
+        attempts += 1
+    }
+    .None
+}
+
+test "decompose a known pq" {
+    let got = decompose_pq(15u64) ?? (0u64, 0u64)
+    assert got.0 == 3u64 && got.1 == 5u64
+    let pq: u64 = 1_000_003u64 * 1_000_033u64
+    let pair = decompose_pq(pq) ?? (0u64, 0u64)
+    assert pair.0 * pair.1 == pq
+    assert pair.0 > 1u64 && pair.1 > 1u64
+}

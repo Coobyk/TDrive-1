@@ -1,0 +1,603 @@
+//! TDX1 caption wire format.
+//!
+//! A remote operation travels as the first line of a Telegram message caption:
+//! `TDX1|t=<op>|key=value|...` followed by an optional human-readable comment.
+//! This module mirrors the Go `projection/wire.go` parser so a Blood client can
+//! decode the same messages the Go implementation wrote.
+
+namespace tdrive.projection
+
+pub const WIRE_VERSION: str = "TDX1"
+pub const MAX_WIRE_TIMESTAMP: i64 = 253_402_300_799
+
+fn wire_error(message: str) -> tdrive.core.Error {
+    tdrive.core.Error.InvalidInput("tdx1: $message")
+}
+
+/// The first line of a caption, trimmed. Missing newlines return the whole text.
+pub fn extract_header_line(raw: str) -> str {
+    let end = try { raw.find("\n")? } catch { std.NotFound => raw.len() }
+    raw[0..end].trim()
+}
+
+fn query_escape(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, value, .Component)
+    out
+}
+
+fn query_unescape(value: str) -> str fails { tdrive.core.Error } {
+    let out = ""
+    try {
+        std.enc.push_percent_decode_form(mut out, value)?
+    } catch {
+        std.Malformed { .. } => fail wire_error("malformed percent escape"),
+    }
+    out
+}
+
+fn kv_get(kv: Map<str, str>, key: str) -> str {
+    match kv.lookup(key) {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+}
+
+fn kv_has(kv: Map<str, str>, key: str) -> bool {
+    kv.lookup(key) is .Some(_)
+}
+
+fn set_parent(mut op: tdrive.core.Operation, raw: str) fails { tdrive.core.Error } {
+    if raw.is_empty() {
+        op.parent = tdrive.core.ROOT_PARENT
+        return
+    }
+    if !raw.starts_with(tdrive.core.FOLDER_PREFIX) {
+        fail wire_error("bad parent id")
+    }
+    op.parent = raw.clone()
+}
+
+fn set_name(mut op: tdrive.core.Operation, raw: str) fails { tdrive.core.Error } {
+    if raw.is_empty() {
+        fail wire_error("missing name")
+    }
+    op.name = query_unescape(raw)?
+}
+
+fn set_obj(mut op: tdrive.core.Operation, raw: str, required_prefix: str) fails { tdrive.core.Error } {
+    if raw.is_empty() || !raw.starts_with(required_prefix) {
+        fail wire_error("bad object id")
+    }
+    op.obj = raw.clone()
+}
+
+fn set_obj_any(mut op: tdrive.core.Operation, raw: str) fails { tdrive.core.Error } {
+    if raw.is_empty() || (!raw.starts_with(tdrive.core.FOLDER_PREFIX) && !raw.starts_with(tdrive.core.FILE_PREFIX)) {
+        fail wire_error("bad object id")
+    }
+    op.obj = raw.clone()
+}
+
+fn parse_i64_field(raw: str) -> i64 fails { tdrive.core.Error } {
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        _ => fail wire_error("malformed number"),
+    }
+}
+
+fn parse_u64_field(raw: str) -> u64 fails { tdrive.core.Error } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail wire_error("malformed number"),
+    }
+}
+
+fn set_positive_i64(dst_raw: str) -> i64 fails { tdrive.core.Error } {
+    let n = parse_i64_field(dst_raw)?
+    if n <= 0 {
+        fail wire_error("expected a positive number")
+    }
+    n
+}
+
+fn set_part_count(mut op: tdrive.core.Operation, raw: str) fails { tdrive.core.Error } {
+    if raw.is_empty() {
+        fail wire_error("missing part count")
+    }
+    let n = parse_i64_field(raw)?
+    if n <= 0 {
+        fail wire_error("bad part count")
+    }
+    op.part_count = n.to_u32()
+}
+
+fn set_uuid(mut op: tdrive.core.Operation, raw: str) fails { tdrive.core.Error } {
+    if raw.is_empty() {
+        fail wire_error("missing upload uuid")
+    }
+    op.upload_uuid = raw.clone()
+}
+
+fn set_b64(mut dst: Vec<u8>, raw: str) fails { tdrive.core.Error } {
+    if raw.is_empty() {
+        fail wire_error("missing base64 value")
+    }
+    let bytes = try {
+        let raw_bytes = std.bytes.of_str(raw)
+        std.enc.base64_decode_vec(raw_bytes.view_of(), .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail wire_error("malformed base64"),
+    }
+    if bytes.len() == 0 {
+        fail wire_error("empty base64 value")
+    }
+    for byte in bytes {
+        dst.push(byte)
+    }
+}
+
+fn set_writable_envelope(mut op: tdrive.core.Operation, kv: Map<str, str>) fails { tdrive.core.Error } {
+    let version = parse_i64_field(kv_get(kv, "v"))?
+    if version != 1 {
+        fail wire_error("bad protocol version")
+    }
+    let raw_id = kv_get(kv, "oid")
+    if raw_id.is_empty() {
+        fail wire_error("missing operation id")
+    }
+    let op_id = query_unescape(raw_id)?
+    if op_id.is_empty() {
+        fail wire_error("missing operation id")
+    }
+    op.op_id = op_id
+}
+
+fn set_content_reference(mut op: tdrive.core.Operation, kv: Map<str, str>) fails { tdrive.core.Error } {
+    let cmid = kv_get(kv, "cmid")
+    if !cmid.is_empty() {
+        op.content_msg_id = set_positive_i64(cmid)?
+    }
+    let uuid = kv_get(kv, "u")
+    if !uuid.is_empty() {
+        set_uuid(mut op, uuid)?
+    }
+    let pc = kv_get(kv, "pc")
+    if !pc.is_empty() {
+        set_part_count(mut op, pc)?
+    }
+    let hash = kv_get(kv, "hash")
+    if !hash.is_empty() {
+        op.content_hash = query_unescape(hash)?
+    }
+    if op.content_msg_id <= 0 && (op.upload_uuid.is_empty() || op.part_count == 0u32) {
+        fail wire_error("missing content reference")
+    }
+    if op.content_msg_id > 0 && (!op.upload_uuid.is_empty() || op.part_count != 0u32) {
+        fail wire_error("conflicting content reference")
+    }
+}
+
+/// Parse a TDX1 caption (or captioned message text) into an operation.
+pub fn parse(raw: str) -> tdrive.core.Operation fails { tdrive.core.Error } {
+    let header = extract_header_line(raw)
+    if header.is_empty() {
+        fail wire_error("missing header")
+    }
+    let parts = header.split("|")
+    if parts.len() < 2 {
+        fail wire_error("malformed header")
+    }
+    if parts[0] != WIRE_VERSION {
+        fail wire_error("unknown version")
+    }
+    let kv: Map<str, str> = Map.new()
+    let i: u64 = 1
+    while i < parts.len() {
+        let part = parts[i]
+        let eq = try { part.find("=")? } catch { std.NotFound => 0u64 }
+        if eq == 0u64 {
+            fail wire_error("malformed header")
+        }
+        let key = part[0..eq].clone()
+        let value = part[eq + 1 .. part.len()].clone()
+        kv.insert(key, value)
+        i += 1
+    }
+
+    let t = kv_get(kv, "t")
+    if t.is_empty() {
+        fail wire_error("missing op type")
+    }
+    let op = tdrive.core.Operation {}
+    match tdrive.core.OpType.from_wire(t) {
+        .Some(kind) => op.op_type = kind,
+        .None => fail wire_error("unknown op type"),
+    }
+
+    match op.op_type {
+        .FileUpload => {
+            set_parent(mut op, kv_get(kv, "p"))?
+            set_name(mut op, kv_get(kv, "n"))?
+        }
+        .Meta => {
+            set_obj(mut op, kv_get(kv, "obj"), tdrive.core.FILE_PREFIX)?
+            set_parent(mut op, kv_get(kv, "p"))?
+            set_name(mut op, kv_get(kv, "n"))?
+        }
+        .Mkdir => {
+            set_obj(mut op, kv_get(kv, "obj"), tdrive.core.FOLDER_PREFIX)?
+            set_parent(mut op, kv_get(kv, "p"))?
+            set_name(mut op, kv_get(kv, "n"))?
+        }
+        .Rename => {
+            set_obj_any(mut op, kv_get(kv, "obj"))?
+            set_name(mut op, kv_get(kv, "n"))?
+        }
+        .Move => {
+            set_obj_any(mut op, kv_get(kv, "obj"))?
+            set_parent(mut op, kv_get(kv, "p"))?
+        }
+        .Rmdir => {
+            set_obj(mut op, kv_get(kv, "obj"), tdrive.core.FOLDER_PREFIX)?
+        }
+        .Tomb => {
+            set_obj(mut op, kv_get(kv, "obj"), tdrive.core.FILE_PREFIX)?
+        }
+        .FilePart => {
+            set_uuid(mut op, kv_get(kv, "u"))?
+            let pix = kv_get(kv, "pix")
+            if pix.is_empty() {
+                fail wire_error("missing part index")
+            }
+            let index = parse_i64_field(pix)?
+            if index < 0 {
+                fail wire_error("bad part index")
+            }
+            op.part_index = index.to_u32()
+        }
+        .FileManifest => {
+            set_uuid(mut op, kv_get(kv, "u"))?
+            set_parent(mut op, kv_get(kv, "p"))?
+            set_name(mut op, kv_get(kv, "n"))?
+            set_part_count(mut op, kv_get(kv, "pc"))?
+        }
+        .EncConfig => {
+            set_b64(mut op.kdf_salt, kv_get(kv, "salt"))?
+            let kdf_raw = kv_get(kv, "kdf")
+            if kdf_raw.is_empty() {
+                fail wire_error("missing kdf params")
+            }
+            op.kdf_params_json = query_unescape(kdf_raw)?
+            set_b64(mut op.wrapped_master_key, kv_get(kv, "wrap"))?
+            set_b64(mut op.key_check, kv_get(kv, "check"))?
+            if kv_has(kv, "hint") {
+                op.hint = query_unescape(kv_get(kv, "hint"))?
+            }
+            if kv_has(kv, "cv") {
+                let cv = parse_i64_field(kv_get(kv, "cv"))?
+                if cv < 0 {
+                    fail wire_error("bad config version")
+                }
+                op.config_version = cv.to_u32()
+            } else {
+                op.config_version = 1u32
+            }
+        }
+        .FileCommit => {
+            set_writable_envelope(mut op, kv)?
+            set_parent(mut op, kv_get(kv, "p"))?
+            set_name(mut op, kv_get(kv, "n"))?
+            set_content_reference(mut op, kv)?
+        }
+        .FolderCommit => {
+            set_writable_envelope(mut op, kv)?
+            set_obj(mut op, kv_get(kv, "obj"), tdrive.core.FOLDER_PREFIX)?
+            set_parent(mut op, kv_get(kv, "p"))?
+            set_name(mut op, kv_get(kv, "n"))?
+        }
+        .FileReplace => {
+            set_writable_envelope(mut op, kv)?
+            set_obj(mut op, kv_get(kv, "obj"), tdrive.core.FILE_PREFIX)?
+            op.expected_revision = set_positive_i64(kv_get(kv, "rev"))?
+            set_content_reference(mut op, kv)?
+            op.retained_until = set_positive_i64(kv_get(kv, "retain"))?
+        }
+        .Relocate => {
+            set_writable_envelope(mut op, kv)?
+            set_obj_any(mut op, kv_get(kv, "obj"))?
+            set_parent(mut op, kv_get(kv, "p"))?
+            set_name(mut op, kv_get(kv, "n"))?
+            op.expected_revision = set_positive_i64(kv_get(kv, "rev"))?
+            op.overwrite = kv_get(kv, "ow") == "1"
+            if !kv_get(kv, "dst").is_empty() {
+                set_obj_any(mut op, kv_get(kv, "dst"))?
+                op.destination_obj = kv_get(kv, "dst")
+            }
+            if !kv_get(kv, "drev").is_empty() {
+                op.expected_destination_revision = set_positive_i64(kv_get(kv, "drev"))?
+            }
+            if !kv_get(kv, "del").is_empty() {
+                op.deleted_at = set_positive_i64(kv_get(kv, "del"))?
+            }
+            if !kv_get(kv, "purge").is_empty() {
+                op.purge_after = set_positive_i64(kv_get(kv, "purge"))?
+            }
+        }
+        .TrashTree => {
+            set_writable_envelope(mut op, kv)?
+            set_obj_any(mut op, kv_get(kv, "obj"))?
+            op.expected_revision = set_positive_i64(kv_get(kv, "rev"))?
+            op.deleted_at = set_positive_i64(kv_get(kv, "del"))?
+            op.purge_after = set_positive_i64(kv_get(kv, "purge"))?
+        }
+        .HardDeleteTree => {
+            set_writable_envelope(mut op, kv)?
+            set_obj_any(mut op, kv_get(kv, "obj"))?
+            op.expected_revision = set_positive_i64(kv_get(kv, "rev"))?
+        }
+        .RestoreTree => {
+            set_writable_envelope(mut op, kv)?
+            set_obj_any(mut op, kv_get(kv, "obj"))?
+            set_parent(mut op, kv_get(kv, "p"))?
+            set_name(mut op, kv_get(kv, "n"))?
+            op.expected_revision = set_positive_i64(kv_get(kv, "rev"))?
+        }
+    }
+
+    if kv_has(kv, "sz") {
+        op.file_size = parse_u64_field(kv_get(kv, "sz"))?
+    }
+    if kv_has(kv, "ts") {
+        let ts = parse_i64_field(kv_get(kv, "ts"))?
+        if ts < 0 || ts > MAX_WIRE_TIMESTAMP {
+            fail wire_error("timestamp out of range")
+        }
+        op.file_upload_time = ts
+    }
+    if kv_get(kv, "enc") == "1" {
+        op.encrypted = true
+        op.encryption_version = 1u32
+    }
+    if kv_has(kv, "ev") {
+        let ev = parse_i64_field(kv_get(kv, "ev"))?
+        if ev < 0 {
+            fail wire_error("bad encryption version")
+        }
+        op.encryption_version = ev.to_u32()
+    }
+    if kv_has(kv, "psz") {
+        op.plaintext_size = parse_u64_field(kv_get(kv, "psz"))?
+    }
+    op
+}
+
+/// Format the operation's caption header line (no trailing comment).
+pub fn format(op: tdrive.core.Operation) -> str {
+    let out = WIRE_VERSION
+    out = "$out|t=${op.op_type.wire()}"
+    match op.op_type {
+        .FileUpload => {
+            out = "$out|p=${op.parent}|n=${query_escape(op.name)}"
+            out = append_file_attrs(out, op)
+        }
+        .Meta => {
+            out = "$out|obj=${op.obj}|p=${op.parent}|n=${query_escape(op.name)}"
+            out = append_file_attrs(out, op)
+        }
+        .Mkdir => {
+            out = "$out|obj=${op.obj}|p=${op.parent}|n=${query_escape(op.name)}"
+        }
+        .Rename => {
+            out = "$out|obj=${op.obj}|n=${query_escape(op.name)}"
+        }
+        .Move => {
+            out = "$out|obj=${op.obj}|p=${op.parent}"
+        }
+        .Rmdir | .Tomb => {
+            out = "$out|obj=${op.obj}"
+        }
+        .FilePart => {
+            out = "$out|u=${op.upload_uuid}|pix=${op.part_index}"
+            if op.file_size > 0 {
+                out = "$out|sz=${op.file_size}"
+            }
+        }
+        .FileManifest => {
+            out = "$out|u=${op.upload_uuid}|p=${op.parent}|n=${query_escape(op.name)}|pc=${op.part_count}"
+            out = append_file_attrs(out, op)
+        }
+        .EncConfig => {
+            let salt = b64_no_pad(op.kdf_salt)
+            let wrap = b64_no_pad(op.wrapped_master_key)
+            let check = b64_no_pad(op.key_check)
+            out = "$out|salt=$salt|kdf=${query_escape(op.kdf_params_json)}|wrap=$wrap|check=$check"
+            if !op.hint.is_empty() {
+                out = "$out|hint=${query_escape(op.hint)}"
+            }
+            if op.config_version > 1u32 {
+                out = "$out|cv=${op.config_version}"
+            }
+        }
+        .FileCommit => {
+            out = append_writable_envelope(out, op)
+            out = "$out|p=${op.parent}|n=${query_escape(op.name)}"
+            out = append_content_reference(out, op)
+            out = append_file_attrs(out, op)
+        }
+        .FolderCommit => {
+            out = append_writable_envelope(out, op)
+            out = "$out|obj=${op.obj}|p=${op.parent}|n=${query_escape(op.name)}"
+        }
+        .FileReplace => {
+            out = append_writable_envelope(out, op)
+            out = "$out|obj=${op.obj}|rev=${op.expected_revision}"
+            out = append_content_reference(out, op)
+            out = "$out|retain=${op.retained_until}"
+            out = append_file_attrs(out, op)
+        }
+        .Relocate => {
+            out = append_writable_envelope(out, op)
+            out = "$out|obj=${op.obj}|p=${op.parent}|n=${query_escape(op.name)}|rev=${op.expected_revision}"
+            if op.overwrite {
+                out = "$out|ow=1"
+            }
+            if !op.destination_obj.is_empty() {
+                out = "$out|dst=${op.destination_obj}"
+            }
+            if op.expected_destination_revision > 0 {
+                out = "$out|drev=${op.expected_destination_revision}"
+            }
+            if op.deleted_at > 0 {
+                out = "$out|del=${op.deleted_at}"
+            }
+            if op.purge_after > 0 {
+                out = "$out|purge=${op.purge_after}"
+            }
+        }
+        .TrashTree => {
+            out = append_writable_envelope(out, op)
+            out = "$out|obj=${op.obj}|rev=${op.expected_revision}|del=${op.deleted_at}|purge=${op.purge_after}"
+        }
+        .HardDeleteTree => {
+            out = append_writable_envelope(out, op)
+            out = "$out|obj=${op.obj}|rev=${op.expected_revision}"
+        }
+        .RestoreTree => {
+            out = append_writable_envelope(out, op)
+            out = "$out|obj=${op.obj}|p=${op.parent}|n=${query_escape(op.name)}|rev=${op.expected_revision}"
+        }
+    }
+    out
+}
+
+fn b64_no_pad(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+fn append_writable_envelope(prefix: str, op: tdrive.core.Operation) -> str {
+    let out = prefix.clone()
+    out = "$out|v=1|oid=${query_escape(op.op_id)}"
+    out
+}
+
+fn append_content_reference(prefix: str, op: tdrive.core.Operation) -> str {
+    let out = prefix.clone()
+    if op.content_msg_id > 0 {
+        out = "$out|cmid=${op.content_msg_id}"
+    } else {
+        out = "$out|u=${op.upload_uuid}|pc=${op.part_count}"
+    }
+    if !op.content_hash.is_empty() {
+        out = "$out|hash=${query_escape(op.content_hash)}"
+    }
+    out
+}
+
+fn append_file_attrs(prefix: str, op: tdrive.core.Operation) -> str {
+    let out = prefix.clone()
+    if op.file_size > 0 {
+        out = "$out|sz=${op.file_size}"
+    }
+    if op.file_upload_time > 0 {
+        out = "$out|ts=${op.file_upload_time}"
+    }
+    if op.encrypted {
+        out = "$out|enc=1"
+        let version = if op.encryption_version == 0u32 { 1u32 } else { op.encryption_version }
+        if version != 1u32 {
+            out = "$out|ev=$version"
+        }
+        if op.plaintext_size > 0 {
+            out = "$out|psz=${op.plaintext_size}"
+        }
+    }
+    out
+}
+
+test "parses a file upload caption with a comment line" {
+    let op = parse("TDX1|t=f|p=d:abc|n=sunset.jpg|sz=4321|ts=99\nTDrive: sunset.jpg")?
+    assert op.op_type is .FileUpload
+    assert op.parent == "d:abc"
+    assert op.name == "sunset.jpg"
+    assert op.file_size == 4321u64
+    assert op.file_upload_time == 99
+}
+
+test "parses root uploads and rejects out-of-range timestamps" {
+    let op = parse("TDX1|t=f|p=|n=hello.txt")?
+    assert op.parent == tdrive.core.ROOT_PARENT
+    assert op.name == "hello.txt"
+    let rejected = try {
+        let _ = parse("TDX1|t=f|p=|n=sunset.jpg|sz=1|ts=253402300800")?
+        false
+    } catch {
+        _ => true
+    }
+    assert rejected
+}
+
+test "parses mkdir with percent decoded names" {
+    let op = parse("TDX1|t=mkdir|obj=d:goa-uuid|p=|n=Goa%20Trip")?
+    assert op.op_type is .Mkdir
+    assert op.obj == "d:goa-uuid"
+    assert op.name == "Goa Trip"
+}
+
+test "parses rename, move, rmdir and tomb" {
+    let renamed = parse("TDX1|t=rename|obj=f:42|n=new.png")?
+    assert renamed.op_type is .Rename && renamed.obj == "f:42" && renamed.name == "new.png"
+    let moved = parse("TDX1|t=move|obj=f:7|p=d:abc")?
+    assert moved.op_type is .Move && moved.obj == "f:7" && moved.parent == "d:abc"
+    let rmdir = parse("TDX1|t=rmdir|obj=d:gone")?
+    assert rmdir.op_type is .Rmdir && rmdir.obj == "d:gone"
+    let tomb = parse("TDX1|t=tomb|obj=f:99")?
+    assert tomb.op_type is .Tomb && tomb.obj == "f:99"
+}
+
+test "rejects bad version, missing fields and bad object prefixes" {
+    assert_rejected("TDX2|t=f|p=|n=x")
+    assert_rejected("TDX1|t=nope")
+    assert_rejected("TDX1|t=mkdir|obj=f:wrong|p=|n=x")
+    assert_rejected("TDX1|t=f|p=d:ok")
+    assert_rejected("TDX1|t=f|p=bad|n=x")
+    assert_rejected("")
+}
+
+priv fn assert_rejected(raw: str) {
+    let ok = try {
+        let _ = parse(raw)?
+        true
+    } catch {
+        _ => false
+    }
+    assert !ok
+}
+
+test "writable ops round-trip through format and parse" {
+    let op = tdrive.core.Operation {
+        op_type: .FileCommit
+        op_id: "op-7"
+        obj: "f:abc"
+        parent: "d:abc"
+        name: "photo 1.jpg"
+        content_msg_id: 55
+        content_hash: "hash-9"
+        file_size: 1234u64
+        file_upload_time: 200
+    }
+    let line = format(op)
+    assert line.starts_with("TDX1|t=fcommit|v=1|oid=op-7|")
+    let back = parse(line)?
+    assert back.op_type is .FileCommit
+    assert back.op_id == "op-7"
+    assert back.parent == "d:abc"
+    assert back.name == "photo 1.jpg"
+    assert back.content_msg_id == 55
+    assert back.content_hash == "hash-9"
+    assert back.file_size == 1234u64
+    assert back.file_upload_time == 200
+}
+

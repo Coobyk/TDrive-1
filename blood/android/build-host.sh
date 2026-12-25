@@ -42,19 +42,27 @@ if [ ! -x "$CC" ]; then
     exit 1
 fi
 
-UI_ANDROID_DIR=${UI_ANDROID_DIR:-$(find "$BLOOD_ROOT/.blood/pkgs" -name AndroidApp.h -print -quit 2>/dev/null | xargs dirname 2>/dev/null || true)}
-if [ -z "$UI_ANDROID_DIR" ] || [ ! -f "$UI_ANDROID_DIR/AndroidApp.h" ]; then
-    echo "ui.android package not found. Run 'blood pkg fetch' in blood/ first." >&2
+OUT="$BLOOD_ROOT/android/build/$ABI"
+STAGE="$OUT/stage/ui"
+rm -rf "$STAGE"
+mkdir -p "$OUT" "$STAGE/android"
+
+UI_PKG=$(find "$BLOOD_ROOT/.blood/pkgs" -name ui_host_abi.h -print -quit 2>/dev/null | xargs dirname 2>/dev/null || true)
+if [ -z "$UI_PKG" ] || [ ! -f "$UI_PKG/ui_host_abi.h" ]; then
+    echo "ui package not found. Run 'blood pkg fetch' in blood/ first." >&2
     exit 1
 fi
-
-OUT="$BLOOD_ROOT/android/build/$ABI"
-mkdir -p "$OUT"
+cp -r "$UI_PKG"/. "$STAGE"/
+chmod -R u+w "$STAGE"
+rm -rf "$STAGE/android"
+mkdir -p "$STAGE/android/host"
+cp "$BLOOD_ROOT/android/AndroidApp.h" "$STAGE/android/AndroidApp.h"
+cp "$BLOOD_ROOT/android/host"/*.c "$BLOOD_ROOT/android/host"/*.h "$STAGE/android/host/"
 
 for src in native_activity vulkan_android vulkan_text_android text_android text_atlas_android bootstrap_android; do
     "$CC" -std=c23 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -c \
-        -I "$UI_ANDROID_DIR/host" \
-        "$UI_ANDROID_DIR/host/${src}.c" -o "$OUT/${src}.o"
+        -I "$STAGE/android/host" \
+        "$STAGE/android/host/${src}.c" -o "$OUT/${src}.o"
 done
 
 echo "Compiled ui.android host objects into $OUT."

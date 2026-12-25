@@ -113,6 +113,7 @@ pub struct DeleteRequest {
 pub struct Effects {
     pub auth_start: bool = false
     pub auth_code_submit: bool = false
+    pub auth_password_submit: bool = false
     pub vault_unlock: Option<str> = .None
     pub load: Option<FolderLoad> = .None
     pub search: Option<str> = .None
@@ -135,6 +136,12 @@ pub enum Msg {
     PhoneChanged(str)
     CodeChanged(str)
     AuthDone(bool)
+    AuthVerifyCode
+    AuthKey(str)
+    AuthBackspace
+    AuthPasswordRequired(str)
+    AuthPasswordChanged(str)
+    AuthPasswordSubmit
     VaultUnlock
     VaultPasswordChanged(str)
     VaultUnlocked(bool)
@@ -181,6 +188,7 @@ pub struct State {
     pub auth: tdrive.core.AuthState = .Unconfigured
     pub auth_phone: str = ""
     pub auth_code: str = ""
+    pub auth_password: str = ""
     pub auth_error: str = ""
     pub vault: tdrive.core.VaultStatus = tdrive.core.VaultStatus {}
     pub vault_password: str = ""
@@ -217,6 +225,10 @@ pub struct State {
     pub preview_id: str = ""
     pub pending_upload_name: str = ""
     pub pending_upload_size: u64 = 0
+    pub safe_top: f32 = 0.0
+    pub safe_right: f32 = 0.0
+    pub safe_bottom: f32 = 0.0
+    pub safe_left: f32 = 0.0
 }
 
 pub fn screen(s: State) -> Screen {
@@ -604,6 +616,64 @@ pub fn update(mut s: State, move msg: Msg) -> Effects {
         }
         Msg.CodeChanged(text) => {
             s.auth_code = text
+        }
+        Msg.AuthKey(digit) => {
+            match s.auth {
+                .WaitingPassword => {
+                    s.auth_password = "${s.auth_password}$digit"
+                }
+                .WaitingCode => {
+                    s.auth_code = "${s.auth_code}$digit"
+                }
+                _ => {
+                    s.auth_phone = "${s.auth_phone}$digit"
+                }
+            }
+        }
+        Msg.AuthBackspace => {
+            match s.auth {
+                .WaitingPassword => {
+                    if s.auth_password.len > 0u64 {
+                        s.auth_password = s.auth_password[0 .. s.auth_password.len - 1].clone()
+                    }
+                }
+                .WaitingCode => {
+                    if s.auth_code.len > 0u64 {
+                        s.auth_code = s.auth_code[0 .. s.auth_code.len - 1].clone()
+                    }
+                }
+                _ => {
+                    if s.auth_phone.len > 0u64 {
+                        s.auth_phone = s.auth_phone[0 .. s.auth_phone.len - 1].clone()
+                    }
+                }
+            }
+        }
+        Msg.AuthVerifyCode => {
+            if s.auth_code.trim().is_empty() {
+                s.auth_error = "Enter the login code"
+            } else {
+                s.auth_error = ""
+                fx.auth_code_submit = true
+            }
+        }
+        Msg.AuthPasswordRequired(hint) => {
+            s.auth = .WaitingPassword
+            s.auth_error = ""
+            if !hint.is_empty() {
+                s.push_toast(.Info, "Two-step password hint: $hint")
+            }
+        }
+        Msg.AuthPasswordChanged(text) => {
+            s.auth_password = text
+        }
+        Msg.AuthPasswordSubmit => {
+            if s.auth_password.is_empty() {
+                s.auth_error = "Enter your Telegram password"
+            } else {
+                s.auth_error = ""
+                fx.auth_password_submit = true
+            }
         }
         Msg.AuthDone(ok) => {
             if ok {
@@ -1008,6 +1078,39 @@ test "sign in requires a phone number and starts auth" {
     let started = tdrive_ui.state.update(mut s, Msg.SignIn)
     assert started.auth_start
     assert s.auth is .WaitingCode
+}
+
+test "keypad appends and removes digits on the active auth field" {
+    let s = tdrive_ui.state.State {}
+    tdrive_ui.state.update(mut s, Msg.AuthKey("+1"))
+    tdrive_ui.state.update(mut s, Msg.AuthKey("5"))
+    assert s.auth_phone == "+15"
+    tdrive_ui.state.update(mut s, Msg.AuthBackspace)
+    assert s.auth_phone == "+1"
+    let code = tdrive_ui.state.State { auth: .WaitingCode }
+    tdrive_ui.state.update(mut code, Msg.AuthKey("7"))
+    assert code.auth_code == "7"
+    let password = tdrive_ui.state.State { auth: .WaitingPassword }
+    tdrive_ui.state.update(mut password, Msg.AuthKey("x"))
+    assert password.auth_password == "x"
+    tdrive_ui.state.update(mut password, Msg.AuthBackspace)
+    assert password.auth_password == ""
+}
+
+test "verification and password submit emit integration effects" {
+    let s = tdrive_ui.state.State { auth: .WaitingCode, auth_code: "12345" }
+    let verify = tdrive_ui.state.update(mut s, Msg.AuthVerifyCode)
+    assert verify.auth_code_submit
+    assert s.auth is .WaitingCode
+    let empty = tdrive_ui.state.State { auth: .WaitingCode }
+    let rejected = tdrive_ui.state.update(mut empty, Msg.AuthVerifyCode)
+    assert !rejected.auth_code_submit
+    let password = tdrive_ui.state.State { auth: .WaitingPassword, auth_password: "hunter2" }
+    let submit = tdrive_ui.state.update(mut password, Msg.AuthPasswordSubmit)
+    assert submit.auth_password_submit
+    let prompted = tdrive_ui.state.State { auth: .WaitingCode }
+    tdrive_ui.state.update(mut prompted, Msg.AuthPasswordRequired("CM2009"))
+    assert prompted.auth is .WaitingPassword
 }
 
 test "breadcrumb splits normalized paths" {

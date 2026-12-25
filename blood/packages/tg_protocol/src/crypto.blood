@@ -1,0 +1,470 @@
+//! Telegram auth-key exchange cryptography: bigint modular exponentiation,
+//! RSA-PAD encryption, exchange answer AES-IGE, and DH nonce derivations.
+
+namespace tdrive.tg_protocol.crypto
+
+const RSA_MODULUS_0: [u8; 256] = [
+    0xC8, 0xC1, 0x1D, 0x63, 0x56, 0x91, 0xFA, 0xC0, 0x91, 0xDD, 0x94, 0x89, 0xAE, 0xDC, 0xED, 0x29,
+    0x32, 0xAA, 0x8A, 0x0B, 0xCE, 0xFE, 0xF0, 0x5F, 0xA8, 0x00, 0x89, 0x2D, 0x9B, 0x52, 0xED, 0x03,
+    0x20, 0x08, 0x65, 0xC9, 0xE9, 0x72, 0x11, 0xCB, 0x2E, 0xE6, 0xC7, 0xAE, 0x96, 0xD3, 0xFB, 0x0E,
+    0x15, 0xAE, 0xFF, 0xD6, 0x60, 0x19, 0xB4, 0x4A, 0x08, 0xA2, 0x40, 0xCF, 0xDD, 0x28, 0x68, 0xA8,
+    0x5E, 0x1F, 0x54, 0xD6, 0xFA, 0x5D, 0xEA, 0xA0, 0x41, 0xF6, 0x94, 0x1D, 0xDF, 0x30, 0x26, 0x90,
+    0xD6, 0x1D, 0xC4, 0x76, 0x38, 0x5C, 0x2F, 0xA6, 0x55, 0x14, 0x23, 0x53, 0xCB, 0x4E, 0x4B, 0x59,
+    0xF6, 0xE5, 0xB6, 0x58, 0x4D, 0xB7, 0x6F, 0xE8, 0xB1, 0x37, 0x02, 0x63, 0x24, 0x6C, 0x01, 0x0C,
+    0x93, 0xD0, 0x11, 0x01, 0x41, 0x13, 0xEB, 0xDF, 0x98, 0x7D, 0x09, 0x3F, 0x9D, 0x37, 0xC2, 0xBE,
+    0x48, 0x35, 0x2D, 0x69, 0xA1, 0x68, 0x3F, 0x8F, 0x6E, 0x6C, 0x21, 0x67, 0x98, 0x3C, 0x76, 0x1E,
+    0x3A, 0xB1, 0x69, 0xFD, 0xE5, 0xDA, 0xAA, 0x12, 0x12, 0x3F, 0xA1, 0xBE, 0xAB, 0x62, 0x1E, 0x4D,
+    0xA5, 0x93, 0x5E, 0x9C, 0x19, 0x8F, 0x82, 0xF3, 0x5E, 0xAE, 0x58, 0x3A, 0x99, 0x38, 0x6D, 0x81,
+    0x10, 0xEA, 0x6B, 0xD1, 0xAB, 0xB0, 0xF5, 0x68, 0x75, 0x9F, 0x62, 0x69, 0x44, 0x19, 0xEA, 0x5F,
+    0x69, 0x84, 0x7C, 0x43, 0x46, 0x2A, 0xBE, 0xF8, 0x58, 0xB4, 0xCB, 0x5E, 0xDC, 0x84, 0xE7, 0xB9,
+    0x22, 0x6C, 0xD7, 0xBD, 0x7E, 0x18, 0x3A, 0xA9, 0x74, 0xA7, 0x12, 0xC0, 0x79, 0xDD, 0xE8, 0x5B,
+    0x9D, 0xC0, 0x63, 0xB8, 0xA5, 0xC0, 0x8E, 0x8F, 0x85, 0x9C, 0x0E, 0xE5, 0xDC, 0xD8, 0x24, 0xC7,
+    0x80, 0x7F, 0x20, 0x15, 0x33, 0x61, 0xA7, 0xF6, 0x3C, 0xFD, 0x2A, 0x43, 0x3A, 0x1B, 0xE7, 0xF5,
+]
+
+const RSA_MODULUS_1: [u8; 256] = [
+    0xE8, 0xBB, 0x33, 0x05, 0xC0, 0xB5, 0x2C, 0x6C, 0xF2, 0xAF, 0xDF, 0x76, 0x37, 0x31, 0x34, 0x89,
+    0xE6, 0x3E, 0x05, 0x26, 0x8E, 0x5B, 0xAD, 0xB6, 0x01, 0xAF, 0x41, 0x77, 0x86, 0x47, 0x2E, 0x5F,
+    0x93, 0xB8, 0x54, 0x38, 0x96, 0x8E, 0x20, 0xE6, 0x72, 0x9A, 0x30, 0x1C, 0x0A, 0xFC, 0x12, 0x1B,
+    0xF7, 0x15, 0x1F, 0x83, 0x44, 0x36, 0xF7, 0xFD, 0xA6, 0x80, 0x84, 0x7A, 0x66, 0xBF, 0x64, 0xAC,
+    0xCE, 0xC7, 0x8E, 0xE2, 0x1C, 0x0B, 0x31, 0x6F, 0x0E, 0xDA, 0xFE, 0x2F, 0x41, 0x90, 0x8D, 0xA7,
+    0xBD, 0x1F, 0x4A, 0x51, 0x07, 0x63, 0x8E, 0xEB, 0x67, 0x04, 0x0A, 0xCE, 0x47, 0x2A, 0x14, 0xF9,
+    0x0D, 0x9F, 0x7C, 0x2B, 0x7D, 0xEF, 0x99, 0x68, 0x8B, 0xA3, 0x07, 0x3A, 0xDB, 0x57, 0x50, 0xBB,
+    0x02, 0x96, 0x49, 0x02, 0xA3, 0x59, 0xFE, 0x74, 0x5D, 0x81, 0x70, 0xE3, 0x68, 0x76, 0xD4, 0xFD,
+    0x8A, 0x5D, 0x41, 0xB2, 0xA7, 0x6C, 0xBF, 0xF9, 0xA1, 0x32, 0x67, 0xEB, 0x95, 0x80, 0xB2, 0xD0,
+    0x6D, 0x10, 0x35, 0x74, 0x48, 0xD2, 0x0D, 0x9D, 0xA2, 0x19, 0x1C, 0xB5, 0xD8, 0xC9, 0x39, 0x82,
+    0x96, 0x1C, 0xDF, 0xDE, 0xDA, 0x62, 0x9E, 0x37, 0xF1, 0xFB, 0x09, 0xA0, 0x72, 0x20, 0x27, 0x69,
+    0x60, 0x32, 0xFE, 0x61, 0xED, 0x66, 0x3D, 0xB7, 0xA3, 0x7F, 0x6F, 0x26, 0x3D, 0x37, 0x0F, 0x69,
+    0xDB, 0x53, 0xA0, 0xDC, 0x0A, 0x17, 0x48, 0xBD, 0xAA, 0xFF, 0x62, 0x09, 0xD5, 0x64, 0x54, 0x85,
+    0xE6, 0xE0, 0x01, 0xD1, 0x95, 0x32, 0x55, 0x75, 0x7E, 0x4B, 0x8E, 0x42, 0x81, 0x33, 0x47, 0xB1,
+    0x1D, 0xA6, 0xAB, 0x50, 0x0F, 0xD0, 0xAC, 0xE7, 0xE6, 0xDF, 0xA3, 0x73, 0x61, 0x99, 0xCC, 0xAF,
+    0x93, 0x97, 0xED, 0x07, 0x45, 0xA4, 0x27, 0xDC, 0xFA, 0x6C, 0xD6, 0x7B, 0xCB, 0x1A, 0xCF, 0xF3,
+]
+
+/// Fingerprint of `RSA_MODULUS_0` (the primary production Telegram key).
+pub const RSA_FINGERPRINT_0: i64 = -5595554452916591101i64
+
+/// Fingerprint of `RSA_MODULUS_1` (the secondary production Telegram key).
+pub const RSA_FINGERPRINT_1: i64 = -3414540481677951611i64
+
+/// Public exponent for both Telegram RSA keys.
+pub const RSA_E: u64 = 65537
+
+/// Interpret big-endian bytes as a non-negative arbitrary-precision integer.
+pub fn big_from_be(bytes: [u8]) -> std.bigint.BigInt {
+    let x = std.bigint.BigInt.zero()
+    let i: u64 = 0
+    while i < bytes.len {
+        x = std.bigint.BigInt.shl(x, 8)
+        x = std.bigint.BigInt.add(x, std.bigint.BigInt.from_u64(bytes[i].to_u64()))
+        i += 1
+    }
+    x
+}
+
+/// Write `x` as a fixed-length big-endian byte string.
+pub fn big_to_be(x: std.bigint.BigInt, len: u64) -> Vec<u8> fails { std.DivByZero } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(0u8)
+        i += 1
+    }
+    let v = x.clone()
+    let base = std.bigint.BigInt.from_u64(256)
+    let j = len
+    while j > 0 {
+        j -= 1
+        let pair = std.bigint.BigInt.div_rem(v, base)?
+        out[j] = pair.1.to_u64_wrapping().to_u8()
+        v = pair.0
+    }
+    out
+}
+
+/// Modular exponentiation using square-and-multiply over arbitrary-precision integers.
+pub fn mod_pow(base: std.bigint.BigInt, exp: std.bigint.BigInt, modulus: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let result = std.bigint.BigInt.from_u64(1)
+    let b = std.bigint.BigInt.rem(base, modulus)?
+    let e = exp.clone()
+    let one = std.bigint.BigInt.from_u64(1)
+    while std.bigint.BigInt.is_pos(e) {
+        if !std.bigint.BigInt.is_zero(std.bigint.BigInt.bit_and(e, one)) {
+            result = std.bigint.BigInt.rem(std.bigint.BigInt.mul(result, b), modulus)?
+        }
+        e = std.bigint.BigInt.shr(e, 1)
+        b = std.bigint.BigInt.rem(std.bigint.BigInt.mul(b, b), modulus)?
+    }
+    result
+}
+
+/// Return the Telegram RSA modulus matching `fingerprint`, if known.
+pub fn rsa_modulus(fingerprint: i64) -> Option<[u8; 256]> {
+    if fingerprint == RSA_FINGERPRINT_0 {
+        return .Some(RSA_MODULUS_0)
+    }
+    if fingerprint == RSA_FINGERPRINT_1 {
+        return .Some(RSA_MODULUS_1)
+    }
+    .None
+}
+
+priv fn xor32(a: [u8], b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && i < a.len && i < b.len {
+        out[i] = a[i] ^ b[i]
+        i += 1
+    }
+    out
+}
+
+/// RSA-PAD encrypt TL bytes for a `req_DH_params` request with a specific modulus.
+pub fn rsa_pad_encrypt_with(data: [u8], modulus_bytes: [u8; 256]) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno, std.DivByZero } {
+    if data.len > 144 {
+        return []
+    }
+    let padded: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len {
+        padded.push(data[i])
+        i += 1
+    }
+    let pad = std.sys.Random.bytes(192 - data.len)?
+    let j: u64 = 0
+    while j < pad.len() {
+        padded.push(pad[j])
+        j += 1
+    }
+    let reversed: Vec<u8> = []
+    let k: u64 = 192
+    while k > 0 {
+        k -= 1
+        reversed.push(padded[k])
+    }
+    let zero_iv: [u8; 32] = [0; 32]
+    let modulus = big_from_be(modulus_bytes)
+    let exponent = std.bigint.BigInt.from_u64(RSA_E)
+    let done = false
+    let result: Vec<u8> = []
+    while !done {
+        let temp_key = std.sys.Random.bytes(32)?
+        let hash_in = std.bytes.Bytes.with_capacity(224)
+        hash_in.push_bytes(temp_key.view_of())
+        hash_in.push_bytes(padded.view_of())
+        let check_hash = std.crypto.sha256(hash_in.view_of())
+
+        let dwh = std.bytes.Bytes.with_capacity(224)
+        dwh.push_bytes(reversed.view_of())
+        dwh.push_bytes(check_hash)
+        let aes_encrypted = tdrive.tg_protocol.aes.ige_encrypt(temp_key.view_of(), zero_iv, dwh.view_of())
+        let enc_hash = std.crypto.sha256(aes_encrypted.view_of())
+        let temp_key_xor = xor32(temp_key.view_of(), enc_hash)
+
+        let key_block = std.bytes.Bytes.with_capacity(256)
+        key_block.push_bytes(temp_key_xor)
+        key_block.push_bytes(aes_encrypted.view_of())
+        let big = big_from_be(key_block.view_of())
+        if big.bit_len() >= modulus.bit_len() {
+            continue
+        }
+        let enc = mod_pow(big, exponent, modulus)?
+        let out = big_to_be(enc, 256)?
+        let n: u64 = 0
+        while n < out.len() {
+            result.push(out[n])
+            n += 1
+        }
+        done = true
+    }
+    result
+}
+
+
+/// Deterministic entropy stream derived from `seed` in SHA-256 counter mode.
+/// Used only where `std.sys.Random` is unavailable (C exports).
+pub fn entropy_bytes(seed: [u8], label: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let counter: u64 = 0
+    while out.len() < len {
+        let buf = std.bytes.Bytes.with_capacity(seed.len + 16)
+        buf.push_bytes(seed)
+        buf.push_u64_le(label)
+        buf.push_u64_le(counter)
+        let block = std.crypto.sha256(buf.view_of())
+        let i: u64 = 0
+        while i < 32u64 && out.len() < len {
+            out.push(block[i])
+            i += 1
+        }
+        counter += 1
+    }
+    out
+}
+
+/// RSA-PAD encrypt with caller-supplied entropy instead of `std.sys.Random`.
+pub fn rsa_pad_encrypt_with_entropy(data: [u8], modulus_bytes: [u8; 256], seed: [u8]) -> Vec<u8> fails { std.DivByZero } {
+    if data.len > 144 {
+        return []
+    }
+    let padded: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len {
+        padded.push(data[i])
+        i += 1
+    }
+    let pad = entropy_bytes(seed, 1u64, 192u64 - data.len)
+    let j: u64 = 0
+    while j < pad.len() {
+        padded.push(pad[j])
+        j += 1
+    }
+    let reversed: Vec<u8> = []
+    let k: u64 = 192
+    while k > 0 {
+        k -= 1
+        reversed.push(padded[k])
+    }
+    let zero_iv: [u8; 32] = [0; 32]
+    let modulus = big_from_be(modulus_bytes)
+    let exponent = std.bigint.BigInt.from_u64(RSA_E)
+    let done = false
+    let result: Vec<u8> = []
+    let attempt: u64 = 0
+    while !done {
+        let temp_key = entropy_bytes(seed, 100u64 + attempt, 32u64)
+        let hash_in = std.bytes.Bytes.with_capacity(224)
+        hash_in.push_bytes(temp_key.view_of())
+        hash_in.push_bytes(padded.view_of())
+        let check_hash = std.crypto.sha256(hash_in.view_of())
+
+        let dwh = std.bytes.Bytes.with_capacity(224)
+        dwh.push_bytes(reversed.view_of())
+        dwh.push_bytes(check_hash)
+        let aes_encrypted = tdrive.tg_protocol.aes.ige_encrypt(temp_key.view_of(), zero_iv, dwh.view_of())
+        let enc_hash = std.crypto.sha256(aes_encrypted.view_of())
+        let temp_key_xor = xor32(temp_key.view_of(), enc_hash)
+
+        let key_block = std.bytes.Bytes.with_capacity(256)
+        key_block.push_bytes(temp_key_xor)
+        key_block.push_bytes(aes_encrypted.view_of())
+        let big = big_from_be(key_block.view_of())
+        if big.bit_len() >= modulus.bit_len() {
+            attempt += 1
+            continue
+        }
+        let enc = mod_pow(big, exponent, modulus)?
+        let out = big_to_be(enc, 256)?
+        let n: u64 = 0
+        while n < out.len() {
+            result.push(out[n])
+            n += 1
+        }
+        done = true
+    }
+    result
+}
+
+/// Encrypt an exchange answer with caller-supplied entropy instead of
+/// `std.sys.Random`.
+pub fn encrypt_exchange_answer_with_entropy(answer: [u8], key: [u8], iv: [u8; 32], seed: [u8]) -> Vec<u8> {
+    let raw_len = 20 + answer.len
+    let total = ((raw_len + 15) / 16) * 16
+    let pad = entropy_bytes(seed, 2u64, total - raw_len)
+    let dwh = data_with_hash_with(answer, pad.view_of())
+    tdrive.tg_protocol.aes.ige_encrypt(key, iv, dwh.view_of())
+}
+
+/// RSA-PAD encrypt using the primary production Telegram key.
+pub fn rsa_pad_encrypt(data: [u8]) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno, std.DivByZero } {
+    rsa_pad_encrypt_with(data, RSA_MODULUS_0)?
+}
+
+/// Prepend SHA-1(data) and caller-supplied padding so the result is 16-byte aligned.
+pub fn data_with_hash_with(data: [u8], pad_bytes: [u8]) -> Vec<u8> {
+    let raw_len = 20 + data.len
+    let total = ((raw_len + 15) / 16) * 16
+    let out = std.bytes.Bytes.with_capacity(total)
+    let h = std.crypto.sha1(data)
+    out.push_bytes(h)
+    out.push_bytes(data)
+    let pad = total - raw_len
+    let i: u64 = 0
+    while i < pad && i < pad_bytes.len {
+        out.push_byte(pad_bytes[i])
+        i += 1
+    }
+    while i < pad {
+        out.push_byte(0u8)
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Prepend SHA-1(data) and 0..15 random bytes so the result is 16-byte aligned.
+pub fn data_with_hash(data: [u8]) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    let raw_len = 20 + data.len
+    let total = ((raw_len + 15) / 16) * 16
+    let pad = total - raw_len
+    let rnd = std.sys.Random.bytes(pad)?
+    data_with_hash_with(data, rnd.view_of())
+}
+
+/// Recover `data` from `SHA1(data) + data + padding`.
+pub fn guess_data_with_hash(dwh: [u8]) -> Option<Vec<u8>> {
+    if dwh.len <= 20 {
+        return .None
+    }
+    let skip: u64 = 0
+    while skip < 16 {
+        if dwh.len - skip < 20 {
+            return .None
+        }
+        let end = dwh.len - skip
+        let candidate = dwh[20..end]
+        let h = std.crypto.sha1(candidate)
+        let same = true
+        let i: u64 = 0
+        while i < 20 {
+            if h[i] != dwh[i] {
+                same = false
+            }
+            i += 1
+        }
+        if same {
+            let out: Vec<u8> = []
+            let j: u64 = 0
+            while j < candidate.len {
+                out.push(candidate[j])
+                j += 1
+            }
+            return .Some(out)
+        }
+        skip += 1
+    }
+    .None
+}
+
+/// Derive tmp_aes_key and tmp_aes_iv from new_nonce and server_nonce.
+pub fn exchange_keys(new_nonce: [u8; 32], server_nonce: [u8; 16]) -> (Vec<u8>, Vec<u8>) {
+    let buf = std.bytes.Bytes.with_capacity(48)
+    buf.push_bytes(new_nonce)
+    buf.push_bytes(server_nonce)
+    let h1 = std.crypto.sha1(buf.view_of())
+
+    let buf2 = std.bytes.Bytes.with_capacity(48)
+    buf2.push_bytes(server_nonce)
+    buf2.push_bytes(new_nonce)
+    let h2 = std.crypto.sha1(buf2.view_of())
+
+    let key = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < 20 {
+        key.push(h1[i])
+        i += 1
+    }
+    i = 0
+    while i < 12 {
+        key.push(h2[i])
+        i += 1
+    }
+
+    let iv = Vec.with_capacity(32)
+    i = 12
+    while i < 20 {
+        iv.push(h2[i])
+        i += 1
+    }
+    let buf3 = std.bytes.Bytes.with_capacity(64)
+    buf3.push_bytes(new_nonce)
+    buf3.push_bytes(new_nonce)
+    let h3 = std.crypto.sha1(buf3.view_of())
+    i = 0
+    while i < 20 {
+        iv.push(h3[i])
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        iv.push(new_nonce[i])
+        i += 1
+    }
+    (key, iv)
+}
+
+/// Compute nonce_hash1 = SHA1(new_nonce + 1 + SHA1(auth_key)[0:8])[4:20].
+pub fn nonce_hash1(new_nonce: [u8; 32], auth_key: [u8; 256]) -> [u8; 16] {
+    let key_hash = std.crypto.sha1(auth_key)
+    let buf = std.bytes.Bytes.with_capacity(32 + 1 + 8)
+    buf.push_bytes(new_nonce)
+    buf.push_byte(1u8)
+    buf.push_bytes(key_hash[0..8])
+    let h = std.crypto.sha1(buf.view_of())
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 {
+        out[i] = h[4 + i]
+        i += 1
+    }
+    out
+}
+
+/// Derive the server salt from new_nonce and server_nonce.
+pub fn server_salt(new_nonce: [u8; 32], server_nonce: [u8; 16]) -> i64 {
+    let b: [u8; 8] = [0; 8]
+    let i: u64 = 0
+    while i < 8 {
+        b[i] = new_nonce[i] ^ server_nonce[i]
+        i += 1
+    }
+    let out: u64 = (b[0].to_u64())
+        | (b[1].to_u64() << 8)
+        | (b[2].to_u64() << 16)
+        | (b[3].to_u64() << 24)
+        | (b[4].to_u64() << 32)
+        | (b[5].to_u64() << 40)
+        | (b[6].to_u64() << 48)
+        | (b[7].to_u64() << 56)
+    out.to_i64()
+}
+
+/// Encrypt an exchange answer with AES-IGE using the temporary exchange keys.
+pub fn encrypt_exchange_answer(answer: [u8], key: [u8], iv: [u8; 32]) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    let dwh = data_with_hash(answer)?
+    tdrive.tg_protocol.aes.ige_encrypt(key, iv, dwh.view_of())
+}
+
+/// Decrypt an exchange answer and strip the SHA-1 prefix and padding.
+pub fn decrypt_exchange_answer(data: [u8], key: [u8], iv: [u8; 32]) -> Option<Vec<u8>> {
+    let dwh = tdrive.tg_protocol.aes.ige_decrypt(key, iv, data)
+    guess_data_with_hash(dwh.view_of())
+}
+
+test "exchange temp keys match the published sample" {
+    let new_nonce: [u8; 32] = [0x31, 0x1C, 0x85, 0xDB, 0x23, 0x4A, 0xA2, 0x64, 0x0A, 0xFC, 0x4A, 0x76, 0xA7, 0x35, 0xCF, 0x5B, 0x1F, 0x0F, 0xD6, 0x8B, 0xD1, 0x7F, 0xA1, 0x81, 0xE1, 0x22, 0x9A, 0xD8, 0x67, 0xCC, 0x02, 0x4D]
+    let server_nonce: [u8; 16] = [0xA5, 0xCF, 0x4D, 0x33, 0xF4, 0xA1, 0x1E, 0xA8, 0x77, 0xBA, 0x4A, 0xA5, 0x73, 0x90, 0x73, 0x30]
+    let (key, iv) = exchange_keys(new_nonce, server_nonce)
+    let want_key: [u8; 32] = [0xF0, 0x11, 0x28, 0x08, 0x87, 0xC7, 0xBB, 0x01, 0xDF, 0x0F, 0xC4, 0xE1, 0x78, 0x30, 0xE0, 0xB9, 0x1F, 0xBB, 0x8B, 0xE4, 0xB2, 0x26, 0x7C, 0xB9, 0x85, 0xAE, 0x25, 0xF3, 0x3B, 0x52, 0x72, 0x53]
+    let want_iv: [u8; 32] = [0x32, 0x12, 0xD5, 0x79, 0xEE, 0x35, 0x45, 0x2E, 0xD2, 0x3E, 0x0D, 0x0C, 0x92, 0x84, 0x1A, 0xA7, 0xD3, 0x1B, 0x2E, 0x9B, 0xDE, 0xF2, 0x15, 0x1E, 0x80, 0xD1, 0x58, 0x60, 0x31, 0x1C, 0x85, 0xDB]
+    assert key.len() == 32u64 && iv.len() == 32u64
+    let i: u64 = 0
+    while i < 32 {
+        assert key[i] == want_key[i]
+        assert iv[i] == want_iv[i]
+        i += 1
+    }
+}
+
+test "data_with_hash round-trips" {
+    let data: [u8; 5] = [1, 2, 3, 4, 5]
+    let dwh = data_with_hash_with(data, b"")
+    assert dwh.len() % 16 == 0
+    let got = guess_data_with_hash(dwh.view_of())
+    match got {
+        .Some(v) => {
+            assert v.len() == 5u64
+            assert v[0] == 1 && v[4] == 5
+        },
+        .None => assert false,
+    }
+}

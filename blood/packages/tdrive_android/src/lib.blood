@@ -1,0 +1,487 @@
+//! C ABI for the TDrive Android NativeActivity host (`ui.android`).
+//!
+//! One opaque handle owns a `std.hot`-hosted shared session. The app state is
+//! kept in its own shared mutex so the draw callback can borrow it while the
+//! Android surface is being stepped.
+
+namespace tdrive_android
+
+priv struct Session {
+    state: u64 = 0u64
+    surface: ui.android.Surface<tdrive_ui.state.Msg>
+    inset_left: f32 = 0.0
+    inset_top: f32 = 0.0
+    inset_right: f32 = 0.0
+    inset_bottom: f32 = 0.0
+    commands: u64 = 0u64
+    files_dir: str = ""
+}
+
+priv const STATE_KEY: std.hot.BoxKey<std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>> =
+    std.hot.box_key<std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>>()
+
+priv const SESSION_KEY: std.hot.BoxKey<std.sync.Shared<std.sync.Mutex<Session>>> =
+    std.hot.box_key<std.sync.Shared<std.sync.Mutex<Session>>>()
+
+@derive(Copy, Eq)
+priv struct AppHandle {
+    state: u64 = 0u64
+    commands: u64 = 0u64
+    inset_left: f32 = 0.0
+    inset_top: f32 = 0.0
+    inset_right: f32 = 0.0
+    inset_bottom: f32 = 0.0
+}
+
+priv const COMMANDS_KEY: std.hot.BoxKey<std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>> =
+    std.hot.box_key<std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>>()
+
+pub fn commands_share(handle: u64) -> Option<std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>> {
+    if handle == 0u64 {
+        return .None
+    }
+    match std.hot.try_with_box<
+        std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>,
+        std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>,
+    >(handle, |s: std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>| -> std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>> {
+        s.share()
+    }) {
+        .Some(s) => return .Some(move s),
+        .None => match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>>(handle, COMMANDS_KEY) {
+            .Claimed { value: pair } => {
+                let (lease, s) = move pair
+                let copy: std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>> = s.share()
+                std.hot.box_restore(move lease, move s)
+                return .Some(move copy)
+            },
+            .Invalid => return .None,
+            .Busy => return .None,
+        },
+    }
+}
+
+pub fn enqueue_command(handle: u64, move cmd: AuthCommand) {
+    match commands_share(handle) {
+        .Some(shared) => {
+            let _ = std.sync.Shared.with_mutex<Vec<AuthCommand>, ()>(shared, |mut queue: Vec<AuthCommand>| -> () {
+                queue.push(cmd)
+            })
+            std.sync.Shared.release_mutex<Vec<AuthCommand>>(move shared)
+        }
+        .None => (),
+    }
+}
+
+/// Pop one queued auth command for the session identified by `session_handle`.
+pub fn take_session_command(session_handle: u64) -> Option<AuthCommand> {
+    let commands: u64 = match session_share(session_handle) {
+        .Some(shared) => {
+            let c: u64 = std.sync.Shared.with_mutex<Session, u64>(shared, |mut s: Session| -> u64 {
+                let found = s.commands
+                found
+            })
+            std.sync.Shared.release_mutex<Session>(move shared)
+            c
+        }
+        .None => 0u64,
+    }
+    take_command(commands)
+}
+
+pub fn take_command(handle: u64) -> Option<AuthCommand> {
+    match commands_share(handle) {
+        .Some(shared) => {
+            let found: Option<AuthCommand> = std.sync.Shared.with_mutex<Vec<AuthCommand>, Option<AuthCommand>>(shared, |mut queue: Vec<AuthCommand>| -> Option<AuthCommand> {
+                if queue.len() == 0 {
+                    return .None
+                }
+                let cmd = queue[0].clone()
+                let rest: Vec<AuthCommand> = []
+                let i: u64 = 1
+                while i < queue.len() {
+                    rest.push(queue[i].clone())
+                    i += 1
+                }
+                queue = rest
+                .Some(cmd)
+            })
+            std.sync.Shared.release_mutex<Vec<AuthCommand>>(move shared)
+            found
+        }
+        .None => .None,
+    }
+}
+
+pub fn state_share(handle: u64) -> Option<std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>> {
+    if handle == 0u64 {
+        return .None
+    }
+    match std.hot.try_with_box<
+        std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>,
+        std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>,
+    >(handle, |s: std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>| -> std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>> {
+        s.share()
+    }) {
+        .Some(s) => return .Some(move s),
+        .None => match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>>(handle, STATE_KEY) {
+            .Claimed { value: pair } => {
+                let (lease, s) = move pair
+                let copy: std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>> = s.share()
+                std.hot.box_restore(move lease, move s)
+                return .Some(move copy)
+            },
+            .Invalid => return .None,
+            .Busy => return .None,
+        },
+    }
+}
+
+pub fn state_release(move shared: std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>) {
+    std.sync.Shared.release_mutex<tdrive_ui.state.State>(move shared)
+}
+
+/// Resolve the app-state box handle from the session handle.
+pub fn state_handle_of(session_handle: u64) -> u64 {
+    match session_share(session_handle) {
+        .Some(shared) => {
+            let h: u64 = std.sync.Shared.with_mutex<Session, u64>(shared, |mut s: Session| -> u64 {
+                let found = s.state
+                found
+            })
+            std.sync.Shared.release_mutex<Session>(move shared)
+            h
+        }
+        .None => 0u64,
+    }
+}
+
+/// Share the app state for the session identified by `session_handle`.
+pub fn state_share_of(session_handle: u64) -> Option<std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>> {
+    state_share(state_handle_of(session_handle))
+}
+
+priv fn app_draw(s: AppHandle, mut v: ui.View<tdrive_ui.state.Msg>) {
+    match state_share(s.state) {
+        .Some(shared) => {
+            let _ = std.sync.Shared.with_mutex<tdrive_ui.state.State, ()>(shared, |mut st: tdrive_ui.state.State| -> () {
+                st.safe_left = s.inset_left
+                st.safe_top = s.inset_top
+                st.safe_right = s.inset_right
+                st.safe_bottom = s.inset_bottom
+                tdrive_ui.view.draw(st.clone(), mut v)
+            })
+            state_release(move shared)
+        },
+        .None => (),
+    }
+}
+
+pub fn drain_host_mail(handle: u64) -> u64 needs { HostMail } {
+    let applied: u64 = 0u64
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(192u64, 0u8)
+        let running = true
+        while running {
+            let n = HostMail.pop(mut buf)
+            if n == 0u64 {
+                running = false
+            } else {
+                let kind = buf[0].to_u32()
+                let text = std.text.from_utf8_slice(buf[1..n]) catch {
+                    std.Malformed { .. } => ""
+                }
+                apply_mail(handle, kind, text)
+                applied += 1u64
+            }
+        }
+    }
+    applied
+}
+
+fn apply_mail(session_handle: u64, kind: u32, text: str) {
+    let state_handle: u64 = state_handle_of(session_handle)
+    match state_share(state_handle) {
+        .Some(shared) => {
+            let _ = std.sync.Shared.with_mutex<tdrive_ui.state.State, ()>(shared, |mut st: tdrive_ui.state.State| -> () {
+                match kind {
+                    1u32 => {
+                        st.auth = .WaitingCode
+                        st.auth_error = ""
+                    }
+                    2u32 => {
+                        st.auth = .WaitingPassword
+                        st.auth_error = ""
+                        if !text.is_empty() {
+                            st.push_toast(.Info, "Two-step password hint: $text")
+                        }
+                    }
+                    3u32 => {
+                        st.auth = .SignedIn
+                        st.auth_error = ""
+                        st.push_toast(.Ok, "Signed in")
+                    }
+                    4u32 => {
+                        st.auth = .Failed
+                        st.auth_error = text.clone()
+                        st.push_toast(.Danger, text.clone())
+                    }
+                    _ => ()
+                }
+            })
+            state_release(move shared)
+        }
+        .None => ()
+    }
+}
+
+priv fn app_on(mut s: AppHandle, move msg: tdrive_ui.state.Msg, move cmds: ui.Cmds<tdrive_ui.state.Msg>) -> ui.Cmds<tdrive_ui.state.Msg> {
+    match state_share(s.state) {
+        .Some(shared) => {
+            let _ = std.sync.Shared.with_mutex<tdrive_ui.state.State, ()>(shared, |mut st: tdrive_ui.state.State| -> () {
+                let fx = tdrive_ui.state.update(mut st, move msg)
+                if fx.auth_start {
+                    enqueue_command(s.commands, AuthCommand.SendCode(st.auth_phone.clone()))
+                }
+                if fx.auth_code_submit {
+                    enqueue_command(s.commands, AuthCommand.SubmitCode(st.auth_code.clone()))
+                }
+                if fx.auth_password_submit {
+                    enqueue_command(s.commands, AuthCommand.SubmitPassword(st.auth_password.clone()))
+                }
+            })
+            state_release(move shared)
+        },
+        .None => {
+            let _ = move msg
+        },
+    }
+    cmds
+}
+
+priv fn session_share(handle: u64) -> Option<std.sync.Shared<std.sync.Mutex<Session>>> {
+    if handle == 0u64 {
+        return .None
+    }
+    match std.hot.try_with_box<
+        std.sync.Shared<std.sync.Mutex<Session>>,
+        std.sync.Shared<std.sync.Mutex<Session>>,
+    >(handle, |s: std.sync.Shared<std.sync.Mutex<Session>>| -> std.sync.Shared<std.sync.Mutex<Session>> {
+        s.share()
+    }) {
+        .Some(s) => return .Some(move s),
+        .None => match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<Session>>>(handle, SESSION_KEY) {
+            .Claimed { value: pair } => {
+                let (lease, s) = move pair
+                let copy: std.sync.Shared<std.sync.Mutex<Session>> = s.share()
+                std.hot.box_restore(move lease, move s)
+                return .Some(move copy)
+            },
+            .Invalid => return .None,
+            .Busy => return .None,
+        },
+    }
+}
+
+priv fn retire_state(handle: u64) {
+    if handle == 0u64 {
+        return
+    }
+    match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>>(handle, STATE_KEY) {
+        .Claimed { value: pair } => {
+            let (lease, s) = move pair
+            std.hot.box_retire(move lease)
+            state_release(move s)
+        },
+        .Invalid => (),
+        .Busy => (),
+    }
+}
+
+pub fn retire_commands(handle: u64) {
+    if handle == 0u64 {
+        return
+    }
+    match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>>(handle, COMMANDS_KEY) {
+        .Claimed { value: pair } => {
+            let (lease, s) = move pair
+            std.hot.box_retire(move lease)
+            std.sync.Shared.release_mutex<Vec<AuthCommand>>(move s)
+        },
+        .Invalid => (),
+        .Busy => (),
+    }
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let _ = snapshot
+    let state = std.sync.Shared.new_mutex<tdrive_ui.state.State>(tdrive_ui.state.State {})
+    let state_handle: u64 = match std.hot.try_box_new_shared_with_key<std.sync.Shared<std.sync.Mutex<tdrive_ui.state.State>>>(move state, STATE_KEY) {
+        .Ok(h) => h,
+        .Err(unboxed) => {
+            state_release(move unboxed)
+            return 0u64
+        },
+    }
+    let commands_shared = std.sync.Shared.new_mutex<Vec<AuthCommand>>(Vec.new<AuthCommand>())
+    let commands_handle: u64 = match std.hot.try_box_new_shared_with_key<std.sync.Shared<std.sync.Mutex<Vec<AuthCommand>>>>(move commands_shared, COMMANDS_KEY) {
+        .Ok(h) => h,
+        .Err(unboxed) => {
+            std.sync.Shared.release_mutex<Vec<AuthCommand>>(move unboxed)
+            retire_state(state_handle)
+            return 0u64
+        },
+    }
+    let surface = ui.android.Surface.new<tdrive_ui.state.Msg>(4096u64, ui.tokens.Theme.Dark)
+    let session = std.sync.Shared.new_mutex<Session>(Session { state: state_handle, surface: move surface, commands: commands_handle })
+    match std.hot.try_box_new_shared_with_key<std.sync.Shared<std.sync.Mutex<Session>>>(move session, SESSION_KEY) {
+        .Ok(h) => {
+            return h
+        },
+        .Err(unboxed) => {
+            std.sync.Shared.release_mutex<Session>(move unboxed)
+            retire_commands(commands_handle)
+            retire_state(state_handle)
+            return 0u64
+        },
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let outcome: (u64, u64) = match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<Session>>>(handle, SESSION_KEY) {
+        .Claimed { value: pair } => {
+            let (lease, shared) = move pair
+            std.hot.box_retire(move lease)
+            let found = std.sync.Shared.with_mutex<Session, (u64, u64)>(shared, |mut s: Session| -> (u64, u64) {
+                let sh = s.state
+                let cmds = s.commands
+                s.state = 0u64
+                s.commands = 0u64
+                (sh, cmds)
+            })
+            std.sync.Shared.release_mutex<Session>(move shared)
+            found
+        },
+        .Invalid => return false,
+        .Busy => return false,
+    }
+    if outcome.0 != 0u64 {
+        retire_state(outcome.0)
+    }
+    if outcome.1 != 0u64 {
+        retire_commands(outcome.1)
+    }
+    true
+}
+
+@export("blood_android_event")
+pub fn android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    _reduce_motion: bool,
+    text: [u8],
+) -> u32 needs { HostMail, ui.WindowHost } {
+    let _ = text
+    let shared: std.sync.Shared<std.sync.Mutex<Session>> = match session_share(handle) {
+        .Some(s) => move s,
+        .None => return 0u32,
+    }
+    let ev = ui.engine.HostEvent {
+        kind: kind,
+        mods: mods,
+        a: a,
+        b: b,
+        t_ns: now_ns,
+    }
+    let applied = drain_host_mail(handle)
+    let req = std.sync.Shared.with_mutex<Session, u32>(shared, |mut s: Session| -> u32 {
+            if applied > 0u64 {
+                ui.Scene.invalidate(mut s.surface.inner.window)
+            }
+            let app = AppHandle {
+                state: s.state
+                commands: s.commands
+                inset_left: s.inset_left
+                inset_top: s.inset_top
+                inset_right: s.inset_right
+                inset_bottom: s.inset_bottom
+            }
+            ui.android.route_with(mut s.surface.inner.window, mut app, ev, app_draw, app_on)
+            ui.android.Surface.frame_with(mut s.surface, app, handle, app_draw)
+            let budget: u32 = match state_share(s.state) {
+                .Some(state_shared) => {
+                    let editable: u32 = std.sync.Shared.with_mutex<tdrive_ui.state.State, u32>(state_shared, |mut st: tdrive_ui.state.State| -> u32 {
+                        match tdrive_ui.state.screen(st) {
+                            .Startup | .SignIn | .VaultUnlock => 512u32
+                            _ => 0u32
+                        }
+                    })
+                    state_release(move state_shared)
+                    editable
+                }
+                .None => 0u32,
+            }
+            s.surface.requests(budget, false)
+        })
+    std.sync.Shared.release_mutex<Session>(move shared)
+    req
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    let _ = out
+    0u64
+}
+
+@export("blood_android_set_insets")
+pub fn android_set_insets(handle: u64, left: f32, top: f32, right: f32, bottom: f32) {
+    let shared: std.sync.Shared<std.sync.Mutex<Session>> = match session_share(handle) {
+        .Some(s) => move s,
+        .None => return,
+    }
+    let clean_left = ui.nonneg_f32(left)
+    let clean_top = ui.nonneg_f32(top)
+    let clean_right = ui.nonneg_f32(right)
+    let clean_bottom = ui.nonneg_f32(bottom)
+    let _ = std.sync.Shared.with_mutex<Session, ()>(shared, |mut s: Session| -> () {
+        s.inset_left = clean_left
+        s.inset_top = clean_top
+        s.inset_right = clean_right
+        s.inset_bottom = clean_bottom
+    })
+    std.sync.Shared.release_mutex<Session>(move shared)
+}
+
+@export("blood_android_set_files_dir")
+pub fn android_set_files_dir(handle: u64, path: [u8]) {
+    let shared: std.sync.Shared<std.sync.Mutex<Session>> = match session_share(handle) {
+        .Some(s) => move s,
+        .None => return,
+    }
+    let text = std.text.from_utf8_slice(path) catch {
+        std.Malformed { .. } => ""
+    }
+    let _ = std.sync.Shared.with_mutex<Session, ()>(shared, |mut s: Session| -> () {
+        s.files_dir = text.clone()
+    })
+    std.sync.Shared.release_mutex<Session>(move shared)
+}
+
+pub fn session_alive(handle: u64) -> bool {
+    match session_share(handle) {
+        .Some(shared) => {
+            std.sync.Shared.release_mutex<Session>(move shared)
+            true
+        }
+        .None => false,
+    }
+}

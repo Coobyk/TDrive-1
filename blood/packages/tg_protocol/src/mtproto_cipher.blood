@@ -1,0 +1,194 @@
+//! MTProto 2.0 encrypted envelope construction, KDF and verification.
+
+namespace tdrive.tg_protocol.mtproto_cipher
+
+/// Compute msg_key = SHA256(auth_key[88+x:120+x] + plaintext)[8:24].
+pub fn message_key(auth_key: [u8; 256], plaintext: [u8], side: u32) -> [u8; 16] {
+    let x: u64 = if side == 0u32 { 0 } else { 8 }
+    let buf = std.bytes.Bytes.with_capacity(32 + plaintext.len)
+    let i: u64 = 0
+    while i < 32 {
+        buf.push_byte(auth_key[88 + x + i])
+        i += 1
+    }
+    buf.push_bytes(plaintext)
+    let digest = std.crypto.sha256(buf.view_of())
+    let out: [u8; 16] = [0; 16]
+    i = 0
+    while i < 16 {
+        out[i] = digest[8 + i]
+        i += 1
+    }
+    out
+}
+
+/// Derive the 32-byte AES key and IV for an encrypted MTProto message.
+pub fn derive_keys(auth_key: [u8; 256], msg_key: [u8; 16], side: u32) -> ([u8; 32], [u8; 32]) {
+    let x: u64 = if side == 0u32 { 0 } else { 8 }
+
+    let a_in = std.bytes.Bytes.with_capacity(52)
+    a_in.push_bytes(msg_key)
+    let i: u64 = 0
+    while i < 36 {
+        a_in.push_byte(auth_key[x + i])
+        i += 1
+    }
+    let a = std.crypto.sha256(a_in.view_of())
+
+    let b_in = std.bytes.Bytes.with_capacity(52)
+    i = 0
+    while i < 36 {
+        b_in.push_byte(auth_key[40 + x + i])
+        i += 1
+    }
+    b_in.push_bytes(msg_key)
+    let b = std.crypto.sha256(b_in.view_of())
+
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 32] = [0; 32]
+    i = 0
+    while i < 8 {
+        key[i] = a[i]
+        key[24 + i] = a[24 + i]
+        iv[i] = b[i]
+        iv[24 + i] = b[24 + i]
+        i += 1
+    }
+    i = 0
+    while i < 16 {
+        key[8 + i] = b[8 + i]
+        iv[8 + i] = a[8 + i]
+        i += 1
+    }
+    (key, iv)
+}
+
+/// Encode and encrypt one MTProto 2.0 message using caller-supplied padding.
+pub fn encrypt_message_with_padding(
+    auth_key: [u8; 256],
+    auth_key_id: u64,
+    salt: i64,
+    session_id: i64,
+    msg_id: i64,
+    seq_no: i32,
+    body: [u8],
+    padding: [u8],
+) -> Vec<u8> {
+    let raw_len = 32 + body.len
+    let pad_count = 16 + (16 - (raw_len % 16))
+    let plain = std.bytes.Bytes.with_capacity(raw_len + pad_count)
+    plain.push_u64_le(salt.to_u64())
+    plain.push_u64_le(session_id.to_u64())
+    plain.push_u64_le(msg_id.to_u64())
+    plain.push_u32_le(seq_no.to_u32())
+    plain.push_u32_le(body.len.to_u32())
+    plain.push_bytes(body)
+    let i: u64 = 0
+    while i < pad_count {
+        plain.push_byte(padding[i % padding.len])
+        i += 1
+    }
+
+    let msg_key = message_key(auth_key, plain.view_of(), 0u32)
+    let (key, iv) = derive_keys(auth_key, msg_key, 0u32)
+    let encrypted = tdrive.tg_protocol.aes.ige_encrypt(key, iv, plain.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(24 + encrypted.len())
+    out.push_u64_le(auth_key_id)
+    out.push_bytes(msg_key)
+    out.push_bytes(encrypted.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode and encrypt one MTProto 2.0 message for the client side.
+pub fn encrypt_message(
+    auth_key: [u8; 256],
+    auth_key_id: u64,
+    salt: i64,
+    session_id: i64,
+    msg_id: i64,
+    seq_no: i32,
+    body: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    let raw_len = 32 + body.len
+    let pad_count = 16 + (16 - (raw_len % 16))
+    let pad = std.sys.Random.bytes(pad_count)?
+    encrypt_message_with_padding(auth_key, auth_key_id, salt, session_id, msg_id, seq_no, body, pad.view_of())
+}
+
+/// A decrypted MTProto 2.0 message.
+pub struct DecryptedMessage {
+    pub salt: i64
+    pub session_id: i64
+    pub msg_id: i64
+    pub seq_no: i32
+    pub body: Vec<u8>
+}
+
+/// Decrypt and verify a server-to-client MTProto 2.0 message.
+pub fn decrypt_message(auth_key: [u8; 256], raw: [u8]) -> Option<DecryptedMessage> {
+    decrypt_message_with_side(auth_key, raw, 1u32)
+}
+
+/// Decrypt and verify a message produced by `encrypt_side` (0 client, 1 server).
+pub fn decrypt_message_with_side(auth_key: [u8; 256], raw: [u8], encrypt_side: u32) -> Option<DecryptedMessage> {
+    if raw.len < 24 + 16 {
+        return .None
+    }
+    let msg_key = slice_key(raw)
+    let ciphertext = raw[24..raw.len]
+    let (key, iv) = derive_keys(auth_key, msg_key, encrypt_side)
+    let plain = tdrive.tg_protocol.aes.ige_decrypt(key, iv, ciphertext)
+    if plain.len() < 24 {
+        return .None
+    }
+    let expect = message_key(auth_key, plain.view_of(), encrypt_side)
+    let i: u64 = 0
+    while i < 16 {
+        if expect[i] != msg_key[i] {
+            return .None
+        }
+        i += 1
+    }
+    let salt = std.bytes.load_u64_le(plain.view_of(), 0).to_i64()
+    let session_id = std.bytes.load_u64_le(plain.view_of(), 8).to_i64()
+    let msg_id = std.bytes.load_u64_le(plain.view_of(), 16).to_i64()
+    let seq_no = std.bytes.load_u32_le(plain.view_of(), 24).to_i32()
+    let body_len = std.bytes.load_u32_le(plain.view_of(), 28).to_u64()
+    if 32 + body_len > plain.len() {
+        return .None
+    }
+    let body: Vec<u8> = []
+    let j: u64 = 0
+    while j < body_len {
+        body.push(plain[32 + j])
+        j += 1
+    }
+    .Some(DecryptedMessage { salt: salt, session_id: session_id, msg_id: msg_id, seq_no: seq_no, body: body })
+}
+
+priv fn slice_key(raw: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 {
+        out[i] = raw[8 + i]
+        i += 1
+    }
+    out
+}
+
+test "encrypted message round-trips between client and server sides" {
+    let key: [u8; 256] = [0; 256]
+    let body: [u8; 5] = [1, 2, 3, 4, 5]
+    let pad: [u8; 27] = [0; 27]
+    let raw = encrypt_message_with_padding(key, 1234u64, 7i64, 99i64, 1_700_000_000_000_000_000i64, 1i32, body, pad)
+    let dec = decrypt_message_with_side(key, raw.view_of(), 0u32)
+    match dec {
+        .Some(m) => {
+            assert m.salt == 7i64 && m.session_id == 99i64
+            assert m.body.len() == 5u64
+            assert m.body[0] == 1 && m.body[4] == 5
+        },
+        .None => assert false,
+    }
+}

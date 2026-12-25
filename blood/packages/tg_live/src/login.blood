@@ -1,0 +1,126 @@
+//! Account login helpers over a live MTProto connection.
+
+namespace tdrive.tg_live
+
+pub struct SentCodeInfo {
+    pub phone_code_hash: str
+    pub already_authorized: bool
+}
+
+/// Parse `auth.sentCode#5e002502` or `auth.sentCodeSuccess#2390fe44`.
+pub fn parse_sent_code(body: [u8]) -> Option<SentCodeInfo> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        if id == 0x2390fe44u32 {
+            return .Some(SentCodeInfo { phone_code_hash: "", already_authorized: true })
+        }
+        if id != 0x5e002502u32 {
+            fail tdrive.core.Error.Protocol("expected auth.sentCode")
+        }
+        let _flags = r.read_u32()?
+        let type_id = r.read_u32()?
+        if type_id == 0x3dbb5986u32 || type_id == 0xc000bba2u32 || type_id == 0x5353e5a7u32 {
+            let _ = r.read_i32()?
+        } else if type_id == 0xab03c6d9u32 {
+            let _ = r.read_string()?
+        } else if type_id == 0x82006484u32 {
+            let _ = r.read_string()?
+            let _ = r.read_i32()?
+        } else if type_id == 0xf450f59bu32 {
+            let _ = r.read_u32()?
+            let _ = r.read_string()?
+            let _ = r.read_i32()?
+            let _ = r.read_i32()?
+            let _ = r.read_i32()?
+        } else {
+            fail tdrive.core.Error.Protocol("unsupported sentCode type")
+        }
+        let code_hash = r.read_string()?
+        .Some(SentCodeInfo { phone_code_hash: code_hash, already_authorized: false })
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Encode an `auth.signIn` request for `phone`.
+pub fn build_sign_in(phone: str, phone_code_hash: str, code: str) -> Vec<u8> fails { tdrive.core.Error } {
+    tdrive.tg_protocol.encode_sign_in(tdrive.tg_protocol.SignInRequest {
+        phone_number: phone.clone()
+        phone_code_hash: phone_code_hash.clone()
+        phone_code: .Some(code.clone())
+    })?
+}
+
+/// Parameters from `account.password` needed for SRP.
+pub struct PasswordInfo {
+    pub salt1: Vec<u8>
+    pub salt2: Vec<u8>
+    pub g: i32
+    pub p: Vec<u8>
+    pub srp_b: Vec<u8>
+    pub srp_id: i64
+    pub has_password: bool
+}
+
+/// Encode `account.getPassword#548a30f5`.
+pub fn account_get_password() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    tdrive.tg_protocol.write_u32(mut out, 0x548a30f5u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse `account.password#957b50fb`, extracting the SRP parameters.
+pub fn parse_password_info(body: [u8]) -> Option<PasswordInfo> {
+    try {
+        let r = tdrive.tg_protocol.TlReader.new(body)
+        let id = r.read_u32()?
+        if id != 0x957b50fbu32 {
+            fail tdrive.core.Error.Protocol("expected account.password")
+        }
+        let flags = r.read_u32()?
+        if (flags & 4u32) == 0u32 {
+            return .Some(PasswordInfo {
+                salt1: []
+                salt2: []
+                g: 0i32
+                p: []
+                srp_b: []
+                srp_id: 0i64
+                has_password: false
+            })
+        }
+        let alg = r.read_u32()?
+        if alg != 0x3a912d4au32 {
+            fail tdrive.core.Error.Protocol("unsupported password KDF algo")
+        }
+        let salt1 = r.read_bytes()?
+        let salt2 = r.read_bytes()?
+        let g = r.read_i32()?
+        let p = r.read_bytes()?
+        let srp_b = r.read_bytes()?
+        let srp_id = r.read_i64()?
+        .Some(PasswordInfo {
+            salt1: salt1
+            salt2: salt2
+            g: g
+            p: p
+            srp_b: srp_b
+            srp_id: srp_id
+            has_password: true
+        })
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Encode `auth.checkPassword` with an `inputCheckPasswordSRP`.
+pub fn build_check_password(srp_id: i64, a: [u8], m1: [u8]) -> Vec<u8> fails { tdrive.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(64 + a.len + m1.len)
+    tdrive.tg_protocol.write_u32(mut out, 0xd18b4d16u32)
+    tdrive.tg_protocol.write_u32(mut out, 0xd27ff082u32)
+    tdrive.tg_protocol.write_i64(mut out, srp_id)
+    tdrive.tg_protocol.write_tl_bytes(mut out, a)?
+    tdrive.tg_protocol.write_tl_bytes(mut out, m1)?
+    std.bytes.Bytes.into_vec(move out)
+}
