@@ -408,6 +408,8 @@ npx playwright test --config playwright.gallery-webkit.config.ts
 
 Native playback packaging is handled by the scripts under `scripts/` and the release workflow. When a bundled runtime is unavailable, TDrive can fall back to `mpv` from `PATH`; `TDRIVE_MPV_BIN` overrides that binary.
 
+The release workflow can be dispatched and retried with `scripts/release-retry.sh`. It dispatches `release.yml` for the release tag, waits for each run to finish, and starts another attempt when a run does not succeed. Every dispatched run id is recorded in a state file (`TDRIVE_RELEASE_DISPATCHED`), and an id that was already dispatched is skipped rather than counted as a fresh run, so a stale `gh run list` response cannot trigger a duplicate dispatch.
+
 <details>
 <summary><strong>Local data locations</strong></summary>
 

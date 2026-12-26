@@ -108,6 +108,11 @@ jobs:
           bash scripts/test-android-version-code.sh
           bash scripts/test-android-signer-digests.sh
 
+      - name: Test release retry dispatch guard
+        run: |
+          bash -n scripts/release-retry.sh scripts/test-release-retry.sh
+          bash scripts/test-release-retry.sh
+
       - name: Typecheck frontend
         working-directory: frontend
         run: npm run typecheck
