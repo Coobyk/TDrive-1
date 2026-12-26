@@ -54,8 +54,8 @@ jobs:
           - os: windows-latest
             platform: windows/amd64
 
-          - os: macos-15-intel
-            platform: darwin/amd64
+          - os: macos-15
+            platform: darwin/arm64
 
     steps:
       - name: Checkout
