@@ -120,6 +120,9 @@ test('keyboard focus follows the copy folder editor', async ({ page }) => {
     await page.getByRole('menuitem', { name: 'Save to My Drive…', exact: true }).press('Enter');
 
     const dialog = page.getByRole('dialog', { name: 'Save to My Drive', exact: true });
+    // Let the dialog's initial focus settle: a late focus change would move
+    // the Enter press off the New folder button and onto the dismiss button.
+    await expect(dialog.locator('#source-copy-dismiss')).toBeFocused();
     const newFolder = dialog.getByRole('button', { name: 'New folder', exact: true });
     await newFolder.press('Enter');
     await expect(dialog.getByRole('textbox', { name: 'Folder name', exact: true })).toBeFocused();
